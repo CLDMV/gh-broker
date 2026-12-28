@@ -416,6 +416,8 @@ describe("a refusal worded from a status", () => {
 
 describe("sudo gh-broker scrub renew", () => {
 	const VALUE = "new-stand-in";
+	/** A 401 of the value just pasted, which no command puts right. */
+	const REFUSED_NEW = "GitHub doesn't accept this token (401); it may be cut off, or the old one";
 
 	function renewing(
 		over: {
@@ -423,6 +425,8 @@ describe("sudo gh-broker scrub renew", () => {
 			pasted?: Array<string | Error>;
 			deps?: Record<string, unknown>;
 			scrub?: Record<string, unknown> | null;
+			/** The login config.ghcr names for the shared credential. */
+			username?: string;
 			/** The answers at the question before storing, in order; after the last one it is stopped. */
 			confirm?: Array<string | Error>;
 		} = {}
@@ -434,7 +438,7 @@ describe("sudo gh-broker scrub renew", () => {
 			listen: "agents:/run/gh-broker/agents",
 			otp: { seed: "cred:otp-seed", statePath: join(dir, "otp-state.json") },
 			...(over.scrub === null ? {} : { scrub: over.scrub ?? { credential: "cred:scrub-pat", holdingRepo: "example-org/scrub-holding" } }),
-			ghcr: { owners: { "example-org": { username: "Example-Owner", credential: "cred:ghcr-token" } } }
+			ghcr: { owners: { "example-org": { username: over.username ?? "Example-Owner", credential: "cred:ghcr-token" } } }
 		};
 		const gh = fake(over.answer);
 		const pasted = [...(over.pasted ?? [VALUE])];
@@ -530,7 +534,7 @@ describe("sudo gh-broker scrub renew", () => {
 	};
 
 	it.each([
-		["a 401", (path: string) => (path === "/user" ? { status: 401, body: { message: VALUE } } : undefined), "GitHub answered 401"],
+		["a 401", (path: string) => (path === "/user" ? { status: 401, body: { message: VALUE } } : undefined), REFUSED_NEW],
 		[
 			"no holding repo",
 			(path: string) => (path.startsWith("/repos/") ? { status: 404 } : undefined),
@@ -557,7 +561,7 @@ describe("sudo gh-broker scrub renew", () => {
 
 	it.each([
 		["no packages scope", { headers: { "x-oauth-scopes": "repo" }, body: { login: "example-owner" } }, "no read:packages"],
-		["a 401", { status: 401 }, "GitHub refused the packages token as expired or revoked (401)"]
+		["a 401", { status: 401 }, REFUSED_NEW]
 	])("stores no packages token after %s", async (_what, answer, why) => {
 		const h = renewing({ answer: (path) => (path === "/user" ? answer : undefined), pasted: [VALUE, VALUE, VALUE] });
 		expect(await h.run("packages")).toBe(1);
@@ -677,6 +681,45 @@ describe("sudo gh-broker scrub renew", () => {
 		const h = renewing({ answer: () => ({ status: 401 }) });
 		await refusedFirst(h, refusedText());
 		expect(h.err.join("\n")).toContain(`${NOT_YET} Then run "sudo gh-broker scrub renew packages" again.`);
+	});
+
+	/** The holding repo under a personal account, and the login GitHub names for the new token. */
+	const personal = (login: string) => (path: string) =>
+		path.startsWith("/repos/")
+			? { body: { id: 2, full_name: "example-org/scrub-holding", owner: { type: "User" } } }
+			: path === "/user"
+				? { body: { login } }
+				: undefined;
+
+	it("renews a personal account's shared packages token when its login is the account", async () => {
+		const h = renewing({ username: "Example-Org", answer: personal("example-org") });
+		expect(await h.run("packages")).toBe(0);
+		expect(h.d.storeSeed).toHaveBeenCalledWith(h.config, "ghcr-token", VALUE);
+		expect(h.gh.asked.map((a) => a.path)).toStrictEqual(["/repos/example-org/scrub-holding", "/user"]);
+	});
+
+	it("refuses a personal account's shared packages token of another login before it asks anything", async () => {
+		const h = renewing({ username: "someone-else", answer: personal("someone-else") });
+		await refusedFirst(h, "belongs to another account than example-org");
+	});
+
+	it("renews a personal account's own packages token without asking who owns it", async () => {
+		const h = renewing({ scrub: OWN, answer: personal("example-org") });
+		expect(await h.run("packages")).toBe(0);
+		expect(h.d.storeSeed).toHaveBeenCalledWith(h.config, "pkg", VALUE);
+		expect(h.gh.asked.map((a) => a.path)).toStrictEqual(["/repos/example-org/scrub-holding", "/user"]);
+	});
+
+	it("names scrub's command for scrub's 401 in the owner check of the new token", async () => {
+		let asked = 0;
+		const h = renewing({
+			answer: (path) => (path.includes("/memberships/") && ++asked > 1 ? { status: 401 } : undefined),
+			pasted: [VALUE, VALUE, VALUE]
+		});
+		expect(await h.run("packages")).toBe(1);
+		expect(h.shown()).toContain(`the check found that ${refusedText()}`);
+		expect(h.shown()).not.toContain("cut off");
+		nothingStored(h);
 	});
 
 	it("reads its time limit before it asks anything", async () => {
