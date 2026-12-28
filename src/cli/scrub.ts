@@ -630,6 +630,9 @@ async function resolveGone(config: ConfigLayer, d: ScrubDeps, read: ChainRead, r
 		refuse(
 			`a ${claim.intent} claimed number ${claim.number} at ${claim.at} and has no answer, so issue #${number} can still arrive; run this again after ${new Date(Date.parse(claim.at) + CLAIM_STALE_MS).toISOString()}`
 		);
+	// A request that is out may still arrive, unless the repo it goes into is shown gone.
+	if (chain.transfers?.[record] !== undefined && (await repoToSearch(d, chain)) !== undefined)
+		refuse(`issue #${number} is being moved and GitHub hasn't confirmed it, so it can still arrive`, retireWay(chain));
 	const others = await proveGone(d, config, state, read, record, entry);
 	const movedOut = { ...chain.movedOut };
 	const at = new Date(effectiveNow(read.state, d.now())).toISOString();
@@ -644,6 +647,7 @@ async function resolveGone(config: ConfigLayer, d: ScrubDeps, read: ChainRead, r
 		const claimed = claim?.intent === "transfer-back" && claim.number - chain.offset === number;
 		after = { ...after, maxNumber: Math.max(chain.maxNumber, number), claim: claimed ? null : claim };
 	}
+	after = withoutTransfer(after, record);
 	saveRootRecord(config, d, read, advance(after), `${chain.oldName}: issue #${number} is recorded as lost by root: ${reason}`);
 	d.log(`recorded issue #${number} at ${chain.oldName} as lost.${uncheckedNote(unchecked)}`);
 	return 0;
