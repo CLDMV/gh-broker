@@ -111,6 +111,8 @@ import {
 	pendingAt,
 	rivalChains,
 	heldAt,
+	rootRecords,
+	recordedForDelete,
 	recordedNodes,
 	retireWay,
 	mayBeOf,
@@ -2318,13 +2320,19 @@ export class ScrubService implements ScrubVerbs {
 				}
 			});
 			const audit: ScrubAudit = { ...context, session, target: `${fullName} (id ${identity.id})` };
-			return { reservation, createdAt, identity, audit, provenance, kind, chainName: fullName };
+			const recorded = [recordedForDelete(kind, chain2)];
+			return { reservation, createdAt, identity, audit, provenance, kind, chainName: fullName, recorded };
 		});
 		// Nothing more is saved, so the chain's entry is not kept for the wait.
 		for (const release of held.splice(0)) release();
 		await this.sleep(Math.max(0, claimed.createdAt - this.now()));
 		return {
-			result: reserveResult({ reservation: claimed.reservation, identity: claimed.identity, waits: (id) => this.waitsFor(id) }),
+			result: reserveResult({
+				reservation: claimed.reservation,
+				identity: claimed.identity,
+				waits: (id) => this.waitsFor(id),
+				recorded: claimed.recorded
+			}),
 			audit: claimed.audit
 		};
 	}
@@ -2785,12 +2793,15 @@ export class ScrubService implements ScrubVerbs {
 				session,
 				target: `batch ${step}, ${payloads.length} repos`
 			};
+			const chainOf = (p: BatchItemPayload) => this.findChains(state, p.name, p.id).find((f) => f.scrubId === scrubId)?.chain;
+			// From the state the reservation is saved against: a record written while the batch read is shown.
+			const recorded = payloads.map((p) => recordedForDelete(step, chainOf(p)));
 			// The draw's own test: without a live session it drops the item.
 			const idle = payloads.filter((p) => {
-				const chain = this.findChains(state, p.name, p.id).find((f) => f.scrubId === scrubId)?.chain;
+				const chain = chainOf(p);
 				return chain !== undefined && !this.startSessionLive(state, chain, chain.sessions.at(-1));
 			});
-			return { reservation, createdAt, audit, idle: idle.map((p) => p.name) };
+			return { reservation, createdAt, audit, recorded, idle: idle.map((p) => p.name) };
 		});
 		// The mutex is released: the wait runs outside it (§3b).
 		await this.sleep(Math.max(0, claimed.createdAt - this.now()));
@@ -2799,7 +2810,8 @@ export class ScrubService implements ScrubVerbs {
 			identity: { id: claimed.reservation.repoId, fullName: claimed.reservation.owner + "/" + claimed.reservation.repo },
 			grantSeconds: this.limits.batchGrantSeconds,
 			waits: (id) => this.waitsFor(id),
-			notes
+			notes,
+			recorded: claimed.recorded
 		});
 		if (claimed.idle.length > 0)
 			result.detail.note = `no live session at ${claimed.idle.join(", ")}. After batch_approve, open a continuation session there before the draw: a draw without a live session drops the item and halts the chain`;
@@ -3866,6 +3878,8 @@ export class ScrubService implements ScrubVerbs {
 					);
 				throw new ScrubRefusal(message, { scrub: context });
 			};
+			// When this delete's approval was asked for: a root record since then was never shown with it.
+			let asked = "";
 			if (single) {
 				const r2 = state.reservation;
 				if (!r2 || r2.id !== a.reservationId)
@@ -3873,8 +3887,10 @@ export class ScrubService implements ScrubVerbs {
 						scrub: context,
 						...(otpAudit ? { otp: otpAudit } : {})
 					});
+				asked = r2.createdAt;
 			} else {
 				const grant2 = state.grants.find((g) => g.grantId === a.grantId);
+				asked = grant2?.createdAt ?? "";
 				if (!grant2 || !grantLive(grant2, this.effectiveNow(state)))
 					refuseSave(
 						`the grant is no longer live (revoked${grant2?.revoked ? `: ${grant2.revoked}` : ""} or expired) — the attempted write refuses`
@@ -3903,6 +3919,10 @@ export class ScrubService implements ScrubVerbs {
 				if (back !== undefined) throw new ScrubRefusal(back, { scrub: context });
 				return refuseSave(this.sessionEndedText("the attempted write refuses"));
 			}
+			if (rootRecords(chain2).some((r) => !(Date.parse(r.at) < Date.parse(asked))))
+				return refuseSave(
+					"root recorded an issue of this repo after this delete was approved — reserve the delete again, which shows the record"
+				);
 			const attempted = iso(this.now());
 			const retries = a.saw !== null ? (chain2.delete.retries ?? 0) + 1 : chain2.delete.retries;
 			try {
@@ -4274,6 +4294,7 @@ export class ScrubService implements ScrubVerbs {
 		npm: { recorded: boolean; packages: string[] };
 		recreated: { id: number } | null;
 		unresolved: { count: number; items: Array<{ issue: number; node: string }> };
+		root?: { records: string[] };
 	} {
 		const halts = haltsOf(chain).map((h) => ({ kind: h.kind, reason: cleanHaltText(h.reason) }));
 		// A `pending:` record is normal during a transfer and is settled by the next
@@ -4285,8 +4306,15 @@ export class ScrubService implements ScrubVerbs {
 			halts,
 			npm: { recorded: chain.npmAck !== null, packages: chain.npmAck ? [...chain.npmAck.packages] : [] },
 			recreated: chain.newId !== null && chain.create.confirmed !== null ? { id: chain.newId } : null,
-			unresolved: { count: pending.length, items: pending }
+			unresolved: { count: pending.length, items: pending },
+			...this.rootShown(chain)
 		};
+	}
+
+	/** The chain's root records as a result carries them; absent where there are none. */
+	private rootShown(chain: ChainRecord): { root?: { records: string[] } } {
+		const records = rootRecords(chain).map((r) => r.line);
+		return records.length > 0 ? { root: { records } } : {};
 	}
 
 	/** The pending reservation's user-facing part for one chain, or null. Never the connection id. */
@@ -9470,7 +9498,13 @@ export class ScrubService implements ScrubVerbs {
 			this.writeChain(state, scope2.scrub.scrubId, done);
 		});
 		return {
-			result: { finished: chain.oldName, phase: "finished", settings: line, ...(archive ? { archive: { until: archive.until } } : {}) },
+			result: {
+				finished: chain.oldName,
+				phase: "finished",
+				settings: line,
+				...(archive ? { archive: { until: archive.until } } : {}),
+				...this.rootShown(chain)
+			},
 			audit: { ...context, target: chain.oldName }
 		};
 	}
