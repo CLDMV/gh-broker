@@ -196,6 +196,8 @@ describe("a running process's lock", () => {
 			expectHeld(target, pid);
 		} finally {
 			parent.kill("SIGKILL");
+			// The child reads this: closed, it ends even where the test failed before closing it.
+			parent.stdio[3]?.destroy();
 		}
 	});
 
