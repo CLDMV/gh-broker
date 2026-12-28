@@ -56,7 +56,8 @@ function setup(over: Partial<ChainRecord> = {}) {
 		onboarding: { workflow: "org-onboarding.yml", repo: "example-org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) },
 		...over
 	});
-	const h = restoreHarness(scrubFixture([done]), gh);
+	// With the `grants` list a parsed state always has: `session_status` reads it.
+	const h = restoreHarness({ ...scrubFixture([done]), grants: [] }, gh);
 	Object.assign(h.service, { repoIds: () => ({ holdingId: 2 }) });
 	const act = async (action: string, args: Record<string, unknown> = {}): Promise<any> => h.call({ action, ...args });
 	const record = (): any => h.readState().scrubs["scrub-1"]!.chains[0];
