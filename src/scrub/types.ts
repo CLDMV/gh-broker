@@ -114,6 +114,7 @@ import {
 	type LookedName,
 	type NameSource
 } from "../core/verbs/scrub/destruction.ts";
+import type { ChainSwitches, OwnerSwitches, SwitchAnswers } from "./switches.ts";
 import { isLockReason, type LockReason } from "../core/verbs/scrub/lock-reason.ts";
 import type { PullState } from "../core/verbs/scrub/snapshot.ts";
 
@@ -339,6 +340,8 @@ export interface ChainRecord {
 	ownerType?: "User" | "Organization";
 	/** The number the next transfer back, rebuild or placeholder must land on. */
 	nextNumber: number;
+	/** What the owner said about the settings GitHub shows nobody, from the opening. */
+	switches?: ChainSwitches;
 	/** The number shift accepted with `resume --accept-shift` (design #291 §4). */
 	offset: number;
 	sessions: SessionRecord[];
@@ -527,6 +530,8 @@ export interface BatchGrantItem {
 	pulls?: PullsWord;
 	/** `npm_ack`: the package list checked at reserve (§6). */
 	packages?: string[];
+	/** `open`: the item's answers about the settings GitHub shows nobody. */
+	switches?: SwitchAnswers;
 	/** The facts behind the item's sentences; absent from a grant an older version saved. */
 	said?: Partial<Said>;
 }
@@ -612,6 +617,8 @@ export type ScrubReservation = ReservationCommon &
 				/** The session's share of the broker-wide write cap (ops/hour), fixed at reserve (§3). */
 				globalShare: number;
 				destructionSet: DestructionSet;
+				/** A first open's answers about the settings GitHub shows nobody. */
+				switches?: SwitchAnswers;
 		  }
 		| {
 				kind: "delete";
@@ -665,6 +672,8 @@ export interface ScrubState {
 	grants: BatchGrantRecord[];
 	/** The lines for manual.md that are saved but not yet written to the file. Absent means none. */
 	manual?: ManualEntry[];
+	/** Per owner, the settings GitHub shows nobody that the owner said aren't in use. */
+	switches?: OwnerSwitches;
 }
 
 /** One line queued for manual.md: its text (without the leading "- ") and an id that tells it apart. */
@@ -1027,6 +1036,20 @@ function readFields<T>(value: Record<string, unknown>, fields: Fields<T>, names?
 	return { read };
 }
 
+const isChainSwitches = (v: unknown): v is ChainSwitches => isObject(v) && isStringMap(v.used) && isTexts(v.unsure) && isTexts(v.unasked);
+const isSwitchAnswers = (v: unknown): v is SwitchAnswers =>
+	isObject(v) &&
+	isStringMap(v.used) &&
+	isTexts(v.unused) &&
+	isTexts(v.unsure) &&
+	isTexts(v.ask) &&
+	(v.owner === undefined || isCount(v.owner));
+const isOwnerSwitches = (v: unknown): v is OwnerSwitches =>
+	isObject(v) &&
+	Object.values(v).every(
+		(owner) => isObject(owner) && Object.values(owner).every((said) => isObject(said) && isIso(said.at) && isCount(said.version))
+	);
+
 const lockAt = (entry: unknown, key: string): IssueLock | undefined =>
 	isCount(Number(key)) && isObject(entry) && (entry.reason === null || isLockReason(entry.reason)) ? { reason: entry.reason } : undefined;
 
@@ -1036,6 +1059,7 @@ const CHAIN_FIELDS: Fields<Optional<ChainRecord>> = {
 	ownerType: when(isOwnerType),
 	pulls: when(isNotices),
 	words: when(isChainWords),
+	switches: when(isChainSwitches),
 	search: when(isSearch),
 	// A note of a switch on (#482) or of a settings_diff: null means none.
 	switching: (v) => (v === null ? {} : isObject(v) && isIso(v.actions) ? { is: { actions: v.actions } } : undefined),
@@ -1081,14 +1105,15 @@ const APPROVAL_FIELDS: Fields<Optional<BatchItemPayload>> = {
 	npm: parsed(parseNpmNote),
 	pulls: when(isPullsWord),
 	packages: when(isTexts),
-	said: when(isSaid)
+	said: when(isSaid),
+	switches: when(isSwitchAnswers)
 };
 const ITEM_FIELDS: Fields<Optional<Omit<BatchGrantItem, keyof BatchItemPayload>>> = { reason: when(isText) };
 /** Every reservation's optional fields, and each kind's own. */
 const COMMON_FIELDS: Fields<Optional<ReservationCommon>> = { spentAt: when(isIso), said: APPROVAL_FIELDS.said };
 type OwnFields<K extends ReservationKind> = Fields<Optional<Omit<Extract<ScrubReservation, { kind: K }>, keyof ReservationCommon>>>;
 const KIND_FIELDS: { [K in ReservationKind]: OwnFields<K> } = {
-	open: {},
+	open: { switches: APPROVAL_FIELDS.switches },
 	delete: { npm: APPROVAL_FIELDS.npm, pulls: APPROVAL_FIELDS.pulls },
 	npm_ack: {},
 	batch: {}
@@ -1646,6 +1671,7 @@ export function parseScrubState(raw: unknown, place: Place = {}): ScrubState | u
 			manual.push({ id: entry.id, line: entry.line });
 		}
 	}
+	if (raw.switches !== undefined && !isOwnerSwitches(raw.switches)) return refuse(place, "switches");
 	return {
 		version: 1,
 		clockFloorMs: raw.clockFloorMs,
@@ -1654,7 +1680,8 @@ export function parseScrubState(raw: unknown, place: Place = {}): ScrubState | u
 		reservation,
 		scrubs,
 		grants,
-		...(manual.length > 0 ? { manual } : {})
+		...(manual.length > 0 ? { manual } : {}),
+		...(raw.switches !== undefined ? { switches: raw.switches } : {})
 	};
 }
 

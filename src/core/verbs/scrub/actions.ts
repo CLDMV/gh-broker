@@ -46,6 +46,7 @@ import {
 	type ScrubEntry
 } from "./arguments.ts";
 import { isRecord } from "./rest.ts";
+import { askText, SWITCHES } from "./switches.ts";
 
 /** The scrub tool's single entry in tools/list. */
 export const SCRUB_TOOL = "scrub";
@@ -83,6 +84,21 @@ const LOSSES = ["release.tags"] as const;
 const ONLY_LOSS = `is a list of names, and the only one is ${quoted(LOSSES)}`;
 
 /** The losses a call takes on; a batch names them per item. */
+/** The owner's answers about one repo; which names and values it takes, the service says. */
+const answers = (description: string): Arg<Record<string, unknown>> => {
+	const names = listOf(text(undefined, { empty: true }), undefined, { empty: true });
+	return {
+		...objectOf({ used: optional(mapOf(text(undefined, { empty: true }))), unused: optional(names), unsure: optional(names) }),
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			description,
+			properties: { used: { type: "object" }, unused: names.schema, unsure: names.schema }
+		},
+		expected: 'an object with "used" (name and value), "unused" and "unsure" (names), each of them optional'
+	};
+};
+
 const losses = (description: string): Arg<string[]> => ({
 	// An empty list takes on nothing.
 	...listOf(oneOf(LOSSES), description, { empty: true }),
@@ -154,6 +170,11 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 					'kinds "open" (not a continuation, which needs none) and "delete": losses the call takes on, shown in the approval. "release.tags": the tags of immutable releases can never be used again under the repo name. A batch names it per item.'
 				)
 			),
+			switches: optional(
+				answers(
+					`kind "open", not a continuation (a batch takes it per item): the owner's answers about the settings GitHub shows no program. Before you reserve an opening, send the owner the question below in the chat, with OWNER/REPO filled in. Pass the names: "unused" for no (in no repo of this owner), "unsure" for not sure, and "used" with the value in the owner's own words. Don't answer for the owner and don't guess. What the owner already said is kept; leave it out.\n${askText("OWNER/REPO", SWITCHES)}`
+				)
+			),
 			pulls: optional(
 				mapOf(
 					wholeNumber(undefined, { min: 0 }),
@@ -173,6 +194,7 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 						owner: repoOwner("the repo owner"),
 						repo: repoName("the repo name"),
 						accept: optional(losses('as "accept" above')),
+						switches: optional(answers('step "open": as "switches" above, for this repo')),
 						budgets: optional(budgetsOf('step "open": one non-negative integer per budget name, their sum ≤ maxOps', () => SCRUB_BUDGETS)),
 						pulls: optional(
 							mapOf(wholeNumber(undefined, { min: 0 }), 'step "delete": { saved: n } when the repo has pull requests', { keys: ["saved"] })
@@ -192,20 +214,21 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 		choose: {
 			by: "kind",
 			cases: {
-				open: { takes: ["owner", "repo", "scrubId", "budgets"], may: ["continuation", "accept"] },
+				open: { takes: ["owner", "repo", "scrubId", "budgets"], may: ["continuation", "accept", "switches"] },
 				delete: { takes: ["owner", "repo"], may: ["accept", "pulls"] },
 				npm_ack: { takes: ["owner", "repo", "packages"] },
 				batch: {
 					takes: ["scrubId", "step", "items"],
 					refuses: {
 						continuation: "reserve: a continuation open is a §3b reservation, not a batch — reserve it without the batch kind",
-						accept: 'reserve: "accept" belongs on each item in "items"'
+						accept: 'reserve: "accept" belongs on each item in "items"',
+						switches: 'reserve: "switches" belongs on each item in "items"'
 					},
 					// What an item of the step takes, beyond its owner and repo.
 					choose: {
 						by: "step",
 						cases: {
-							open: { takes: [], may: ["budgets", "accept"] },
+							open: { takes: [], may: ["budgets", "accept", "switches"] },
 							delete: { takes: [], may: ["accept", "pulls"] },
 							npm_ack: { takes: ["packages"] }
 						}

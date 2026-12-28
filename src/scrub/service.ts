@@ -154,6 +154,8 @@ import { archiveHolds } from "./store.ts";
 import { furtherSessionText } from "./session-text.ts";
 import type { TokenEnds } from "./token-end.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
+import { switchFault, switchesFor, type Answers } from "../core/verbs/scrub/switches.ts";
+import { chainSwitches, keptOwners, switchAnswers, switchBlock, switchClash, switchCommon, switchLines, switchNote } from "./switches.ts";
 import { batchList, comesBack, handLines, listBlocks, type Sources } from "./inventory.ts";
 import { actionsOnRefusal, unreadWhy, waived, waiveRefusal, waiveWords, type RepoPrivacy } from "./settle.ts";
 
@@ -609,6 +611,20 @@ function listSources(set: DestructionSet, isPrivate: boolean | undefined, chain?
 		...(chain ? { issues: Object.keys(chain.movedOut).length } : {})
 	};
 }
+
+/** One repo's answers out of a call, refused where they aren't ones the table takes. */
+function givenSwitches(raw: unknown, place: string): Answers {
+	const given = asRecord(raw) ?? {};
+	const names = (value: unknown): string[] => (Array.isArray(value) ? value.filter((n): n is string => typeof n === "string") : []);
+	const used = Object.entries(asRecord(given.used) ?? {}).flatMap(([name, value]) => (typeof value === "string" ? [[name, value]] : []));
+	const answers = { used: Object.fromEntries(used), unused: names(given.unused), unsure: names(given.unsure) };
+	const fault = switchFault(answers);
+	if (fault) throw new ScrubRefusal(`${place}${fault} Nothing was reserved.`, { scrub: { action: "reserve" } });
+	return answers;
+}
+
+/** The inventory entries a repo's owner is asked about, which its list so leaves out. */
+const askedEntries = (isPrivate: boolean | undefined): string[] => switchesFor(isPrivate).map((s) => s.entry);
 
 /** How to go on when a delete is refused over its snapshot: a retake is refused once a delete was sent. */
 function retakeWay(
@@ -1683,6 +1699,11 @@ export class ScrubService implements ScrubVerbs {
 				{ scrub: { action: "reserve" } }
 			);
 		const continuation = rawArgs.continuation === true;
+		const given = givenSwitches(rawArgs.switches, "");
+		if (continuation && rawArgs.switches !== undefined)
+			throw new ScrubRefusal('a continuation doesn\'t take "switches": the chain keeps what the opening was told. Nothing was reserved.', {
+				scrub: { action: "reserve" }
+			});
 		const accepted = acceptsTags(rawArgs.accept);
 		const budgets = this.parseBudgets(rawArgs.budgets);
 		const sum = Object.values(budgets).reduce((a, b) => a + b, 0);
@@ -1793,6 +1814,7 @@ export class ScrubService implements ScrubVerbs {
 			});
 		}
 		const tokenHash = hashToken(token);
+		const answered = continuation || !identity ? undefined : switchAnswers(given, identity);
 
 		const claimed = await this.store.run(() => {
 			let state = this.mustRead();
@@ -1935,15 +1957,24 @@ export class ScrubService implements ScrubVerbs {
 				continuation,
 				globalShare: share,
 				destructionSet: destruction,
-				said: saidOf({ open: { identity, stands: further?.stands, silent: further?.silent ?? false } })
+				said: saidOf({ open: { identity, stands: further?.stands, silent: further?.silent ?? false } }),
+				...(answered ? { switches: answered } : {})
 			};
 			// A further session's text says where the scrub stands: it has no list and names no packages.
+			const about = answered && identity ? [{ repo: identity.fullName, answers: answered }] : [];
+			const owners = state.switches ?? {};
 			const list =
 				continuation || !identity
 					? undefined
-					: this.fitList(identity.fullName, listSources(destruction, identity.private), "open", undefined, {
-							scrub: { action: "reserve", target: fullName }
-						});
+					: this.fitList(
+							identity.fullName,
+							{ ...listSources(destruction, identity.private), asked: askedEntries(identity.private) },
+							"open",
+							undefined,
+							{ scrub: { action: "reserve", target: fullName } },
+							switchBlock(switchLines(owners, about, now))
+						);
+			const ask = switchNote(owners, about, now);
 			this.store.write({ ...state, reservation });
 			const audit: ScrubAudit = {
 				action: "reserve",
@@ -1952,31 +1983,30 @@ export class ScrubService implements ScrubVerbs {
 				session,
 				target: `${fullName}${identity ? ` (id ${identity.id})` : ""}`
 			};
-			return { reservation, createdAt, identity, chain, audit, further, list };
+			return { reservation, createdAt, identity, chain, audit, further, list, ask };
 		});
 
 		// The mutex is released: the wait runs outside it, so other sessions' ops never stall.
 		await this.sleep(Math.max(0, claimed.createdAt - this.now()));
-		return {
-			result: this.withTokenLines(
-				reserveResult({
-					reservation: claimed.reservation,
-					// A continuation after the delete has no live identity: the chain's recorded
-					// name and id are the user's view (the design's resolution rule).
-					identity: claimed.identity ?? { id: claimed.chain?.oldId ?? 0, fullName: claimed.chain?.oldName ?? "" },
-					budgets,
-					chainPhase: claimed.chain?.phase,
-					recorded: [recordedFor("open", claimed.chain)],
-					...claimed.list,
-					further:
-						claimed.further && claimed.chain
-							? { ...claimed.further, oldId: claimed.chain.oldId, phase: advance(claimed.chain).phase }
-							: undefined
-				}),
-				claimed.reservation
-			),
-			audit: claimed.audit
-		};
+		const answer = this.withTokenLines(
+			reserveResult({
+				reservation: claimed.reservation,
+				// A continuation after the delete has no live identity: the chain's recorded
+				// name and id are the user's view (the design's resolution rule).
+				identity: claimed.identity ?? { id: claimed.chain?.oldId ?? 0, fullName: claimed.chain?.oldName ?? "" },
+				budgets,
+				chainPhase: claimed.chain?.phase,
+				recorded: [recordedFor("open", claimed.chain)],
+				...claimed.list,
+				further:
+					claimed.further && claimed.chain
+						? { ...claimed.further, oldId: claimed.chain.oldId, phase: advance(claimed.chain).phase }
+						: undefined
+			}),
+			claimed.reservation
+		);
+		if (claimed.ask) answer.detail.ask = claimed.ask;
+		return { result: answer, audit: claimed.audit };
 	}
 
 	/** A read the reserve needs: when it throws (a failed request, or an answer the reader
@@ -2041,10 +2071,11 @@ export class ScrubService implements ScrubVerbs {
 		sources: Sources,
 		step: "open" | "delete",
 		chain: ChainRecord | undefined,
-		context: { scrub: ScrubAudit }
+		context: { scrub: ScrubAudit },
+		switches?: string[]
 	): { blocks: Blocks[]; comesBack?: unknown } {
 		const list = this.shortEnough(
-			(counted) => ({ under: [listBlocks(repo, sources, { step, counted })] }),
+			(counted) => ({ under: [{ ...listBlocks(repo, sources, { step, counted }), ...(switches ? { switches } : {}) }] }),
 			sources.set ? [sources.set] : [],
 			{ batch: false, chain },
 			context
@@ -2579,6 +2610,7 @@ export class ScrubService implements ScrubVerbs {
 			budgets?: Record<string, number>;
 			packages?: string[];
 			pulls?: unknown;
+			switches: Answers;
 		}> = [];
 		for (const [i, raw] of rawItems.entries()) {
 			const item = asRecord(raw);
@@ -2586,7 +2618,10 @@ export class ScrubService implements ScrubVerbs {
 			const owner = str(item.owner);
 			const repo = str(item.repo);
 			if (!owner || !repo) throw new ScrubRefusal(`items[${i}] needs non-empty "owner" and "repo"`, { scrub: { action: "reserve" } });
-			const entry: (typeof parsed)[number] = { owner, repo, accepted: acceptsTags(item.accept), pulls: item.pulls };
+			if (step !== "open" && item.switches !== undefined)
+				throw new ScrubRefusal(`items[${i}]: only an opening takes "switches"`, { scrub: { action: "reserve" } });
+			const switches = givenSwitches(item.switches, `items[${i}]: `);
+			const entry: (typeof parsed)[number] = { owner, repo, accepted: acceptsTags(item.accept), pulls: item.pulls, switches };
 			if (step === "open") {
 				const budgets = this.parseBudgets(item.budgets ?? {});
 				const sum = Object.values(budgets).reduce((a, b) => a + b, 0);
@@ -2885,7 +2920,7 @@ export class ScrubService implements ScrubVerbs {
 			}
 			isPrivate.set(identity.id, identity.private);
 			payloads.push({
-				...(step === "open" ? { said: saidOf({ open: { identity } }) } : {}),
+				...(step === "open" ? { said: saidOf({ open: { identity } }), switches: switchAnswers(entry.switches, identity) } : {}),
 				id: identity.id,
 				name: identity.fullName,
 				destructionSet: destruction ?? {
@@ -3002,12 +3037,30 @@ export class ScrubService implements ScrubVerbs {
 				scrubId,
 				items
 			};
+			// The open items' answers, which a batch of another step has none of.
+			const about = payloads.flatMap((p) => (p.switches ? [{ repo: p.name, answers: p.switches }] : []));
+			const clash = switchClash(about);
+			if (clash) throw new ScrubRefusal(`${clash} Nothing was reserved.`, { scrub: { action: "reserve" } });
+			const owners = state.switches ?? {};
+			const said = step === "open" ? switchLines(owners, about, now) : undefined;
+			const ask = switchNote(owners, about, now);
 			let list: ReturnType<typeof batchList> | undefined;
 			let back: Record<string, unknown> | undefined;
 			const refused = { scrub: { action: "reserve" as const } };
 			if (step !== "npm_ack") {
-				const sources = payloads.map((p) => listSources(p.destructionSet, isPrivate.get(p.id), step === "delete" ? chainOf(p) : undefined));
-				const short = this.shortEnough((counted) => batchList(sources, { step, counted }), sets, { batch: true }, refused);
+				const sources = payloads.map((p) => ({
+					...listSources(p.destructionSet, isPrivate.get(p.id), step === "delete" ? chainOf(p) : undefined),
+					...(p.switches ? { asked: askedEntries(isPrivate.get(p.id)) } : {})
+				}));
+				const build = (counted: boolean) => {
+					const made = batchList(sources, { step, counted });
+					if (!said) return made;
+					return {
+						under: made.under.map((b, i) => ({ ...b, ...(said.under[i]?.length ? { switches: said.under[i] } : {}) })),
+						common: [...switchCommon(said), ...made.common]
+					};
+				};
+				const short = this.shortEnough(build, sets, { batch: true }, refused);
 				if (short.counted) back = Object.fromEntries(payloads.map((p, i) => [p.name, comesBack(sources[i] ?? {})]));
 				list = short;
 			} else this.refuseTooLong([], sets, { batch: true }, refused);
@@ -3030,7 +3083,7 @@ export class ScrubService implements ScrubVerbs {
 				const chain = chainOf(p);
 				return chain !== undefined && !this.startSessionLive(state, chain, chain.sessions.at(-1));
 			});
-			return { reservation, createdAt, audit, recorded, list, back, idle: idle.map((p) => p.name) };
+			return { reservation, createdAt, audit, recorded, list, back, ask, idle: idle.map((p) => p.name) };
 		});
 		// The mutex is released: the wait runs outside it (§3b).
 		await this.sleep(Math.max(0, claimed.createdAt - this.now()));
@@ -3045,6 +3098,7 @@ export class ScrubService implements ScrubVerbs {
 			common: claimed.list?.common,
 			comesBack: claimed.back
 		});
+		if (claimed.ask) result.detail.ask = claimed.ask;
 		if (claimed.idle.length > 0)
 			result.detail.note = `no live session at ${claimed.idle.join(", ")}. After batch_approve, open a continuation session there before the draw: a draw without a live session drops the item and halts the chain`;
 		return { result: this.withTokenLines(result, claimed.reservation), audit: claimed.audit };
@@ -3336,9 +3390,12 @@ export class ScrubService implements ScrubVerbs {
 					agent: caller.user,
 					items: r2.items.map((p) => ({ ...p, status: "ready" as const }))
 				};
+				const told = r2.items.flatMap((p) => (p.switches ? [p.switches] : []));
+				const owners = told.length > 0 ? keptOwners(state.switches ?? {}, told, iso(now)) : state.switches;
 				try {
 					this.store.write({
 						...state,
+						...(owners ? { switches: owners } : {}),
 						reservation: null,
 						cooldownUntilMs: now + this.limits.cooldownSeconds * 1000,
 						scrubs,
@@ -4075,6 +4132,7 @@ export class ScrubService implements ScrubVerbs {
 				sessions: [],
 				snapshot: null,
 				destructionSet: item.destructionSet,
+				...(item.switches ? { switches: chainSwitches(state.switches ?? {}, item.switches, iso(now)) } : {}),
 				npmProvenance: item.npmProvenance,
 				npmAck: null,
 				delete: { attempted: null, confirmed: null },
@@ -6674,7 +6732,11 @@ export class ScrubService implements ScrubVerbs {
 				snapshot: this.recordSnapshot(section1.record.scrubId, chain, snapshot.read, now, SNAPSHOT_FORMAT),
 				highest: snapshot.highest
 			};
+			// What the approval said about the settings is kept with its code, for the chain and for the owner.
+			const told = openR2.switches;
+			const owners = told ? keptOwners(state.switches ?? {}, [told], iso(now)) : state.switches;
 			const changed = approvedChange(openR2, chain, {
+				...(told ? { switches: chainSwitches(owners ?? {}, told, iso(now)) } : {}),
 				now,
 				live: (session) => sessionIsLive(chain, session, state, now),
 				...(recorded ? { recorded } : {})
@@ -6685,6 +6747,7 @@ export class ScrubService implements ScrubVerbs {
 			try {
 				this.store.write({
 					...state,
+					...(owners ? { switches: owners } : {}),
 					reservation: null,
 					// A reservation that isn't this call's own was cleared by a repeated call: the cooldown
 					// that follows can't be made shorter by this save.

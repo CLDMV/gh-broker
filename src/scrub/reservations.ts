@@ -1061,6 +1061,10 @@ export function packageList(packages: string[] | undefined): string {
 	return packages.map((p) => (isPackageName(p) && p !== "none" ? p : quoteName(p))).join(", ");
 }
 
+const PACIFIC_DAY = new Intl.DateTimeFormat("en-US", { timeZone: "America/Los_Angeles", month: "short", day: "numeric", year: "numeric" });
+/** A day as the user reads it. */
+export const pacificDay = (ms: number): string => PACIFIC_DAY.format(ms);
+
 /** The expiry shown to the user, in Pacific time with the zone abbreviation (design #291 §3b, R1). */
 const PACIFIC = new Intl.DateTimeFormat("en-US", {
 	timeZone: "America/Los_Angeles",
@@ -1141,7 +1145,20 @@ export function publicNote(identity: { private?: boolean; fork?: boolean } | und
 		: " This repo is public: abort can bring issues back only after you make it private, which erases its stars and watchers and detaches its public forks.";
 }
 
-const BLOCKS = ["settled", "words", "head", "first", "lost", "byHand", "unknown", "back", "none", "onlyPublic", "onlyPrivate"] as const;
+const BLOCKS = [
+	"settled",
+	"words",
+	"switches",
+	"head",
+	"first",
+	"lost",
+	"byHand",
+	"unknown",
+	"back",
+	"none",
+	"onlyPublic",
+	"onlyPrivate"
+] as const;
 export type Blocks = Partial<Record<(typeof BLOCKS)[number], string[]>>;
 const BLOCK_CHARS = 40_000;
 

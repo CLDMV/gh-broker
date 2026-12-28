@@ -29,6 +29,8 @@ export interface Sources {
 	saved?: Record<string, string[]>;
 	/** How many issues wait in the holding repo. */
 	issues?: number;
+	/** The ids of the entries the owner is asked about beside the list, which so leaves them out. */
+	asked?: readonly string[];
 }
 
 /** Names, or a count. `[]` and 0: there is none. `undefined`: not looked, or not known. */
@@ -437,14 +439,15 @@ export interface How {
  * done or noted down before the code, or isn't read, stands first. */
 function shown(sources: Sources): Shown {
 	const s = sorted(sources);
+	const unasked = (lines: Line[]): Line[] => lines.filter(({ entry }) => !sources.asked?.includes(entry.id));
 	const hand = [...s.byHand, ...s.later];
 	return {
 		first: [...s.first.filter((line) => !isLook(line)), ...hand.filter(({ entry }) => entry.before), ...s.first.filter(isLook)],
 		lost: s.lost,
-		byHand: hand.filter(({ entry }) => !entry.before),
-		unknown: s.unknown.filter(told),
+		byHand: unasked(hand.filter(({ entry }) => !entry.before)),
+		unknown: unasked(s.unknown.filter(told)),
 		back: s.back,
-		none: s.none,
+		none: unasked(s.none),
 		onlyPublic: s.onlyPublic,
 		onlyPrivate: s.onlyPrivate
 	};
