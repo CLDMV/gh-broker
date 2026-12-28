@@ -29,7 +29,7 @@
 
 import { chmodSync, chownSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { appendManualLine, manualEntry } from "../append-owned.ts";
@@ -51,6 +51,7 @@ import {
 import { issuesInHolding, strandedChain } from "./reservations.ts";
 import { errnoCode, errMessage, isChainArchive } from "./narrow.ts";
 import { dropDeadMarks, heldText, mark, marks, requireLock, withLock, type LockHandle, type LockResult } from "../lock.ts";
+import { dropUnusedWords, scrubKey } from "./words-store.ts";
 import { DAY_MS, deleteWentUnanswered } from "./unanswered.ts";
 
 /** The archive folder's name, inside the store's directory (design #291 §3a). */
@@ -260,6 +261,8 @@ export class ScrubStore {
 	readonly path: string;
 	readonly archiveDir: string;
 	private readonly runningDir: string;
+	/** Why the folder of the marks could not be made ready, if it could not. */
+	readonly runningProblem: string | undefined;
 	private readonly now: () => number;
 	/** The cooldown a freshly created store starts with (design #291 §3b). */
 	private readonly cooldownSeconds: number;
@@ -298,9 +301,15 @@ export class ScrubStore {
 		// Only the daemon builds a store, so only it makes this folder: a root command that finds none has met an older
 		// broker, whose running calls nobody sees.
 		this.runningDir = join(dirname(path), RUNNING_DIR);
-		mkdirSync(this.runningDir, { recursive: true });
-		chmodSync(this.runningDir, 0o700);
-		dropDeadMarks(this.runningDir);
+		// Kept, not thrown: a state folder that can't be written is told by the start's first write, in that write's words.
+		// The start then keeps scrub off for this.
+		try {
+			mkdirSync(this.runningDir, { recursive: true });
+			chmodSync(this.runningDir, 0o700);
+			dropDeadMarks(this.runningDir);
+		} catch (err) {
+			this.runningProblem = errMessage(err);
+		}
 		// The compare-and-swap baseline: the file as it stood when this store was built.
 		this.sig = signature(path);
 	}
@@ -414,11 +423,15 @@ export class ScrubStore {
 	 * clobbered — the write refuses, and the cache is dropped, so the next read serves the
 	 * file that is actually there (the service re-reads at the start of every section).
 	 */
-	write(state: ScrubState, lines?: ManualEntry[]): void {
+	write(state: ScrubState, lines?: ManualEntry[], before?: () => void): void {
 		const own = lines === undefined;
 		const mine = lines ?? this.section.getStore()?.lines.splice(0) ?? [];
 		try {
-			this.locked((lock) => this.writeState(state, mine, lock));
+			this.locked((lock) => {
+				// A file the new state names is written under the same lock, so no clean-up comes between the two.
+				before?.();
+				this.writeState(state, mine, lock);
+			});
 		} catch (err) {
 			// The section's own lines go with a refused write; their text is logged. Lines handed in are the caller's to keep.
 			if (own) this.logLines("dropped with the write that was refused", mine);
@@ -467,6 +480,19 @@ export class ScrubStore {
 		this.sig = written;
 		this.entries = manual;
 		this.appended.clear(); // the ones in manual.md are out of the state now
+		dropUnusedWords(this.path, stamped);
+	}
+
+	/** Removes word lists nothing names any more: at the start, for what a crash left. */
+	dropUnusedWords(): void {
+		try {
+			this.locked(() => {
+				const read = this.read();
+				if (read.ok) dropUnusedWords(this.path, read.state);
+			});
+		} catch (err) {
+			console.error(`gh-broker: old word lists were not removed (${errnoCode(err) ?? "the state file is busy"})`);
+		}
 	}
 
 	/** A reset or import that landed since the last read is never written over. */
@@ -702,8 +728,7 @@ export class ScrubStore {
  */
 export function archiveFileName(chainName: string, identity?: ArchiveIdentity): string {
 	if (identity === undefined) return `${encodeURIComponent(chainName)}.json`;
-	const key = createHash("sha256").update(identity.scrubId).digest("hex").slice(0, 32);
-	return `scrub-${key}-${identity.oldId}.json`;
+	return `scrub-${scrubKey(identity.scrubId)}-${identity.oldId}.json`;
 }
 
 /** A scrub's archive from its file's text; anything else in the file is an error. */

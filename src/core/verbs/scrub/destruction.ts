@@ -22,8 +22,8 @@
  * This read covers every field of §3b: the repo GET's counts and flags, the projects
  * list, releases and their assets, deploy keys, Actions artifacts, the repo/secret counts
  * (repo, environment, Dependabot, Codespaces — counts only, never values), repository
- * security advisories, and — via one GraphQL query — the PR, discussion and Packages
- * counts. Every list goes through the strict reader (rest.ts readList): a list the API
+ * security advisories, the PR and discussion counts via one GraphQL query, and the linked
+ * packages from their own reader. Every list goes through the strict reader (rest.ts readList): a list the API
  * answers wrongly, or one past its walk cap, is `null` with its reason in `unread`, never
  * zero or short. The growth check compares only the fields both sides read; a reserve over
  * an unknown field is refused before any code is asked for.
@@ -58,6 +58,117 @@ export interface DestructionIdentities {
 	secrets?: { repo?: string[]; environment?: string[]; dependabot?: string[]; codespaces?: string[] };
 }
 
+/** The package types of GitHub, all of which are read. */
+export const PACKAGE_TYPES = ["container", "docker", "maven", "npm", "nuget", "rubygems"] as const;
+export type PackageType = (typeof PACKAGE_TYPES)[number];
+
+/** One package linked to the repo. `versions` is missing where GitHub gives no count; `url` is there only for an
+ * address on github.com. */
+export interface LinkedPackage {
+	id: number;
+	type: string;
+	name: string;
+	versions?: number;
+	visibility: string;
+	url?: string;
+}
+
+/** Where a name to look up came from. `by: "broker"` is only ever set by the broker. */
+export type NameSource =
+	| { by: "broker"; source: "repo" | "open" }
+	| { by: "broker"; source: "file" | "run"; file: string; line: number }
+	| { by: "agent"; source: "history" | "logs" | "other" };
+
+export interface LookName {
+	type: PackageType;
+	name: string;
+	from: NameSource;
+}
+
+/** A name that was looked up. `link`: a package of that name exists, linked to this repo or not. */
+export type LookedName = LookName & { link?: "here" | "elsewhere" };
+
+/** The packages behind the `packages` count, the names looked up, and what couldn't be looked at. */
+export interface LinkedPackages {
+	packages: LinkedPackage[];
+	looked: LookedName[];
+	gaps?: string[];
+}
+
+/** Every package of one owner, with the id of the repo each is linked to, or why that is unknown. */
+export type OwnerPackages = { known: true; rows: Array<{ entry: LinkedPackage; repo: number | null }> } | { known: false; why: string };
+
+export const isPackageType = (value: unknown): value is PackageType => PACKAGE_TYPES.some((type) => type === value);
+
+/** A name as it goes into an address, and as two names are compared: an image's name has no case. */
+export const sentName = (type: string, name: string): string => (type === "container" || type === "docker" ? name.toLowerCase() : name);
+
+/** The names to look up again for a chain: what its open recorded. A package of the lists becomes the broker's own name;
+ * a name of the agent's stays the agent's. */
+export function recordedNames(linked: LinkedPackages | undefined): LookName[] {
+	const agents = (linked?.looked ?? []).flatMap(({ type, name, from }): LookName[] => (from.by === "agent" ? [{ type, name, from }] : []));
+	const ofAgent = (type: string, name: string): boolean =>
+		agents.some((a) => a.type === type && sentName(type, a.name) === sentName(type, name));
+	const listed = (linked?.packages ?? []).flatMap(({ type, name }): LookName[] =>
+		isPackageType(type) && !ofAgent(type, name) ? [{ type, name, from: { by: "broker", source: "open" } }] : []
+	);
+	return [...listed, ...agents];
+}
+
+/** How one call of the tool reads packages; made anew for each call. */
+export interface PackageLook {
+	/** How many repos the call covers. */
+	repos: number;
+	/** Whether files and runs are read for names. */
+	files: boolean;
+	/** Names to look up for this repo, beside its own. */
+	names: LookName[];
+	/** The owner check and the lists, by owner in lower case, shared by the repos of one call. */
+	lists: Map<string, Promise<OwnerPackages>>;
+}
+
+/** The packages linked to a repo, or why they are unknown (`src/scrub/packages.ts`). */
+export type PackagesReader = (repo: {
+	owner: string;
+	ownerType: "Organization" | "User";
+	repoId: number;
+	names: LookName[];
+	lists?: Map<string, Promise<OwnerPackages>>;
+	/** The read right before a delete: the lists alone. */
+	last?: boolean;
+}) => Promise<({ known: true; items: LinkedPackage[] } & Pick<LinkedPackages, "looked" | "gaps">) | { known: false; why: string }>;
+
+/** Who reads the packages of the repository just read, or why nothing can. */
+function packagesOwner(
+	data: { owner?: { type?: unknown; login?: unknown } | null },
+	owner: string,
+	packages: PackagesReader | undefined
+): { packages: PackagesReader; ownerType: "Organization" | "User" } | { why: string } {
+	if (packages === undefined) return { why: "got no packages reader" };
+	const ownerType = data.owner?.type;
+	if (ownerType !== "Organization" && ownerType !== "User") return { why: "got no owner type from the repository" };
+	// A moved repository is answered under its new owner: the old owner's lists would count 0.
+	const login = data.owner?.login;
+	if (typeof login === "string" && login.toLowerCase() !== owner.toLowerCase())
+		return { why: `found that the repository now belongs to another owner than ${owner}` };
+	return { packages, ownerType };
+}
+
+/** The packages linked to a repo from the lists alone, read anew; for the look right before a delete. */
+export async function readLinkedNow(
+	octokit: Octokit,
+	owner: string,
+	repo: string,
+	repoId: number,
+	opts: { signal?: AbortSignal; packages?: PackagesReader } = {}
+): Promise<{ known: true; linked: LinkedPackages } | { known: false; why: string }> {
+	const res = await req(octokit, "GET /repos/{owner}/{repo}", { owner, repo, ...withSignal(opts) });
+	const reader = packagesOwner(res.data, owner, opts.packages);
+	if ("why" in reader) return { known: false, why: reader.why };
+	const read = await reader.packages({ owner, ownerType: reader.ownerType, repoId, names: [], last: true });
+	return read.known ? { known: true, linked: { packages: read.items, looked: [] } } : read;
+}
+
 /** What can stop a scrub, read whole or not at all. */
 export interface RepoStops {
 	archived: boolean;
@@ -84,6 +195,8 @@ export interface DestructionSet {
 	/** Shown only: their growth never counts as the set having grown (user ruling). */
 	stars: number | null;
 	watchers: number | null;
+	/** The linked packages, set whenever `packages` was read. Packages are compared by id here. */
+	linked?: LinkedPackages;
 	/** The entries' identities (§3c): a deleted fork replaced by a new one is growth. */
 	identities?: DestructionIdentities;
 	/** What the credential cannot see: `forks` is how many more forks GitHub counts than the list shows; `discussions`, that the
@@ -169,75 +282,6 @@ const graphql = (
 
 const totalCount = (node: unknown): number | null => count(gqlOptional(recordOf(node), "totalCount"));
 
-/** The most pages the package walk reads (100 a page); past it the names are unknown. */
-const PACKAGES_PAGES = 10;
-
-/**
- * Every package on the repository: the first page came with the count query, the rest
- * follow `pageInfo`. Returns the names (several packages of different types may share
- * one) once the read is proven complete, else null, so the caller reports the packages as
- * unknown. Complete means: every page repeats the same total, every entry has a name and
- * an id, the ids are unique, and the number of unique ids is the total.
- */
-async function readPackageNames(
-	octokit: Octokit,
-	owner: string,
-	repo: string,
-	firstPage: Record<string, unknown> | undefined,
-	signal: { signal?: AbortSignal }
-): Promise<string[] | null> {
-	const total = totalCount(firstPage);
-	if (total === null) return null;
-	const names: string[] = [];
-	const ids = new Set<string>();
-	let page = firstPage;
-	for (let pages = 0; pages < PACKAGES_PAGES; pages++) {
-		if (totalCount(page) !== total) return null; // a total that moves between pages or is missing
-		const nodes = gqlOptional(page, "nodes");
-		if (nodes !== undefined) {
-			if (!Array.isArray(nodes)) return null;
-			for (const node of nodes) {
-				const entry = recordOf(node);
-				const name = entry?.name;
-				const id = entry?.id;
-				if (typeof name !== "string" || name === "" || typeof id !== "string" || id === "") return null;
-				if (ids.has(id)) return null; // the same package twice can't stand in for a missing one
-				ids.add(id);
-				names.push(name);
-			}
-		}
-		const info = recordOf(gqlOptional(page, "pageInfo"));
-		if (gqlOptional(info, "hasNextPage") !== true) return ids.size === total ? names : null;
-		const cursor = gqlOptional(info, "endCursor");
-		if (typeof cursor !== "string" || cursor === "") return null;
-		const next = await graphql(
-			octokit,
-			`
-				query ($owner: String!, $repo: String!, $after: String!) {
-					repository(owner: $owner, name: $repo) {
-						packages(first: 100, after: $after) {
-							totalCount
-							pageInfo {
-								hasNextPage
-								endCursor
-							}
-							nodes {
-								id
-								name
-							}
-						}
-					}
-				}
-			`,
-			{ owner, repo, after: cursor },
-			signal
-		);
-		page = recordOf(gqlOptional(recordOf(gqlOptional(next, "repository")), "packages"));
-		if (!page) return null;
-	}
-	return null;
-}
-
 /**
  * Read the destruction set for `owner/repo`. `repoId` selects the org secrets whose
  * selected-repos list held the repo. Throws on any failed request — the caller refuses
@@ -248,7 +292,7 @@ export async function readDestructionSet(
 	owner: string,
 	repo: string,
 	repoId: number,
-	opts: { signal?: AbortSignal } = {}
+	opts: { signal?: AbortSignal; packages?: PackagesReader; look?: PackageLook } = {}
 ): Promise<DestructionSet> {
 	const res = await req(octokit, "GET /repos/{owner}/{repo}", { owner, repo, ...withSignal(opts) });
 	const d = res.data; // the map's typed repo shape
@@ -425,9 +469,7 @@ export async function readDestructionSet(
 		unread["secrets.environment"] = "did not cover environments: the owner is not an organization";
 	}
 
-	// The GraphQL counts: PRs, discussions and Packages share the repository object. The
-	// packages connection names its nodes, and GitHub's rule is that a connection read
-	// for nodes carries `first` or `last`, so it asks for a page of 100 and walks the rest.
+	// The GraphQL counts: PRs and discussions share the repository object.
 	const graph = await graphql(
 		octokit,
 		`
@@ -439,42 +481,39 @@ export async function readDestructionSet(
 					discussions {
 						totalCount
 					}
-					packages(first: 100) {
-						totalCount
-						pageInfo {
-							hasNextPage
-							endCursor
-						}
-						nodes {
-							id
-							name
-						}
-					}
 				}
 			}
 		`,
 		{ owner, repo },
 		opts
 	);
-	if (graph) {
-		// The document's repository node: checked (a non-object is a mistyped read).
-		const repositoryRaw = gqlOptional(graph, "repository");
-		const repository = recordOf(repositoryRaw);
-		if (repository) {
-			set.pullRequests = totalCount(gqlOptional(repository, "pullRequests"));
-			set.discussions = totalCount(gqlOptional(repository, "discussions"));
-			const packagesNode = recordOf(gqlOptional(repository, "packages"));
-			const total = totalCount(packagesNode);
-			const names = await readPackageNames(octokit, owner, repo, packagesNode, opts);
-			// The names must agree with the total: when they don't (or can't be read) the
-			// packages are unknown, never "unchanged".
-			set.packages = total !== null && names !== null ? total : null;
-			if (names !== null && Array.isArray(gqlOptional(packagesNode, "nodes"))) identities.packages = names;
-		}
+	// The document's repository node: checked (a non-object is a mistyped read).
+	const repository = recordOf(gqlOptional(graph, "repository"));
+	if (repository) {
+		set.pullRequests = totalCount(gqlOptional(repository, "pullRequests"));
+		set.discussions = totalCount(gqlOptional(repository, "discussions"));
 	}
 	// Whatever is still unknown has its reason (stars and watchers are shown, never compared).
-	for (const key of ["pullRequests", "discussions", "packages"] as const)
-		if (set[key] === null) unread[key] = "got no count from the GraphQL read";
+	for (const key of ["pullRequests", "discussions"] as const) if (set[key] === null) unread[key] = "got no count from the GraphQL read";
+
+	// Packages have their own reader, with its own token and its own time limits. Without
+	// one they are unknown: no path from here gives a count of 0 that wasn't read.
+	const reader = packagesOwner(d, owner, opts.packages);
+	if ("why" in reader) unread.packages = reader.why;
+	else {
+		const own: LookName = { type: "container", name: sentName("container", repo), from: { by: "broker", source: "repo" } };
+		const read = await reader.packages({
+			owner,
+			ownerType: reader.ownerType,
+			repoId,
+			names: [own, ...(opts.look?.names ?? [])],
+			...(opts.look ? { lists: opts.look.lists } : {})
+		});
+		if (read.known) {
+			set.packages = read.items.length;
+			set.linked = { packages: read.items, looked: read.looked, ...(read.gaps ? { gaps: read.gaps } : {}) };
+		} else unread.packages = read.why;
+	}
 	if (Object.keys(unread).length > 0) set.unread = unread;
 	set.identities = identities;
 	return set;

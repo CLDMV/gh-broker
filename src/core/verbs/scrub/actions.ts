@@ -83,15 +83,11 @@ const LOSSES = ["release.tags"] as const;
 const ONLY_LOSS = `is a list of names, and the only one is ${quoted(LOSSES)}`;
 
 /** The losses a call takes on; a batch names them per item. */
-const losses = (description: string): Arg<string[]> => {
-	const one = oneOf(LOSSES);
-	return {
-		...listOf(one, description),
-		// An empty list takes on nothing.
-		is: (v): v is string[] => Array.isArray(v) && v.every((entry) => one.is(entry)),
-		fault: (_value, name, item) => `${item === undefined ? "" : `items[${item}]: `}"${name}" ${ONLY_LOSS}`
-	};
-};
+const losses = (description: string): Arg<string[]> => ({
+	// An empty list takes on nothing.
+	...listOf(oneOf(LOSSES), description, { empty: true }),
+	fault: (_value, name, item) => `${item === undefined ? "" : `items[${item}]: `}"${name}" ${ONLY_LOSS}`
+});
 
 /** A dispatch's inputs. Their names are the caller's, so a refusal gives none but the broker's own `dry_run`. */
 const inputTexts = (description: string): Arg<Record<string, string>> => ({
@@ -320,6 +316,23 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 		args: { scrubToken: optional(scrubToken) }
 	},
 	{
+		action: "issue_search",
+		budget: null,
+		description:
+			'Search every issue\'s title, text and comments, their earlier versions and earlier titles for the values to be removed, and say by number what holds one. The first call sends "words" (nothing to search for is an empty list with a "reason"); later calls leave them out. It works about a minute a call: call it again until all are searched. No code and no budget.',
+		args: {
+			words: optional(
+				listOf(
+					text(undefined, { empty: true }),
+					"the values to be removed, one each: at most 100, each of 4 to 100 characters with that many letters or digits",
+					{ empty: true }
+				)
+			),
+			reason: optional(text('why there is nothing to search for; only with an empty "words" list')),
+			scrubToken
+		}
+	},
+	{
 		action: "repo_create",
 		budget: "create",
 		description:
@@ -405,7 +418,13 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 		budget: "placeholders",
 		description:
 			"Create a placeholder issue so a PR's number isn't reused: only when nextNumber has no moved-out node, and never past the highest number the chain must preserve. Takes no title: the broker writes it. On a pull request's number send kind \"pull\": it makes a closed notice issue that stays, or closes one that is still open.",
-		args: { kind: optional(oneOf(["pull"], "for a number that was a pull request's")), scrubToken }
+		args: {
+			kind: optional({
+				...oneOf(["pull"], "for a number that was a pull request's"),
+				fault: (_value, name) => `"${name}" is "pull" or left out`
+			}),
+			scrubToken
+		}
 	},
 	{
 		action: "placeholder_delete",

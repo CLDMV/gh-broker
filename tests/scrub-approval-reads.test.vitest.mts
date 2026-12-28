@@ -53,16 +53,16 @@ async function reserved(kind: Kind) {
 describe("an approval's reads", () => {
 	it.each<[Kind, Partial<Record<(typeof READS)[number], number>>]>([
 		["open", { identity: 1, destructionSet: 1, holdingIssues: 1, maxIssueNumber: 1 }],
-		["npm_ack", { destructionSet: 1, npmProvenance: 1 }],
-		["batch", { identity: 1, destructionSet: 1 }],
+		["npm_ack", { identity: 1, destructionSet: 1, npmProvenance: 1 }],
+		["batch", { identity: 1, destructionSet: 1, npmProvenance: 1 }],
 		["delete", { identity: 3, destructionSet: 1, npmProvenance: 1, allIssues: 2, holdingIssues: 1, maxIssueNumber: 1, ownerRepoList: 2 }]
-	])("%s makes as many as before", async (kind, expected) => {
+	])("%s makes this many reads", async (kind, expected) => {
 		const { consume, counted } = await reserved(kind);
 		await consume();
 		expect(counted()).toEqual(expected);
 	});
 
-	it("a delete draw makes as many as before", async () => {
+	it("a delete draw makes this many reads", async () => {
 		const { h, consume } = await reserved("batch");
 		await consume();
 		for (const name of READS) vi.mocked(h.github[name]).mockClear();
@@ -83,12 +83,12 @@ describe("an approval's reads", () => {
 		["open", "the destruction set could not be re-read (no)"],
 		["npm_ack", "the npm provenance could not be read (no)"],
 		["batch", "the destruction set could not be read (no)"]
-	])("%s: a refusal thrown inside a read is wrapped and voids", async (kind, words) => {
+	])("%s: a refusal thrown inside a read is wrapped and keeps the approval", async (kind, words) => {
 		const { h, consume } = await reserved(kind);
 		const refusal = new ScrubRefusal("no", { scrub: { action: "reserve" } });
 		vi.mocked(kind === "npm_ack" ? h.github.npmProvenance : h.github.destructionSet).mockRejectedValue(refusal);
 		await expect(consume()).rejects.toThrow(words);
-		expect(h.readState().reservation).toBeNull();
+		expect(h.readState().reservation).not.toBeNull();
 	});
 });
 

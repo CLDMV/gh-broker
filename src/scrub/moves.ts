@@ -119,8 +119,8 @@ export type Seen =
 	| ({ is: "arrived" } & Arrival)
 	/** Still where the request would take it from. */
 	| { is: "there"; number: number }
-	/** Can't tell. `apart` is set where only a person or root can get on. */
-	| { is: "unknown"; why: string; apart?: boolean }
+	/** Can't tell. `apart` is set where only a person or root can get on; `unread` is what the search failed with. */
+	| { is: "unknown"; why: string; apart?: boolean; unread?: unknown }
 	| { is: "unreachable"; error: unknown };
 
 export type MoveReads = Pick<ScrubGithub, "issueNodeById" | "findTransferredIssue" | "issuesAt" | "issueAt">;
@@ -356,10 +356,12 @@ async function searchHolding(
 	const { record, nodeId, key } = move;
 	const which = `the transfer record for issue #${record.originalNumber} (node ${nodeId}) could not be adopted`;
 	const recovery = `The chain is halted until the record resolves; the recovery is root's "${rootResolve(chain, nodeId)}"`;
+	let answered = false;
 	try {
 		const state = ctx.state();
 		const leftOut = new Set([...recordedNodes(state), ...found.flatMap((a) => a.nodes.flatMap((n) => n.nodeId ?? []))]);
 		const hit = await ctx.reads.findTransferredIssue(chain.oldId, record.createdAt ?? "", leftOut);
+		answered = true;
 		// A move that a look has already settled is no longer a rival for what the search finds.
 		const own = [key, ...found.flatMap((a) => a.keys), ...also.map((m) => m.key)];
 		const rivals = hit && record.createdAt ? pendingAt(state, { scrub: { scrubId: ctx.scrubId }, chain }, record.createdAt, own) : [];
@@ -374,7 +376,8 @@ async function searchHolding(
 			};
 		return { is: "arrived", to: "holding", keys: [key], nodes: [{ nodeId: hit.nodeId, number: hit.number }], searched: true };
 	} catch (err) {
-		return { is: "unknown", apart: true, why: `${which}: ${sentence(errMessage(err))} ${recovery}` };
+		const why = `${which}: ${sentence(errMessage(err))} ${recovery}`;
+		return { is: "unknown", apart: true, why, ...(answered ? {} : { unread: err }) };
 	}
 }
 
@@ -524,7 +527,7 @@ export type Outcome =
 	| { is: "waiting"; number?: number; error?: unknown; held?: string }
 	/** A repeat was refused, which says nothing about the request before it. */
 	| { is: "refused-again"; error: unknown }
-	| { is: "unknown"; why: string; apart?: boolean; error?: unknown }
+	| { is: "unknown"; why: string; apart?: boolean; unread?: unknown; error?: unknown }
 	/** A look failed. `sent` says whether this call sent anything. */
 	| { is: "unreachable"; sent: boolean; error: unknown };
 
@@ -646,7 +649,8 @@ export async function settleMoves(
 
 /** A look that didn't end a move, as the outcome of a call that sent nothing. */
 export function unconfirmed(seen: Seen): Outcome {
-	if (seen.is === "unknown") return { is: "unknown", why: seen.why, apart: seen.apart };
+	if (seen.is === "unknown")
+		return { is: "unknown", why: seen.why, apart: seen.apart, ...(seen.unread === undefined ? {} : { unread: seen.unread }) };
 	if (seen.is === "unreachable") return { is: "unreachable", sent: false, error: seen.error };
 	if (seen.is === "there") return { is: "waiting", number: seen.number };
 	return { is: "seen", arrival: seen };

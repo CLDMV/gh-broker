@@ -131,7 +131,7 @@ describe("an unknown field at the consuming steps, with the reasons (11, 15)", (
 	it.each([
 		["a total that doesn't match the names", unknownSecrets, SECRETS],
 		["a missing wiki flag", unknownWiki, WIKI]
-	])("a delete draw refuses %s, drops the item and deletes nothing", async (_what, live, text) => {
+	])("a delete draw refuses %s, leaves the item ready and deletes nothing", async (_what, live, text) => {
 		const h = harness({ grants: [grantFixture()] });
 		(h.github.destructionSet as Mock).mockResolvedValue(live());
 		await expect(h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", ...ARGS })).rejects.toThrow(

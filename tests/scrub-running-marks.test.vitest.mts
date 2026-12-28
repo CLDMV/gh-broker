@@ -21,10 +21,11 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync } from "node:fs";
-import { rmSync, statSync, symlinkSync } from "node:fs";
+import { rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import * as lock from "../src/lock.ts";
 import { ScrubStore } from "../src/scrub/store.ts";
+import { createScrub } from "../src/scrub/setup.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
 import { hashToken } from "../src/scrub/reservations.ts";
 import { chainFixture, cleanHarnessDirs, grantFixture, harness } from "./scrub-batch-harness.mts";
@@ -149,6 +150,19 @@ describe("the daemon's start", () => {
 		expect(readdirSync(running).sort()).toEqual(["mine", "no-process", "theirs"]);
 		mine();
 	});
+
+	it("keeps scrub off when the folder can't be made", async () => {
+		const dir = folder();
+		writeFileSync(join(dir, "running"), "");
+		const config = {
+			otp: { seed: "cred:otp", statePath: join(dir, "otp-state.json") },
+			scrub: { credential: "cred:pat", otpSeed: "cred:seed" }
+		};
+		const secrets = { has: (ref: string) => ref !== "cred:otp", resolve: () => "A".repeat(32) };
+		const wiring = await createScrub(config as never, secrets as never, async () => 1);
+		expect(wiring.problem()).toMatch(/^its state folder could not be created \(EEXIST/);
+		expect(wiring.service).toBeUndefined();
+	});
 });
 
 type Harness = ReturnType<typeof harness>;
@@ -240,7 +254,7 @@ describe("no mark, no call", () => {
 		h.gate.authorizeOnce.mockClear();
 		const file = `${h.statePath}.lock`;
 		symlinkSync(`${process.ppid}:other`, file);
-		await expect(run()).rejects.toThrow(new Error(`Nothing was run: ${lock.heldText(h.statePath, process.ppid, file)}`));
+		await expect(run()).rejects.toMatchObject({ message: `Nothing was run: ${lock.heldText(h.statePath, process.ppid, file)}` });
 		expect(readFileSync(h.statePath, "utf8")).toBe(before);
 		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
 		expect(github).not.toHaveBeenCalled();

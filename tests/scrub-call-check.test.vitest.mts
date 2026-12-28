@@ -16,6 +16,7 @@
 
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { SCRUB_ACTIONS, SCRUB_LIST, SCRUB_SCHEMA } from "../src/core/verbs/scrub/actions.ts";
+import { packageList } from "../src/scrub/reservations.ts";
 import { ScrubService } from "../src/scrub/service.ts";
 import { chainFixture, cleanHarnessDirs, grantFixture, harness, iso, T0 } from "./scrub-batch-harness.mjs";
 
@@ -67,6 +68,7 @@ const VALID: Array<Record<string, unknown>> = [
 	{ action: "issue_edit", issue: 1, comment: 2, body: "b", ...T },
 	{ action: "dispatch", entry: "org-onboarding.yml", inputs: { dry_run: "false" }, ...T },
 	{ action: "restore_waive", kind: "secret_access", item: "i", reason: "r", ...T },
+	{ action: "issue_search", words: ["made-up-word"], reason: "r", ...T },
 	...[
 		"repo_create",
 		"settings_snapshot",
@@ -170,6 +172,23 @@ describe("a call with something wrong is refused", () => {
 	});
 });
 
+describe("words the list gives a refusal", () => {
+	it.each([
+		["an action without arguments", { action: "session_status", extra: 1 }, "it takes no arguments"],
+		["no step", { ...BATCH, step: undefined }, `needs a "step": "open", "delete" or "npm_ack"`],
+		["an unknown step", { ...BATCH, step: MARK }, `needs a "step": "open", "delete" or "npm_ack"`],
+		["a placeholder kind", { action: "placeholder_create", kind: MARK, ...T }, `"kind" is "pull" or left out`]
+	] as Array<[string, Record<string, unknown>, string]>)("%s", (_what, args, said) => {
+		expect(refused(args)).toContain(said);
+	});
+});
+
+describe("a stored package name with a line break", () => {
+	it("is shown quoted and escaped", () => {
+		expect(packageList(["ok", "Bad\nName"])).toBe('ok, "Bad\\nName"');
+	});
+});
+
 describe("an input's type refusal", () => {
 	const send = (inputs: Record<string, unknown>) => refused({ action: "dispatch", entry: "e", inputs, ...T });
 
@@ -188,7 +207,7 @@ describe("the call's own token and code in a second place", () => {
 		["as the session", { ...RESERVE, ...REPO, kind: "delete", session: TOKEN }, `"session"`],
 		["inside a text", { action: "issue_edit", issue: 1, body: `x${TOKEN}y`, ...T }, `"body"`],
 		["in an item", { ...BATCH, items: [ITEM, { ...ITEM, repo: TOKEN }] }, `"repo"`],
-		["as a name", { action: "abort", [TOKEN]: 1, ...T }, "scrubToken"],
+		["as a name", { action: "abort", [TOKEN]: 1, ...T }, "the name of an argument"],
 		["deep down", { action: "abort", x: nested(100_000, TOKEN), ...T }, "scrubToken"],
 		["the code with separators", { action: "session_open", ...CONSUME, reservationId: "123 456" }, `"otp"`]
 	];
@@ -297,9 +316,11 @@ describe("a scrubId that matched nothing isn't repeated", () => {
 });
 
 describe("what matched nothing isn't repeated by the handlers", () => {
+	const confirmed = { attempted: iso(T0), confirmed: iso(T0) };
+	const created = { phase: "created", newId: 11, delete: confirmed, create: confirmed };
 	const ARGS = { session: "sess-1", scrubToken: "tok-1" };
 	const open = { action: "reserve", kind: "open", ...ARGS, scrubId: "scrub-9", budgets: {} };
-	const rows: Array<[string, Record<string, unknown>, string]> = [
+	const rows: Array<[string, Record<string, unknown>, string, Record<string, unknown>?]> = [
 		["a grant", { action: "batch_cancel", grantId: MARK, ...ARGS }, "no batch grant with this id"],
 		["a draw's grant", { action: "batch_draw", grantId: MARK, ...REPO, ...ARGS }, "no batch grant with this id"],
 		[
@@ -313,11 +334,11 @@ describe("what matched nothing isn't repeated by the handlers", () => {
 			{ ...BATCH, ...ARGS, items: [{ owner: "example-org", repo: MARK }] },
 			`item 1: no repo at the "owner" and "repo" given`
 		],
-		["an issue", { action: "issue_transfer_back", originalNumber: 9191, scrubToken: "tok-1" }, `has this "originalNumber"`],
-		["a node", { action: "placeholder_delete", node: MARK, scrubToken: "tok-1" }, `the "node" given is not a placeholder`]
+		["an issue", { action: "issue_transfer_back", originalNumber: 9191, scrubToken: "tok-1" }, `has this "originalNumber"`, created],
+		["a node", { action: "placeholder_delete", node: MARK, scrubToken: "tok-1" }, `the "node" given is not a placeholder`, created]
 	];
-	it.each(rows)("%s", async (_what, args, said) => {
-		const h = harness({ grants: [grantFixture()] });
+	it.each(rows)("%s", async (_what, args, said, chain) => {
+		const h = harness({ grants: [grantFixture()], ...(chain ? { chains: [chainFixture(chain)] } : {}) });
 		const error = await h.call(args).then(
 			() => new Error("the call ran"),
 			(err) => err
@@ -391,7 +412,9 @@ describe("what matched nothing isn't repeated by the handlers", () => {
 
 	it("gives the place of a hex text that is no commit, not the text", async () => {
 		const movedOut = { "node-1": { originalNumber: 1, resolution: "transferred-back", landedNumber: 1, landedNode: "l-1" } };
-		const h = harness({ chains: [chainFixture({ phase: "walked", newId: 11, nextNumber: 2, movedOut })] });
+		const h = harness({
+			chains: [chainFixture({ phase: "walked", newId: 11, nextNumber: 2, movedOut, create: { attempted: iso(T0), confirmed: iso(T0) } })]
+		});
 		Object.assign(h.github, {
 			defaultBranch: vi.fn(async () => "main"),
 			issueBody: vi.fn(async () => "first\nat aaaaaaa1 now"),

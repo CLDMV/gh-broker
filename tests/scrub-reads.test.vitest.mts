@@ -17,12 +17,23 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { whyUnread } from "../src/core/verbs/scrub/rest.ts";
-import { ownerList, readNow, whenUnread, whereIs, type Named } from "../src/scrub/reads.ts";
+import { goneFromList, ownerList, readNow, shownByList, whereIs, type Named } from "../src/scrub/reads.ts";
 import { ScrubService } from "../src/scrub/service.ts";
 
 const http = (status: number, headers: Record<string, string> = {}, message = "no") =>
 	Object.assign(new Error(message), { status, response: { status, headers } });
 const gql = (...types: string[]) => Object.assign(new Error("gql"), { graphqlErrors: types.map((type) => ({ type })) });
+
+describe("what an owner's list proves", () => {
+	it.each([
+		["lacks the repo", { present: false, complete: true }, { gone: true, shown: false }],
+		["has the repo", { present: true, complete: true }, { gone: false, shown: true }],
+		["lacks the repo, but isn't complete", { present: false, complete: false }, { gone: false, shown: false }],
+		["has the repo, but isn't complete", { present: true, complete: false }, { gone: false, shown: false }]
+	])("a list that %s", (_name, listed, proves) => {
+		expect({ gone: goneFromList(listed), shown: shownByList(listed) }).toEqual(proves);
+	});
+});
 
 describe("why a read failed", () => {
 	it.each<[string, unknown, string]>([
@@ -79,16 +90,6 @@ describe("readNow", () => {
 		expect(signal?.aborted).toBe(true);
 		fail?.(new Error("late"));
 		await new Promise((resolve) => setImmediate(resolve));
-	});
-
-	it("says what stays after each stage", () => {
-		expect((["reserve", "code", "draw", "sent", "drawn"] as const).map((s) => whenUnread(s).stays)).toEqual([
-			false,
-			true,
-			true,
-			false,
-			false
-		]);
 	});
 });
 
