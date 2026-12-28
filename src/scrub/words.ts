@@ -23,7 +23,8 @@ const DECODE_ROUNDS = 3;
 /** A text in one form. cuts[i] is 1 where something was removed right before character i; it has one more entry than
  * the text has characters. */
 type Form = { text: string; cuts: Uint8Array };
-type Forms = { plain: Form; markup: Form; letters: Form[]; address: Form };
+/** Every form a text is searched in. Each is added to the text as it stands, none takes its place. */
+type Forms = { written: Form; plain: Form[]; markup: Form[]; letters: Form[]; address: Form[] };
 
 /** One encoded character: a %xx run that is one UTF-8 character, a numeric entity, or one of the common named ones. */
 const ENCODED =
@@ -38,11 +39,15 @@ const NAMED: ReadonlyMap<string, string> = new Map([
 	["shy", "\u00ad"]
 ]);
 const INVISIBLE = /[\p{M}\p{Cf}]+/gu;
-const MARKUP = /[*_~`\\]+/g;
+/** The target of a markdown link. It takes no bracket, so that a text of openings only is read in one pass. */
+const LINKS = /\]\([^()[\]\n]*\)/g;
+const MARKUP = /[*_~`\\[\]]+/g;
 const LINE_BREAKS = /[\n\r\u2028\u2029]+/g;
 const UNCOUNTED = /[^\p{L}\p{N}]+/gu;
 const COUNTED = /[\p{L}\p{N}]/u;
 const DIGIT = /\p{Nd}/u;
+/** Numbers that aren't digits where they stand, say a footnote sign, and may become digits in the normal form. */
+const OTHER_NUMBERS = /\p{No}+/gu;
 const ADDRESS = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 
 /** What an encoded piece stands for; the piece itself where it stands for nothing. */
@@ -121,22 +126,59 @@ function withoutTags(form: Form): Form {
 	return without(form, drop);
 }
 
-function formsOf(value: string): Forms {
-	let text = value;
-	for (let round = 0; round < DECODE_ROUNDS; round++) text = text.replace(ENCODED, decoded);
-	const normal = text.normalize("NFKD").toLowerCase();
-	const visible = withoutAll({ text: normal, cuts: new Uint8Array(normal.length + 1) }, INVISIBLE);
-	const plain = spaced(visible);
-	const markup = spaced(withoutAll(withoutAll(withoutTags(visible), MARKUP), LINE_BREAKS));
-	const letters = [plain, markup].map((form) => withoutAll(form, UNCOUNTED));
+/** The text in its normal form, lower case. What another number becomes is cut off from the digits around it. */
+function normalised(value: string): Form {
+	let normal = "";
+	let from = 0;
+	const ends: number[] = [];
+	for (const match of value.matchAll(OTHER_NUMBERS)) {
+		normal += value.slice(from, match.index).normalize("NFKD");
+		ends.push(normal.length);
+		normal += match[0].normalize("NFKD");
+		ends.push(normal.length);
+		from = match.index + match[0].length;
+	}
+	normal += value.slice(from).normalize("NFKD");
+	const cuts = new Uint8Array(normal.length + 1);
+	for (const at of ends) cuts[at] = 1;
+	return { text: normal.toLowerCase(), cuts };
+}
+
+/** The forms without markup: tags removed, and tags left in, because a "<" in running text takes all up to the next ">". */
+function bare(visible: Form): Form[] {
+	return [withoutTags(visible), visible].map((form) => spaced(withoutAll(withoutAll(withoutAll(form, LINKS), MARKUP), LINE_BREAKS)));
+}
+
+function addressed(plain: Form): Form {
 	const brackets = new Uint8Array(plain.text.length);
 	for (let at = plain.text.indexOf("[.]"); at >= 0; at = plain.text.indexOf("[.]", at + 3)) {
 		brackets[at] = 1;
 		brackets[at + 2] = 1;
 	}
 	const dotted = without(plain, brackets);
-	const address = { text: dotted.text.replace(/[-_]/g, "."), cuts: dotted.cuts };
-	return { plain, markup, letters, address };
+	return { text: dotted.text.replace(/[-_]/g, "."), cuts: dotted.cuts };
+}
+
+function formsOf(value: string): Forms {
+	// Decoding can eat the start of a word, so the text before each round is searched too.
+	const sources = [value];
+	for (let text = value, round = 0; round < DECODE_ROUNDS; round++) {
+		const next = text.replace(ENCODED, decoded);
+		if (next === text) break;
+		sources.push((text = next));
+	}
+	const written = { text: value.toLowerCase(), cuts: new Uint8Array(value.toLowerCase().length + 1) };
+	const forms: Forms = { written, plain: [], markup: [], letters: [], address: [] };
+	for (const source of sources) {
+		const visible = withoutAll(normalised(source), INVISIBLE);
+		const plain = spaced(visible);
+		const markup = bare(visible);
+		forms.plain.push(plain);
+		forms.markup.push(...markup);
+		forms.letters.push(...[plain, ...markup].map((form) => withoutAll(form, UNCOUNTED)));
+		forms.address.push(addressed(plain));
+	}
+	return forms;
 }
 
 /** The letters and digits of a text. */
@@ -145,19 +187,26 @@ const counted = (text: string): string[] => [...text].filter((c) => COUNTED.test
 /** What one word is looked for as: each entry is a text and the forms of a place it is looked for in. */
 type Needle = { word: string; in: (forms: Forms) => Form[] };
 
+/** The word as it reads once nothing in it is encoded any more. */
+const decodedPlain = (forms: Forms): string => forms.plain.at(-1)?.text.trim() ?? "";
+
 function needlesOf(word: string): Needle[] {
 	const forms = formsOf(word);
-	const plain = forms.plain.text.trim();
-	const signs = counted(plain);
 	const needles: Needle[] = [];
 	// A form that lost most of the word, say a word in angle brackets without its tags, isn't looked for.
-	const add = (text: string, places: (forms: Forms) => Form[]): void => {
+	const add = (form: Form, places: (forms: Forms) => Form[]): void => {
+		const text = form.text.trim();
 		if (counted(text).length >= LEAST_COUNTED) needles.push({ word: text, in: places });
 	};
-	add(plain, (f) => [f.plain]);
-	add(forms.markup.text.trim(), (f) => [f.markup]);
-	if (signs.length >= LETTERS_FROM && signs.filter((c) => !DIGIT.test(c)).length >= LEAST_COUNTED) add(signs.join(""), (f) => f.letters);
-	if (ADDRESS.test(plain)) add(plain, (f) => [f.address]);
+	add(forms.written, (f) => [f.written]);
+	for (const form of forms.plain) add(form, (f) => f.plain);
+	for (const form of forms.markup) add(form, (f) => f.markup);
+	for (const form of forms.address) if (ADDRESS.test(form.text.trim())) add(form, (f) => f.address);
+	for (const form of forms.plain) {
+		const signs = counted(form.text);
+		if (signs.length >= LETTERS_FROM && signs.filter((c) => !DIGIT.test(c)).length >= LEAST_COUNTED)
+			add({ text: signs.join(""), cuts: form.cuts }, (f) => f.letters);
+	}
 	return needles;
 }
 
@@ -198,7 +247,7 @@ export function wordFaults(words: readonly string[]): string[] {
 			faults.push(`word ${at} is longer than ${MOST_CHARACTERS} characters`);
 			return;
 		}
-		const plain = formsOf(word).plain.text.trim();
+		const plain = decodedPlain(formsOf(word));
 		if (counted(plain).length < LEAST_COUNTED) faults.push(`word ${at} is shorter than ${LEAST_COUNTED} letters or digits`);
 		const first = seen.get(plain);
 		if (first !== undefined) faults.push(`word ${at} is the same as word ${first}`);
