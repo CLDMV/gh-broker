@@ -185,8 +185,9 @@ describe("the names", () => {
 
 	it.each([
 		["collaborators", [{ role_name: "write" }]],
-		["teams", [{ slug: "" }]]
-	])("%s: a row without its name throws", (kind, rows) => {
+		["teams", [{ slug: "" }]],
+		["teams", [{ slug: "infra" }, "docs"]]
+	])("%s: a row without its name, or one that is no row, throws", (kind, rows) => {
 		expect(() => restoreItemsOf(kind, rows)).toThrow(`the snapshot's ${kind} cannot be read — nothing is counted as restored`);
 	});
 });
@@ -200,6 +201,15 @@ describe("settings_diff", () => {
 		const out = (await h.call(actionArgs({ action: "settings_diff" }))) as { diff: Record<string, string> };
 		return { collaborators: out.diff.collaborators, teams: out.diff.teams };
 	};
+
+	it("does not take something that is no list for an empty one", async () => {
+		const snapshot = withKinds({ collaborators: [], teams: [] });
+		const h = restoreHarness(scrubFixture([chain({ onboarding, snapshot })]), {
+			readSnapshot: vi.fn(async () => ({ ...snapshot, kinds: { ...snapshot.kinds, collaborators: {}, teams: null } }))
+		});
+		const out = (await h.call(actionArgs({ action: "settings_diff" }))) as { diff: Record<string, string> };
+		expect([out.diff.collaborators, out.diff.teams]).toEqual(["mismatch", "mismatch"]);
+	});
 
 	it("takes no notice of order or of other fields", async () => {
 		const live = {
