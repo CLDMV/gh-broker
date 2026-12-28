@@ -36,8 +36,9 @@ const AT = iso(T0);
 /** Root's side of a chain: `live` is what GitHub says is at the name, `holds` the repo an issue node is in. */
 function built(over: Partial<ChainRecord>, opts: { live?: () => Promise<unknown>; holds?: number } = {}) {
 	const h = restoreHarness(scrubFixture([chain({ movedOut: {}, ...over })]));
+	const lines: string[] = [];
 	const deps = {
-		log: () => {},
+		log: (line: string) => void lines.push(line),
 		error: () => {},
 		now: () => T0,
 		readStore: (path: string) => readScrubFile(path),
@@ -52,7 +53,11 @@ function built(over: Partial<ChainRecord>, opts: { live?: () => Promise<unknown>
 	const run = (command: string, ...args: string[]): Promise<number> =>
 		scrubCommand(command, [REPO, ...args], { otp: { statePath: join(h.dir, "otp.json") } } as never, deps as never);
 	const saved = (): ChainRecord => h.readState().scrubs["scrub-1"]!.chains[0]!;
-	return { run, saved };
+	const status = async (): Promise<string[]> => {
+		await scrubCommand("status", [], { otp: { statePath: join(h.dir, "otp.json") } } as never, deps as never);
+		return lines;
+	};
+	return { run, saved, status };
 }
 
 const halt = (kind: HaltRecord["kind"], more: Partial<HaltRecord> = {}): HaltRecord => ({ at: AT, reason: `why ${kind}`, kind, ...more });
@@ -170,5 +175,36 @@ describe("waive", () => {
 			`"prod" under environments is not root-waivable yet: whether ${REPO} is private could not be read (boom). Read again: once that is put right, run the command once more`
 		);
 		expect(c.saved().waivedItems).toEqual({});
+	});
+});
+
+describe("status names root's waive", () => {
+	it("for what failed and isn't given up, takes no waive of actions:off, and marks what only waits", async () => {
+		const base = chain().snapshot!;
+		const meta = { ...(base.kinds.meta as Record<string, unknown>), private: false, visibility: "public" };
+		const prod = {
+			name: "prod",
+			detail: { name: "prod", protection_rules: [{ type: "wait_timer", wait_timer: 30 }] },
+			variables: { total_count: 0, variables: [] },
+			branchPolicies: { total_count: 0, branch_policies: [] },
+			secretCount: 0
+		};
+		const kinds = { ...base.kinds, meta, environments: [prod] };
+		const c = built({
+			snapshot: { ...base, format: SNAPSHOT_FORMAT, kinds },
+			restoreKinds: { environments: ["prod"] },
+			restoreFailures: {
+				variables: [{ item: "ENV", status: 422 }],
+				teams: [{ item: "infra", status: 409 }],
+				actions: [{ item: "actions:off", status: 500 }]
+			},
+			waivedItems: { teams: [{ item: "infra", reason: "gone", by: "root" }] }
+		});
+		const next = `Next for ${REPO}: `;
+		const waive = `sudo gh-broker scrub waive ${REPO}`;
+		expect((await c.status()).filter((line) => line.includes("scrub waive"))).toEqual([
+			`${next}${waive} variables ENV --reason <text>`,
+			`${next}only if the repo is to stay private: ${waive} environments prod --reason <text>`
+		]);
 	});
 });
