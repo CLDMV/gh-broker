@@ -266,3 +266,47 @@ describe("issue_transfer_back refused and not refunded", () => {
 		);
 	});
 });
+
+describe("a transfer back that was never sent", () => {
+	it("says that the transfer's entry could not be taken back", async () => {
+		const h = rig(walkChain());
+		const service = h.service as unknown as {
+			claimInAction: (...args: unknown[]) => Promise<unknown>;
+			unmarkTransfer: (...args: unknown[]) => Promise<string>;
+		};
+		const claimInAction = service.claimInAction.bind(h.service);
+		// The recreated repo is started over after the op was spent, so nothing is sent.
+		vi.spyOn(service, "claimInAction").mockImplementation(async (...args: unknown[]) => {
+			const spent = await claimInAction(...args);
+			await h.store.run(() => {
+				const read = h.store.read();
+				if (!read.ok) throw new Error("state unreadable");
+				const scrub = read.state.scrubs["scrub-1"]!;
+				const chains = scrub.chains.map((c) => ({
+					...c,
+					phase: "deleted" as const,
+					newId: null,
+					claim: null,
+					create: { attempted: null, confirmed: null }
+				}));
+				h.store.write({ ...read.state, scrubs: { ...read.state.scrubs, "scrub-1": { ...scrub, chains } } });
+			});
+			return spent;
+		});
+		// The state file can't be read just while the entry is taken back.
+		const unmarkTransfer = service.unmarkTransfer.bind(h.service);
+		vi.spyOn(service, "unmarkTransfer").mockImplementation(async (...args: unknown[]) => {
+			const busy = { ok: false as const, since: iso(T0), busy: "EIO" };
+			const unread = vi.spyOn(h.store, "read").mockReturnValue(busy);
+			try {
+				return await unmarkTransfer(...args);
+			} finally {
+				unread.mockRestore();
+			}
+		});
+		await expect(back(h)).rejects.toThrow(
+			"the op is refunded; the transfer's entry could not be taken back (its state file could not be read just now (EIO))"
+		);
+		expect(fn(h.github.transferNode)).not.toHaveBeenCalled();
+	});
+});
