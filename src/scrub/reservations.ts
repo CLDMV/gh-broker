@@ -21,6 +21,7 @@
  * no GitHub, no clock of its own — everything takes what it needs as an argument.
  */
 
+import { covers } from "./compare.ts";
 import { createHash } from "node:crypto";
 import { STEP_SECONDS } from "@cldmv/lib-otp";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
@@ -34,6 +35,7 @@ import type {
 	ChainSnapshot,
 	DestructionSet,
 	PullsWord,
+	Said,
 	ScrubState,
 	ScrubReservation,
 	SessionRecord
@@ -290,9 +292,14 @@ export const issueList = (numbers: readonly number[]): string =>
 		.map((n) => `#${n}`)
 		.join(", ");
 
+/** The numbers of the issues a delete's approval says are locked again. */
+const lockedAgain = (chain: ChainRecord | undefined): number[] => [
+	...new Set([...snapshotLocked(chain), ...Object.keys(chain?.unlocked ?? {}).map(Number)])
+];
+
 /** What a delete's approval says about locked issues. */
 function lockNotice(chain: ChainRecord): string[] {
-	const numbers = [...new Set([...snapshotLocked(chain), ...Object.keys(chain.unlocked ?? {}).map(Number)])];
+	const numbers = lockedAgain(chain);
 	if (numbers.length === 0) return [];
 	const one = numbers.length === 1;
 	return [
@@ -624,12 +631,13 @@ export function grownFields(before: DestructionSet, after: DestructionSet): { gr
 	const grew: string[] = [];
 	const unknown: string[] = [];
 	const count = (name: string, a: number | null, b: number | null): void => {
-		if (b === null) unknown.push(name);
-		else if (a === null || b > a) grew.push(name);
+		const answer = covers(a, b);
+		if (answer === "unread") unknown.push(name);
+		else if (answer === "no") grew.push(name);
 	};
 	// Shown only: growth in these two never fails a consume or a draw.
 	for (const key of DESTRUCTION_COUNTS) if (key !== "stars" && key !== "watchers") count(key, before[key], after[key]);
-	for (const key of DESTRUCTION_FLAGS) if (!before[key] && after[key]) grew.push(key);
+	for (const key of DESTRUCTION_FLAGS) if (covers(before[key], after[key]) === "no") grew.push(key);
 	for (const key of keysOf(before.secrets)) count(`secrets.${key}`, before.secrets[key], after.secrets[key]);
 	// Environment secret identities are `<environment>/<name>`, and a secret name never
 	// holds a "/". A recorded entry without one is a bare name from state saved by an older
@@ -639,14 +647,14 @@ export function grownFields(before: DestructionSet, after: DestructionSet): { gr
 	// A release can turn immutable under the same id. Unreadable stops are a failed read, not growth. A set
 	// saved without stops is compared without them: an update restarts the broker, which ends its codes.
 	const approved = before.stops?.immutable;
-	if (approved && after.stops?.immutable.some((tag) => !approved.includes(tag))) grew.push("stops");
+	if (approved && after.stops && covers(approved, after.stops.immutable) === "no") grew.push("stops");
 	// The identity check (§3c): an entry holding an identity that wasn't recorded is
 	// growth, even at the same count. Stars and watchers have no identity list at all.
 	if (after.identities) {
 		const beforeIds = before.identities;
 		const live = after.identities;
 		const check = (beforeList: string[] | undefined, liveList: string[] | undefined): boolean =>
-			liveList !== undefined && liveList.some((id) => !(beforeList ?? []).includes(id));
+			liveList !== undefined && covers(beforeList ?? [], liveList) === "no";
 		if (check(beforeIds?.forks, live.forks)) grew.push("forks");
 		if (check(beforeIds?.releases, live.releases)) grew.push("releases");
 		if (check(beforeIds?.deployKeys, live.deployKeys)) grew.push("deployKeys");
@@ -742,6 +750,13 @@ export function pullListRefusal(chain: ChainRecord | undefined, count: number, l
 	return `the snapshot doesn't list pull request(s) ${unlisted.join(", ")} — take settings_snapshot again, then reserve again`;
 }
 
+/** The numbers of the open pull requests, in order. */
+export const openPulls = (live: Record<string, PullState>): number[] =>
+	Object.keys(live)
+		.filter((n) => live[n] === "open")
+		.map(Number)
+		.sort((a, b) => a - b);
+
 /** The delete's word about the pull requests, checked against GitHub's count. The file behind it can't be checked. */
 export function pullsWord(word: unknown, count: number, live: Record<string, PullState>): { refusal: string } | { pulls?: PullsWord } {
 	const saved = typeof word === "object" && word !== null && "saved" in word ? word.saved : undefined;
@@ -750,10 +765,7 @@ export function pullsWord(word: unknown, count: number, live: Record<string, Pul
 		return {
 			refusal: `"pulls" must be { saved: ${count} }: the repo has ${count} pull request(s) and their texts go with it. Save them first, then say how many`
 		};
-	const open = Object.keys(live)
-		.filter((n) => live[n] === "open")
-		.map(Number)
-		.sort((a, b) => a - b);
+	const open = openPulls(live);
 	return count === 0 ? {} : { pulls: { saved: count, open } };
 }
 
@@ -942,12 +954,48 @@ function waitingSentence(names: string[]): string {
 		: ` The new repo starts private. Environment(s) ${names.map(escapeText).join(", ")} get their protection back only once you make it public, and Actions stay off until then.`;
 }
 
+const NO_WAY_BACK = "no way back";
+
+/** What the repo being public costs `abort`, nothing when GitHub doesn't say it is public. */
+function abortCost(identity: { private?: boolean; fork?: boolean } | undefined): string[] {
+	if (identity?.private !== false) return [];
+	return identity.fork ? [NO_WAY_BACK] : ["stars and watchers", "public forks", "by hand"];
+}
+
+/** What an approval's sentences are made of, as far as it was read: a part that wasn't is left out of the facts. */
+export type SaidInput = {
+	/** An open: the live repo, `undefined` when there is none at the name. */
+	open?: { identity: { private?: boolean; fork?: boolean } | undefined };
+	delete?: {
+		npm: { attested: boolean; note?: string | undefined };
+		pulls: number[];
+		waits: string[] | undefined;
+		chain: ChainRecord | undefined;
+	};
+};
+
+/** The facts behind an approval's sentences, saved with it and worked out again when its code is about to count. */
+export function saidOf({ open, delete: del }: SaidInput): Partial<Said> {
+	return {
+		...(open ? { abort: abortCost(open.identity) } : {}),
+		...(del
+			? {
+					npm: [...(del.npm.attested ? ["attested"] : []), ...(del.npm.note ? [del.npm.note] : [])],
+					pulls: del.pulls,
+					...(del.waits ? { waits: del.waits } : {}),
+					locks: lockedAgain(del.chain)
+				}
+			: {})
+	};
+}
+
 /** What a public original means for `abort`, said only when GitHub says it is public. Every place that prints it has
  * the original: another repo at the name is refused before.
  */
 export function publicNote(identity: { private?: boolean; fork?: boolean } | undefined): string {
-	if (identity?.private !== false) return "";
-	return identity.fork
+	const cost = abortCost(identity);
+	if (cost.length === 0) return "";
+	return cost.includes(NO_WAY_BACK)
 		? " This repo is a public fork, which can't be made private: once an issue is moved out, abort can't bring it back."
 		: " This repo is public: abort can bring issues back only after you make it private, which erases its stars and watchers and detaches its public forks.";
 }
@@ -1033,7 +1081,8 @@ export function reserveResult(input: {
 		detail.step = reservation.step;
 		detail.scrubId = reservation.scrubId;
 		// An npm_ack item's destruction set is an unread placeholder: it is not returned.
-		detail.items = reservation.step === "npm_ack" ? items.map(({ destructionSet: ___unread, ...rest }) => rest) : items;
+		const shown = items.map(({ said: ___said, ...rest }) => rest);
+		detail.items = reservation.step === "npm_ack" ? shown.map(({ destructionSet: ___unread, ...rest }) => rest) : shown;
 		return { summary, detail };
 	}
 	const kind = reservation.kind.toUpperCase();
