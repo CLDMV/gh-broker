@@ -303,6 +303,16 @@ The delete reserve and the last reads before a DELETE also count the issues in t
 
 What stays unprotected: if GitHub carries out a DELETE much later than it answered, it deletes whatever repo has that name then. That is a repo someone created by hand after removing or moving the old one, or one created after an older state was imported. The broker can't see that. The title, text, labels and comments of every issue it moved back survive in the archive for 90 days after the scrub ends, but not what was written later, the cleaned text of rebuilt issues, issues moved by hand, or anything after an imported older state. Other scrubs wait while the holding repo holds this scrub's issues, for deletes, a clock that jumps back can make an entry look younger than it is, and a clock that jumps forward ends the waits early. Moves don't depend on the clock. `reset` and `import` replace the chains, so the broker forgets what was still on its way: `reset` prints a warning for each open delete or move it can still read, and an imported older state says nothing about requests sent after it was saved.
 
+### Locked issues
+
+GitHub refuses to transfer a locked issue, so the broker unlocks it for the move. `issue_transfer_out`, `abort` and `issue_transfer_back` read the lock when they are about to send the request, whatever the snapshot saw: a lock can be set later, and the newest reason wins. What is owed is saved in the state together with the move's entry, before the unlock, and stays until the issue is locked again, also when nothing was sent in the end.
+
+The issue is locked again, with the same reason, in the old repo or the recreated one. The holding repo is private and nothing is locked there. A move that GitHub refuses, or that was never sent, is locked again in the same call when the issue is still in the old repo. A move without an answer is locked once a look finds where the issue is. A rebuilt copy stays unlocked for its comments and relinks: `relink lock` locks it, and `finish` locks what is left. The lock then shows the broker as its author and the new time, and a delete's approval names the issues. Between the unlock and the arrival, whoever may comment on the repo can.
+
+A lock that can't be put back doesn't fail the move. The answer names the issues under `unlocked` (and counts the ones it did under `relocked`), and every later move and `finish` try again. `finish` refuses while one is left, unless root waives it with `sudo gh-broker scrub waive <chain> lock <number> --reason <text>`, where `<number>` is the issue's original number. When `abort` ends a chain, what it could not lock goes to `manual.md`, and so does what `retire` leaves behind. Where several issues with different lock reasons came back and GitHub can't say which is which, none of them is locked: `manual.md` says so, and they are locked by hand and waived.
+
+Each unlock and lock takes a slot under `hourlyWriteCap` but no session budget. A move of a locked issue takes its two slots before anything is saved, and the session's length allows for the issues the snapshot shows locked.
+
 ### The manual.md items
 
 The broker writes `manual.md` next to its state file when the snapshot is taken, and keeps appending as the chain runs. The standing items it opens with:
