@@ -1573,6 +1573,7 @@ describe("a save goes to the chain found, whatever id the approval carries (#440
 
 	it("npm_ack", async () => {
 		const h = harness(on(chainOf(), { reservation: { ...ackReservation(), repoId: 99 } as never })());
+		elsewhere(h);
 		await h.call(ackArgs);
 		expect(h.chain().npmAck).not.toBeNull();
 	});
@@ -1998,6 +1999,7 @@ const CONTROL: Record<string, Partial<Record<Open, RegExp>>> = {
 	settings_snapshot: { "own delete": /a delete is already recorded/ },
 	finish: { "move out": UNSETTLED, "move back": UNSETTLED },
 	retire: { "move back": /To retire anyway/ },
+	npm_ack: { "taken-over delete, repo gone": /the repo at example-org\/repo is gone \(404\) since the reserve/ },
 	repo_delete: { "taken-over delete, repo gone": /the repo could not be read as example-org\/repo for the delete/ },
 	batch_draw: {
 		"own delete": /has an attempted delete/,
