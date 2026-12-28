@@ -3,7 +3,8 @@
 import { isUnread, type Unread } from "../core/verbs/scrub/rest.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import { covers } from "./compare.ts";
-import { grownFields, issueList, packagesLeftOut, withSnapshot } from "./reservations.ts";
+import { whenUnread } from "./reads.ts";
+import { grownFields, issueList, packagesLeftOut, unknownDestructionText, withSnapshot } from "./reservations.ts";
 import { iso } from "./narrow.ts";
 import {
 	type BatchItemPayload,
@@ -70,7 +71,7 @@ function hiddenSince(approved: DestructionSet, live: DestructionSet): { grew: st
 }
 
 /** What was found that the approval's sentences didn't say, and the way on. */
-export type Unsaid = { saw: string; wayOn: string };
+export type Unsaid = { saw: string; wayOn: string; keeps: boolean };
 
 const READ_AGAIN = "The reservation is voided; reserve again and read the new text.";
 
@@ -111,22 +112,41 @@ export function unsaid(approved: Approved, now: Partial<Said>): Unsaid | undefin
 	const [changed] = changedNames(still);
 	if (changed === undefined) {
 		const [unread] = still.unread.flatMap((u) => u.names);
-		return { saw: `What the approval said about "${unread}" can't be read now, so it can't be compared`, wayOn: READ_AGAIN };
+		const saw = `What the approval said about "${unread}" can't be read now, so it can't be compared`;
+		return { saw, wayOn: whenUnread("code").tail, keeps: true };
 	}
 	if (changed === "stands") {
 		const more = added(said.stands?.holding, now.stands?.holding).length;
 		const { s, are } = several(more);
 		return {
 			saw: `The scrub has moved on since the approval was asked for${more === 0 ? "" : `: ${more} more issue${s} ${are} in the holding repo`}`,
-			wayOn: "Let the running session stop first, then reserve again."
+			wayOn: "Let the running session stop first, then reserve again.",
+			keeps: false
 		};
 	}
 	const [, what] = Object.entries(UNSAID).find(([line]) => line === changed) ?? [];
-	return { saw: `The approval didn't say ${what ? what(said, now) : `what holds now for "${changed}"`}`, wayOn: READ_AGAIN };
+	return { saw: `The approval didn't say ${what ? what(said, now) : `what holds now for "${changed}"`}`, wayOn: READ_AGAIN, keeps: false };
 }
 
 /** {@link unsaid} as one refusal. */
 export const unsaidRefusal = (found: Unsaid): string => `${found.saw}. ${found.wayOn}`;
+
+/** Why a destruction set isn't the approved one, `undefined` when it is. `keeps`: nothing was seen to have changed,
+ * only not everything could be read. */
+export function setRefusal(
+	approved: Approved,
+	set: DestructionSet,
+	words: { read: string; grew: string }
+): { message: string; keeps: boolean } | undefined {
+	const still = stillApproved(approved, { set });
+	const unknown = unknownDestructionText(set);
+	if (still.is === "same" && !unknown) return undefined;
+	const keeps = still.is !== "changed";
+	if (unknown) return { message: `${words.read} ${unknown}, so the set cannot be compared`, keeps };
+	if (still.is === "changed") return { message: words.grew, keeps };
+	const names = still.is === "unread" ? still.unread.flatMap((u) => u.names).join(", ") : "";
+	return { message: `${words.read} couldn't tell about ${names}, so the set cannot be compared`, keeps };
+}
 
 /** The names of what changed, empty when nothing was seen to. */
 export const changedNames = (still: Still): string[] => (still.is === "changed" ? still.changes.flatMap((c) => c.names) : []);

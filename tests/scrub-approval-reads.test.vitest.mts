@@ -83,12 +83,12 @@ describe("an approval's reads", () => {
 		["open", "the destruction set could not be re-read (no)"],
 		["npm_ack", "the npm provenance could not be read (no)"],
 		["batch", "the destruction set could not be read (no)"]
-	])("%s: a refusal thrown inside a read is wrapped and voids", async (kind, words) => {
+	])("%s: a refusal thrown inside a read is wrapped and keeps the approval", async (kind, words) => {
 		const { h, consume } = await reserved(kind);
 		const refusal = new ScrubRefusal("no", { scrub: { action: "reserve" } });
 		vi.mocked(kind === "npm_ack" ? h.github.npmProvenance : h.github.destructionSet).mockRejectedValue(refusal);
 		await expect(consume()).rejects.toThrow(words);
-		expect(h.readState().reservation).toBeNull();
+		expect(h.readState().reservation).not.toBeNull();
 	});
 });
 
