@@ -604,7 +604,7 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 		config,
 		d,
 		read,
-		{ ...chain, movedOut, confirmed: [...(chain.confirmed ?? []), word] },
+		{ ...settled, movedOut, confirmed: [...(chain.confirmed ?? []), word] },
 		`${chain.oldName}: issue #${pending.originalNumber} is recorded as matched by hand to holding issue #${holding} by root: ${reason}`
 	);
 	d.log(`resolved ${key} at ${chainName} as in-holding under ${adopted}, on your word.${uncheckedNote(unchecked)}`);
@@ -642,12 +642,14 @@ async function resolveGone(config: ConfigLayer, d: ScrubDeps, read: ChainRead, r
 			retireWay(chain)
 		);
 	const { claim } = chain;
-	if (claim && claim.number - chain.offset === number && !claimStale(claim, d.now()))
+	// A rebuild's claim is waited out; a transfer back's claim is an open move, which no time closes.
+	if (claim?.intent === "rebuild" && claim.number - chain.offset === number && !claimStale(claim, d.now()))
 		refuse(
 			`a ${claim.intent} claimed number ${claim.number} at ${claim.at} and has no answer, so issue #${number} can still arrive; run this again after ${new Date(Date.parse(claim.at) + CLAIM_STALE_MS).toISOString()}`
 		);
 	// A request that is out may still arrive, unless the repo it goes into is shown gone.
-	if (chain.transfers?.[record] !== undefined && (await repoToSearch(d, chain)) !== undefined)
+	const open = openMoves(chain, Number.POSITIVE_INFINITY).some((move) => move.key === record);
+	if (open && (await repoToSearch(d, chain)) !== undefined)
 		refuse(`issue #${number} is being moved and GitHub hasn't confirmed it, so it can still arrive`, retireWay(chain));
 	const others = await proveGone(d, config, state, read, record, entry);
 	const movedOut = { ...chain.movedOut };
