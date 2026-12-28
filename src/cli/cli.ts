@@ -25,10 +25,11 @@ import { escapedOutput, lockClearCommand, scrubCommand, scrubHelp, waive, type S
 import { RECONNECT_HELP, reconnect, type ReconnectDeps } from "./reconnect.ts";
 import { UPGRADE_HELP, upgradeCommand, type UpgradeDeps } from "./upgrade.ts";
 import { CONNECT_HELP, runBridge, type ConnectDeps } from "./connect.ts";
+import { renew, type RenewDeps } from "./renew.ts";
 import type { ConfigLayer } from "./config-merge.ts";
 
 /** Every effect the `gh-broker` CLI uses: every command set's effects, plus the root check and the config read. */
-export interface CliDeps extends OtpDeps, AgentDeps, ScrubDeps, ReconnectDeps, UpgradeDeps {
+export interface CliDeps extends OtpDeps, AgentDeps, ScrubDeps, ReconnectDeps, UpgradeDeps, RenewDeps {
 	/** Both sides declare it; the OTP commands need it. */
 	readState: OtpDeps["readState"];
 	isRoot: () => boolean;
@@ -74,6 +75,7 @@ Commands:
                              end one batch grant
   scrub hand-over <scrub id or repo> --agent <user> --key <sha256>
                              give a scrub to another agent user and another key (only the key's hash is passed)
+  scrub renew [packages]     put a new token in place of scrub's own, or of the one it reads packages with
   connect <socket>           stdio bridge to an agent socket (runs as the agent user; the MCP entry uses it)`;
 
 const COMMANDS: Record<string, string[]> = {
@@ -90,7 +92,8 @@ const COMMANDS: Record<string, string[]> = {
 		"show-archive",
 		"show-snapshot",
 		"batch-revoke",
-		"hand-over"
+		"hand-over",
+		"renew"
 	],
 	upgrade: [],
 	connect: []
@@ -158,6 +161,7 @@ export async function runCli(argv: string[], d: CliDeps): Promise<number> {
 			return await escapedOutput(d, async (safe) => {
 				if (command === "lock-clear") return await lockClearCommand(rest, config, safe);
 				if (command === "waive") return await waive(rest, config, safe);
+				if (command === "renew") return await renew(rest, config, safe);
 				return await scrubCommand(command!, rest, config, safe);
 			});
 		}

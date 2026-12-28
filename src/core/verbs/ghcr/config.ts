@@ -141,9 +141,9 @@ export function parseGhcrConfig(raw: unknown): GhcrConfig {
 }
 
 /** An owner's entry, whatever case the owner is written in. */
-export function ghcrOwner(cfg: GhcrConfig | undefined, owner: string): GhcrOwnerConfig | undefined {
+export function ghcrOwner(cfg: Partial<Pick<GhcrConfig, "owners">> | undefined, owner: string): GhcrOwnerConfig | undefined {
 	const key = owner.toLowerCase();
-	return cfg && Object.hasOwn(cfg.owners, key) ? cfg.owners[key] : undefined;
+	return cfg?.owners && Object.hasOwn(cfg.owners, key) ? cfg.owners[key] : undefined;
 }
 
 /** Every "cred:<name>" ref the ghcr block references, for eager validation at startup. */

@@ -26,7 +26,7 @@ import { fileURLToPath } from "node:url";
 import { connect as netConnect } from "node:net";
 import { CLI_PATH, parseGroups, parsePasswd } from "./agents.ts";
 import type { ConnectDeps } from "./connect.ts";
-import { confirm } from "./prompt.ts";
+import { confirm, promptHidden } from "./prompt.ts";
 import { nodeFloorMin, NODE_LINK_DIR, type NodeSourceDeps } from "./system.ts";
 import { distBinMember, distTarballName, expectedSha, latestLts, sha256Hex, verifyExtracted, verifyTarball } from "./node-dist.ts";
 import { SEMVER } from "./upgrade.ts";
@@ -249,7 +249,8 @@ export function realDeps(): CliDeps {
 		} else {
 			token = loadSecretStore(cfg as never).resolve(scrub.credential);
 		}
-		return scrubGithub(() => new Octokit({ auth: token }), scrub.holdingRepo, {
+		const { watchScrubClient } = await import("../scrub/token-end.ts");
+		return scrubGithub(() => watchScrubClient(new Octokit({ auth: token })), scrub.holdingRepo, {
 			timeoutMs: parseTimeout("GH_BROKER_SCRUB_TIMEOUT_MS", process.env.GH_BROKER_SCRUB_TIMEOUT_MS)
 		});
 	}
@@ -344,6 +345,7 @@ export function realDeps(): CliDeps {
 			});
 		},
 		restart: restartService,
+		promptHidden,
 		// Every tmux command runs AS THE AGENT (uid/gid, its HOME, no $TMUX) — see src/cli/tmux.ts.
 		tmuxSockets: (info) => tmuxSockets(info),
 		tmuxPanes: (socket, info, dir) => tmuxPanes(socket, info, dir),

@@ -192,6 +192,14 @@ const COMMAND_FORMS: Record<
 		quiet: true,
 		usage: "hand-over <scrub id or repo> --agent <user> --key <sha256>",
 		summary: "Give a scrub to another agent user and another key, of which only the hash is passed."
+	},
+	renew: {
+		words: 1,
+		values: [],
+		switches: [],
+		quiet: true,
+		usage: "renew [packages]",
+		summary: "Put a new token in place of scrub's own, or of the one it reads packages with. The token is pasted when asked."
 	}
 };
 
@@ -1867,21 +1875,27 @@ function scrubAt(state: ScrubState, target: string): ScrubState["scrubs"][string
 	return found;
 }
 
-/** A call the broker is running would go on with the old key, so there must be none, and that must be known. */
-function requireNoRunningCall(path: string): void {
+/** What says a call of the broker may be running, or undefined when it is known that none is. */
+export function runningCallProblem(path: string): { why: string; next: string; cause?: unknown } | undefined {
 	let running: ReturnType<typeof runningCalls>;
 	try {
 		running = runningCalls(path);
 	} catch (err) {
-		throw new Error(
-			`the marks of running calls can't be read (${errMessage(err)}). Restart the broker, then run this again. Nothing was changed.`,
-			{ cause: err }
-		);
+		return {
+			why: `the marks of running calls can't be read (${errMessage(err)})`,
+			next: "Restart the broker, then run this again.",
+			cause: err
+		};
 	}
-	if (running.length > 0)
-		throw new Error(
-			`a call of the broker is running (${running.map((m) => `${shellQuote(m.file)}, process ${m.holder ?? "unknown"}`).join("; ")}). Run this again when it is done; if it hangs, restart the broker. Nothing was changed.`
-		);
+	if (running.length === 0) return undefined;
+	const marks = running.map((m) => `${shellQuote(m.file)}, process ${m.holder ?? "unknown"}`).join("; ");
+	return { why: `a call of the broker is running (${marks})`, next: "Run this again when it is done; if it hangs, restart the broker." };
+}
+
+/** A call the broker is running would go on with the old key or token, so there must be none, and that must be known. */
+export function requireNoRunningCall(path: string): void {
+	const problem = runningCallProblem(path);
+	if (problem) throw new Error(`${problem.why}. ${problem.next} Nothing was changed.`, { cause: problem.cause });
 }
 
 function chainQuestion(state: ScrubState, chain: ChainRecord, now: number): string {

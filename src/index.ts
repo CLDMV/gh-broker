@@ -28,6 +28,7 @@ import { Octokit } from "@octokit/core";
 import { authenticatedLogin, repoIdentity } from "./core/verbs/scrub/repo-id.ts";
 import { createScrub } from "./scrub/setup.ts";
 import { packagesCredential, packagesReader } from "./scrub/packages.ts";
+import { TokenEnds, watchScrubClient } from "./scrub/token-end.ts";
 import { testHooksEnabled } from "./scrub/crash.ts";
 import { scrubGithub, parseTimeout } from "./scrub/github.ts";
 import { DEFAULT_MERGE_PACING_MS, MergePacer } from "./merge-pacer.ts";
@@ -127,8 +128,12 @@ async function main(): Promise<void> {
 	// installed service never sets; production keeps api.github.com whatever the
 	// environment carries.
 	const scrubApiBaseUrl = testHooksEnabled() ? process.env.GH_BROKER_SCRUB_API_BASE_URL : undefined;
+	const tokenEnds = new TokenEnds();
 	const scrubOctokit = (scrub: NonNullable<typeof config.scrub>): Octokit =>
-		new Octokit({ auth: secrets.resolve(scrub.credential), ...(scrubApiBaseUrl ? { baseUrl: scrubApiBaseUrl } : {}) });
+		watchScrubClient(
+			new Octokit({ auth: secrets.resolve(scrub.credential), ...(scrubApiBaseUrl ? { baseUrl: scrubApiBaseUrl } : {}) }),
+			tokenEnds
+		);
 	// No scrub block (issue #421): nothing is wired, and the GitHub seams below are never built.
 	const scrubBlock = config.scrub;
 	const timeoutSetting = (name: string): number => parseTimeout(name, scrubBlock ? process.env[name] : undefined);
@@ -161,6 +166,7 @@ async function main(): Promise<void> {
 								return "why" in found ? found : { token: secrets.resolve(found.ref) };
 							},
 							scrubOctokit: () => scrubOctokit(scrubBlock),
+							seen: (headers, answered) => tokenEnds.note("packages", headers, answered),
 							timeoutMs: requestTimeout,
 							...(scrubApiBaseUrl ? { baseUrl: scrubApiBaseUrl } : {})
 						})
@@ -173,7 +179,8 @@ async function main(): Promise<void> {
 					},
 					// The create attempt's window (design #291 §4, PC) runs to the attempt's time
 					// plus THIS timeout — the same value the GitHub seam calls with.
-					timeoutMs: requestTimeout
+					timeoutMs: requestTimeout,
+					tokenEnds
 				}
 			)
 		: await createScrub(config, secrets, async () => undefined);

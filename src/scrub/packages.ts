@@ -38,6 +38,7 @@ import { authenticatedLogin } from "../core/verbs/scrub/repo-id.ts";
 import { errStatus, isRecord, readList, recordOf, req } from "../core/verbs/scrub/rest.ts";
 import { packageList } from "./reservations.ts";
 import { limitedClient } from "./request-limit.ts";
+import { renewCommand, type ScrubToken } from "./token-end.ts";
 
 /** GitHub lists up to 10,000 packages. */
 const LIMIT = 10_000;
@@ -71,7 +72,7 @@ export const validPackageName = (type: PackageType, name: string): boolean => {
 
 /** The credential that reads an owner's packages, or why there is none. */
 export function packagesCredential(
-	config: { scrub?: { packages?: { credential: string } | undefined } | undefined; ghcr?: GhcrConfig | undefined },
+	config: { scrub?: { packages?: { credential: string } | undefined } | undefined; ghcr?: Partial<GhcrConfig> | undefined },
 	owner: string,
 	has: (ref: string) => boolean
 ): { ref: string } | { why: string } {
@@ -88,6 +89,8 @@ export interface PackagesClientDeps {
 	timeoutMs: number;
 	baseUrl?: string;
 	fetch?: typeof globalThis.fetch;
+	/** Told every answer's headers; `answered` is false for a refusal. */
+	seen?: (headers: unknown, answered: boolean) => void;
 }
 
 export interface PackagesReaderDeps extends PackagesClientDeps {
@@ -98,7 +101,7 @@ export interface PackagesReaderDeps extends PackagesClientDeps {
 }
 
 /** A reason the packages can't be read, thrown inside one read. */
-class Unknown extends Error {}
+export class Unknown extends Error {}
 
 /** What GitHub's answer headers say against using the packages token's answer. */
 function refuseHeaders(headers: unknown, scopesExpected: boolean): void {
@@ -110,6 +113,12 @@ function refuseHeaders(headers: unknown, scopesExpected: boolean): void {
 	const scopes = header.split(",").map((s) => s.trim());
 	if (!scopes.includes("read:packages") && !scopes.includes("write:packages"))
 		throw new Unknown("found that the packages credential has no read:packages or write:packages");
+}
+
+/** GitHub's packages calls take no fine-grained token. */
+export function refuseFineGrained(token: string): void {
+	if (token.startsWith("github_pat_"))
+		throw new Unknown("found that the packages credential is a fine-grained token, which GitHub doesn't support for packages");
 }
 
 /** The packages token's client. It refuses every other request before sending, checks every answer, follows no
@@ -129,10 +138,12 @@ export function packagesClient(token: string, deps: PackagesClientDeps): Octokit
 			try {
 				res = await request(options);
 			} catch (err) {
+				deps.seen?.(recordOf(recordOf(err)?.response)?.headers, false);
 				// A refusal that carries the SSO header says more than its status, and a 404 means nothing without the scopes.
 				refuseHeaders(recordOf(recordOf(err)?.response)?.headers, errStatus(err) === 404);
 				throw err;
 			}
+			deps.seen?.(res.headers, true);
 			refuseHeaders(res.headers, true);
 			return res;
 		});
@@ -142,11 +153,12 @@ export function packagesClient(token: string, deps: PackagesClientDeps): Octokit
 }
 
 /** A failed request as a reason: its status, never its message. */
-function failed(err: unknown, what: string): Unknown {
+function failed(err: unknown, what: string, token: ScrubToken = "packages"): Unknown {
 	if (err instanceof Unknown) return err;
 	// A request that got no answer (a timeout, no network) carries a made-up status.
 	const status = recordOf(err)?.response === undefined ? undefined : errStatus(err);
-	if (status === 401) return new Unknown("found that the packages credential is expired or revoked (401)");
+	if (status === 401)
+		return new Unknown(`found that the ${token} credential is expired or revoked (401); renew it with: ${renewCommand(token)}`);
 	return new Unknown(status === undefined ? `got no answer ${what}` : `got status ${status} ${what}`);
 }
 
@@ -171,7 +183,7 @@ async function requireOwner(octokit: Octokit, owner: string, ownerType: OwnerTyp
 		if (res.data.role !== "admin" || res.data.state !== "active") throw new Unknown(notOwner);
 	} catch (err) {
 		if (errStatus(err) === 404) throw new Unknown(notOwner);
-		throw failed(err, `asking with the scrub credential who owns ${owner}`);
+		throw failed(err, `asking with the scrub credential who owns ${owner}`, "scrub");
 	}
 }
 
@@ -257,8 +269,7 @@ export function packagesReader(deps: PackagesReaderDeps): PackagesReader {
 				return { known: false, why: "got no readable packages credential" };
 			}
 			if ("why" in found) return { known: false, why: found.why };
-			if (found.token.startsWith("github_pat_"))
-				throw new Unknown("found that the packages credential is a fine-grained token, which GitHub doesn't support for packages");
+			refuseFineGrained(found.token);
 			const octokit = packagesClient(found.token, deps);
 			const read = async (): Promise<OwnerPackages> => {
 				try {

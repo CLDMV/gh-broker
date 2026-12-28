@@ -163,6 +163,7 @@ import {
 } from "./reservations.ts";
 import { archiveHolds } from "./store.ts";
 import { furtherSessionText } from "./session-text.ts";
+import type { TokenEnds } from "./token-end.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
 import { batchList, comesBack, handLines, listBlocks, type Sources } from "./inventory.ts";
 import { errMessage, errStatus, isRecord, isRecordArray, iso } from "./narrow.ts";
@@ -289,6 +290,8 @@ export interface ScrubServiceOptions {
 	 * the store mutex released. Defaults to a real timer.
 	 */
 	sleep?: (ms: number) => Promise<void>;
+	/** What GitHub's answers have said about the end of scrub's tokens. */
+	tokenEnds?: TokenEnds | undefined;
 	/** The holding repo's full name (§4a): holding_delete's archive reads it by name. */
 	holdingRepo?: string;
 	/** The configured dispatch entries (§7): the `dispatch` action runs only these. */
@@ -1216,6 +1219,7 @@ export class ScrubService implements ScrubVerbs {
 	private readonly limits: ScrubLimits;
 	private readonly now: () => number;
 	private readonly sleep: (ms: number) => Promise<void>;
+	private readonly tokenEnds: TokenEnds | undefined;
 	/** Last reserve-refusal audit per connection, for the one-row-per-minute coalescing (§3b). */
 	/** Per chain nonce, the issues `abort` went past when it last stopped at its limit, to be looked at after the others.
 	 * Only an order, so it isn't stored: after a restart the next call starts at the top again. */
@@ -1252,6 +1256,7 @@ export class ScrubService implements ScrubVerbs {
 		this.settleStart = options.settleStart;
 		this.github = options.github;
 		this.limits = options.limits ?? scrubLimits();
+		this.tokenEnds = options.tokenEnds;
 		this.now = options.now ?? Date.now;
 		this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
 		this.pacer = options.pacer ?? new Pacer(this.limits.hourlyWriteCap, this.limits.pacingSeconds, this.now, this.sleep);
@@ -2108,21 +2113,24 @@ export class ScrubService implements ScrubVerbs {
 
 		// The mutex is released: the wait runs outside it, so other sessions' ops never stall.
 		await this.sleep(Math.max(0, claimed.createdAt - this.now()));
+		const sayTokens = (result: ReturnType<typeof reserveResult>) => this.withTokenLines(result, claimed.reservation);
 		return {
-			result: reserveResult({
-				reservation: claimed.reservation,
-				// A continuation after the delete has no live identity: the chain's recorded
-				// name and id are the user's view (the design's resolution rule).
-				identity: claimed.identity ?? { id: claimed.chain?.oldId ?? 0, fullName: claimed.chain?.oldName ?? "" },
-				budgets,
-				chainPhase: claimed.chain?.phase,
-				recorded: [recordedFor("open", claimed.chain)],
-				...claimed.list,
-				further:
-					claimed.further && claimed.chain
-						? { ...claimed.further, oldId: claimed.chain.oldId, phase: advance(claimed.chain).phase }
-						: undefined
-			}),
+			result: sayTokens(
+				reserveResult({
+					reservation: claimed.reservation,
+					// A continuation after the delete has no live identity: the chain's recorded
+					// name and id are the user's view (the design's resolution rule).
+					identity: claimed.identity ?? { id: claimed.chain?.oldId ?? 0, fullName: claimed.chain?.oldName ?? "" },
+					budgets,
+					chainPhase: claimed.chain?.phase,
+					recorded: [recordedFor("open", claimed.chain)],
+					...claimed.list,
+					further:
+						claimed.further && claimed.chain
+							? { ...claimed.further, oldId: claimed.chain.oldId, phase: advance(claimed.chain).phase }
+							: undefined
+				})
+			),
 			audit: claimed.audit
 		};
 	}
@@ -3180,7 +3188,19 @@ export class ScrubService implements ScrubVerbs {
 		});
 		if (claimed.idle.length > 0)
 			result.detail.note = `no live session at ${claimed.idle.join(", ")}. After batch_approve, open a continuation session there before the draw: a draw without a live session drops the item and halts the chain`;
-		return { result, audit: claimed.audit };
+		return { result: this.withTokenLines(result, claimed.reservation), audit: claimed.audit };
+	}
+
+	/** An approval that opens sessions says under it that a token of scrub's ends soon. No fact it is compared by. */
+	private withTokenLines<T extends { summary: string[] }>(result: T, reservation: ScrubReservation): T {
+		const seconds =
+			reservation.kind === "open"
+				? reservation.sessionLengthSeconds
+				: reservation.kind === "batch" && reservation.step === "open"
+					? reservation.items.reduce((sum, item) => sum + (item.sessionLengthSeconds ?? 0), 0)
+					: undefined;
+		if (seconds !== undefined) result.summary.push(...(this.tokenEnds?.lines(this.now(), seconds) ?? []));
+		return result;
 	}
 
 	/**
@@ -4807,7 +4827,8 @@ export class ScrubService implements ScrubVerbs {
 				items: g.items.map(itemView)
 			}));
 		const marker = this.markers.status();
-		return { chains, grants, ...(marker ? { marker } : {}) };
+		const tokens = this.tokenEnds?.report(this.now()) ?? [];
+		return { chains, grants, ...(marker ? { marker } : {}), ...(tokens.length > 0 ? { tokens } : {}) };
 	}
 
 	/**
