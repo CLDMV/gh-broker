@@ -29,7 +29,7 @@ import { numberKind, noticeText, walkBound } from "../src/scrub/reservations.ts"
 import { pullState, type PullState } from "../src/core/verbs/scrub/snapshot.ts";
 import { scrubGithub } from "../src/scrub/github.ts";
 import { ACTIONS } from "../src/scrub/phases.ts";
-import type { ChainRecord } from "../src/scrub/types.ts";
+import type { ChainRecord, ScrubState } from "../src/scrub/types.ts";
 
 type Harness = ReturnType<typeof harness>;
 type Mock = ReturnType<typeof vi.fn>;
@@ -484,5 +484,37 @@ describe("the walk's table and records", () => {
 		made.setIssueState.mockRejectedValue(Object.assign(new Error("no"), { status: 422 }));
 		expect(await made.create({ kind: "pull" })).toMatchObject({ notice: 2, closed: false });
 		expect(made.left()).toBe(5);
+	});
+
+	it("says what became of the op when a close is refused", async () => {
+		const h = walking({ maxNumber: 2, nextNumber: 3, pulls: { "2": { nodeId: "notice-2", number: 2, closed: false } } });
+		h.setIssueState.mockRejectedValue(Object.assign(new Error("no"), { status: 422 }));
+		expect(await h.create({ kind: "pull" })).toMatchObject({
+			next: 'the notice for pull request 2 is made but still open (no), and the op is refunded — call placeholder_create with kind "pull" again'
+		});
+		const made = walking();
+		made.setIssueState.mockRejectedValue(Object.assign(new Error("no"), { status: 422 }));
+		expect(await made.create({ kind: "pull" })).toMatchObject({
+			next: 'the notice for pull request 2 is made but still open (no) — call placeholder_create with kind "pull" again'
+		});
+	});
+
+	it("records a close on the second try when another writer saved in between", async () => {
+		const h = walking({ maxNumber: 2, nextNumber: 3, pulls: { "2": { nodeId: "notice-2", number: 2, closed: false } } });
+		let closed = false;
+		let more = 1;
+		h.setIssueState.mockImplementation(async () => {
+			closed = true;
+		});
+		const write = h.store.write.bind(h.store);
+		vi.spyOn(h.store, "write").mockImplementation((state, lines) => {
+			if (closed && more > 0) {
+				more--;
+				writeScrubFile(h.statePath, h.readState() as ScrubState, { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 });
+			}
+			write(state, lines);
+		});
+		expect(await h.create({ kind: "pull" })).toMatchObject({ notice: 2, closed: true });
+		expect(chainOf(h)).toMatchObject({ pulls: { "2": { closed: true } } });
 	});
 });
