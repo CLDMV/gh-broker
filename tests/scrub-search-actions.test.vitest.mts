@@ -209,7 +209,7 @@ describe("search_report", () => {
 	it("masks a path that holds a listed word", async () => {
 		const t = await setup();
 		await t.send(t.report({ places: 1, found: [{ kind: "path", path: `notes/${WORD}.md`, commit: SHA, words: 1 }] }));
-		expect(t.saved().report.found).toEqual([{ kind: "path", path: "(a name with a listed word)", commit: SHA, words: 1 }]);
+		expect(t.saved()?.report.found).toEqual([{ kind: "path", path: "(a name with a listed word)", commit: SHA, words: 1 }]);
 	});
 
 	const found = { kind: "file", path: "a", commit: SHA, words: 1 };
@@ -343,7 +343,7 @@ describe("search_report", () => {
 	it("keeps the earlier report of the same state when it named more places", async () => {
 		const t = await setup();
 		await t.send(t.report(t.places(3)));
-		const first = t.record().words.report.id;
+		const first = t.record().words.report?.id;
 		expect(await t.send(t.report(t.places(1)))).toBe(
 			"The report is saved: 1 places in the repo. The refs are those GitHub has now. An earlier report of the same state named 3 places, so that one counts."
 		);
@@ -357,7 +357,7 @@ describe("search_report", () => {
 	])("takes a later report with %s", async (_name, before, after) => {
 		const t = await setup();
 		await t.send(t.report(t.places(before)));
-		const first = t.record().words.report.id;
+		const first = t.record().words.report?.id;
 		await t.send(t.report(t.places(after)));
 		expect(t.record().words.report).toMatchObject({ places: after, earlier: before });
 		expect(t.record().words.report.id).not.toBe(first);
@@ -368,7 +368,7 @@ describe("search_report", () => {
 		const t = await setup();
 		t.gh.wikiRefs.mockResolvedValue({ refs: WIKI });
 		await t.send(t.report({ ...t.places(1), wiki: { ...wikiPart(WIKI), places: 2 } }));
-		expect(t.record().words.report.places).toBe(3);
+		expect(t.record().words.report?.places).toBe(3);
 	});
 
 	it.each(["refs", "wiki"])("replaces the report when the %s changed", async (changed) => {
@@ -386,7 +386,8 @@ describe("search_report", () => {
 	it("takes a report over one whose file is gone, as after an older broker", async () => {
 		const t = await setup();
 		await t.send(t.report(t.places(3)));
-		const held = t.record().words.report.id;
+		const held = t.record().words.report?.id;
+		expect(held).toBeDefined();
 		const dir = join(t.dir, "words");
 		unlinkSync(
 			join(
