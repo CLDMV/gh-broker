@@ -99,8 +99,15 @@ export function errStatus(err: unknown): number | undefined {
 	return err.status;
 }
 
+/** An unknown throw value's message, without ever casting it. */
+export function errMessage(err: unknown): string {
+	if (err instanceof Error) return err.message;
+	if (isRecord(err) && typeof err.message === "string") return err.message;
+	return String(err);
+}
+
 /**
- * The status of an answer GitHub really gave: only an error that carries `response` has one. Octokit gives its own
+ * The status of a real answer from GitHub: only an error that carries `response` has one. Octokit gives its own
  * network errors and timeouts status 500 without a `response`, and those are no answer.
  */
 export function answerStatus(err: unknown): number | undefined {

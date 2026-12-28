@@ -31,7 +31,20 @@
 
 import type { Octokit } from "@octokit/core";
 import { escapeText } from "../../../escape-text.ts";
-import { errStatus, gql, gqlOptional, readList, recordOf, req, withSignal, type Endpoints, type ListSpec, type RowOf } from "./rest.ts";
+import {
+	answerStatus,
+	errMessage,
+	errStatus,
+	gql,
+	gqlOptional,
+	readList,
+	recordOf,
+	req,
+	withSignal,
+	type Endpoints,
+	type ListSpec,
+	type RowOf
+} from "./rest.ts";
 
 /** Each entry's identity for the entries whose growth is judged by identity as well as
  * count (design §3c, "How grown is judged"): the id or name, never a value. A field the
@@ -124,7 +137,7 @@ async function readStops(
 		if (format === "sha1" || format === "sha256") return { stops: { archived, format, immutable } };
 		return { gap: `The object format of ${name} is not one scrub knows` };
 	} catch (err) {
-		return { gap: `The object format of ${name} could not be read (${errStatus(err) ?? "no answer"})` };
+		return { gap: `The object format of ${name} could not be read (${answerStatus(err) ?? escapeText(errMessage(err))})` };
 	}
 }
 
