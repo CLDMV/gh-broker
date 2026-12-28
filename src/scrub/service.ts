@@ -107,11 +107,12 @@ import {
 	packagesLeftOut,
 	chainOver,
 	pendingAt,
-	recordedNodes
+	recordedNodes,
+	retireWay
 } from "./reservations.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import { answerStatus, errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
-import { cleanHaltText, sentence, UPSTREAM_LIMIT } from "../escape-text.ts";
+import { cleanHaltText, escapeText, sentence, UPSTREAM_LIMIT } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
 
 /**
@@ -256,6 +257,10 @@ function unsavedWords(message: string, did: string, warn: string): string {
 	const words = said ? message : `${did}${message.includes("is not recorded") ? "" : " — this is not recorded"}: ${message}`;
 	return warn ? `${sentence(words)} ${warn}` : words;
 }
+
+/** What a refund that was saved says, and the one place that reads it back. */
+const REFUNDED = "the op is refunded";
+const wasRefunded = (words: string): boolean => words === REFUNDED;
 
 const refundUnsaved = (why: string): string => `the refund could not be saved (${why}), so the op stays counted`;
 
@@ -4697,13 +4702,13 @@ export class ScrubService implements ScrubVerbs {
 		await saving.catch(async (err) => {
 			if (err instanceof ScrubRefusal) throw err;
 			const refund = await this.refundBudget(start, spent, budget);
-			const again = busy && refund === "the op is refunded" ? "; try again" : "";
+			const again = busy && wasRefunded(refund) ? "; try again" : "";
 			throw new ScrubRefusal(`${errMessage(err)} — ${texts.untouched}, and ${refund}${again}`, { scrub: context });
 		});
 	}
 
 	/** Refund one op of `budget` (a short section): the response proved nothing was written. */
-	private refundBudget(start: StartScope, session: SessionRecord, budget: string): Promise<string> {
+	private refundBudget(start: StartScope, session: SessionRecord, budget: string, also?: Partial<ChainRecord>): Promise<string> {
 		return this.savingAfter((state) => {
 			const scrubId = start.scrub.scrubId;
 			// Round-6 H2: only the unfinished chain the action started on — a retired chain
@@ -4714,8 +4719,8 @@ export class ScrubService implements ScrubVerbs {
 			const sessions = live.sessions.map((s) =>
 				s.openedAt === session.openedAt ? { ...s, remaining: { ...s.remaining, [budget]: (s.remaining[budget] ?? 0) + 1 } } : s
 			);
-			this.writeChain(state, scrubId, { ...live, sessions });
-			return "the op is refunded";
+			this.writeChain(state, scrubId, { ...live, ...also, sessions });
+			return REFUNDED;
 		}, refundUnsaved);
 	}
 
@@ -4737,8 +4742,7 @@ export class ScrubService implements ScrubVerbs {
 	private async adoptPendingRecords(scope: { scrub: ScrubRecord; chain: ChainRecord }, action: string): Promise<void> {
 		const pendingKeys = Object.keys(scope.chain.movedOut).filter((k) => k.startsWith("pending:"));
 		if (pendingKeys.length === 0) return;
-		const holdingDatabaseId = this.repoIds()?.holdingId;
-		if (holdingDatabaseId === undefined) throw new Error("the holding repo's id is not resolved — the adoption cannot run");
+		const holdingDatabaseId = this.holdingIdFor("the adoption");
 		const settled: Array<{ from: string; to?: string; searched?: boolean; record: ChainRecord["movedOut"][string] }> = [];
 		const unfound: Array<[string, ChainRecord["movedOut"][string]]> = [];
 		const context = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
@@ -4842,13 +4846,22 @@ export class ScrubService implements ScrubVerbs {
 				s.openedAt === session.openedAt ? { ...s, remaining: { ...s.remaining, [budget]: (s.remaining[budget] ?? 0) + 1 } } : s
 			);
 			this.writeChain(state, scrubId, { ...live, movedOut, sessions });
-			return "the op is refunded";
+			return REFUNDED;
 		}, refundUnsaved);
 	}
 
 	private isRateLimit(err: unknown): boolean {
 		const status = errStatus(err);
+		if (isRecord(err) && isRecordArray(err.graphqlErrors) && err.graphqlErrors.some((e) => e.type === "RATE_LIMITED"))
+			return this.isRefundable(err);
 		return (status === 429 || status === 403) && this.isRefundable(err);
+	}
+
+	/** GitHub won't let this token do it: a 403 that is no rate limit, or a GraphQL `FORBIDDEN`. */
+	private isForbidden(err: unknown): boolean {
+		if (this.isRateLimit(err)) return false;
+		const answered = isRecord(err) && isRecordArray(err.graphqlErrors) ? err.graphqlErrors : [];
+		return errStatus(err) === 403 || answered.some((e) => e.type === "FORBIDDEN");
 	}
 
 	/** One list read of a restore kind. When it fails, every item of the kind not yet applied is recorded as a read
@@ -4898,6 +4911,82 @@ export class ScrubService implements ScrubVerbs {
 				return code === "RATE_LIMITED" || code === "NOT_FOUND" || code === "UNPROCESSABLE";
 			})
 		);
+	}
+
+	private holdingIdFor(what: string): number {
+		const holdingId = this.repoIds()?.holdingId;
+		if (holdingId === undefined) throw new Error(`the holding repo's id is not resolved — ${what} cannot run`);
+		return holdingId;
+	}
+
+	/** The issue `abort` returns next. Ones not in `retry` go first, lowest number first, with no read. Then those in it,
+	 * oldest failure first, each read: one in holding is sent again (`holding` is its number there), one in the old repo
+	 * is back already (`landed`), and every other answer skips it with the reason. */
+	private async nextToReturn(chain: ChainRecord): Promise<{
+		pick?: string;
+		holding?: number;
+		landed?: { number: number; nodeId: string };
+		skipped: string[];
+		/** Set when a skipped issue is one that running `abort` again alone won't return. */
+		retire?: boolean;
+	}> {
+		const out = Object.entries(chain.movedOut).filter(([k, v]) => v.resolution === "in-holding" && !k.startsWith("pending:"));
+		const retry = chain.retry ?? [];
+		const [fresh] = out.filter(([k]) => !retry.includes(k)).sort((a, b) => a[1].originalNumber - b[1].originalNumber);
+		const skipped: string[] = [];
+		if (fresh) return { pick: fresh[0], skipped };
+		let retire = false;
+		for (const nodeId of retry) {
+			const record = out.find(([k]) => k === nodeId)?.[1];
+			if (!record) continue;
+			const issue = `#${record.originalNumber}`;
+			try {
+				const node = await this.gh.issueNodeById(nodeId);
+				const old = { oldId: chain.oldId, number: record.originalNumber };
+				const place = await sourcePlace(node, old, async () => this.holdingIdFor("abort's read"));
+				if (place.at === "holding") return { pick: nodeId, holding: place.node.number, skipped };
+				if (place.at === "old" || place.at === "renumbered") return { pick: nodeId, landed: place.node, skipped };
+				retire = true;
+				skipped.push(
+					place.at === "unfound"
+						? `${issue} is not found by GitHub (deleted, moved, or hidden from the token)`
+						: `${issue} is in another repo (id ${place.node.repoDatabaseId}): transfer it into the holding repo, then run abort again`
+				);
+			} catch (err) {
+				skipped.push(`${issue} could not be read (${escapeText(errMessage(err))}): run abort again`);
+			}
+		}
+		return { skipped, retire };
+	}
+
+	/** Record one issue as back in the old repo; `ended` when that ends the chain, with what is said of its archive then. */
+	private writeReturned(
+		state: ScrubState,
+		scope: { scrub: ScrubRecord; chain: ChainRecord },
+		used: { nodeId: string; originalNumber: number },
+		landed: { number: number; nodeId?: string },
+		deleted: ChainRecord["delete"]
+	): { ended: boolean; archive: ReturnType<typeof archiveNotice> } {
+		const { chain } = scope;
+		const movedOut = {
+			...chain.movedOut,
+			[used.nodeId]: {
+				originalNumber: used.originalNumber,
+				resolution: "returned" as const,
+				...(landed.nodeId === undefined ? {} : { landedNode: landed.nodeId })
+			}
+		};
+		const back = { ...chain, movedOut, retry: chain.retry?.filter((n) => n !== used.nodeId), delete: deleted };
+		const after = Object.values(movedOut).some((v) => v.resolution === "in-holding") ? back : endChain(back, "aborted", state, this.now());
+		const ended = after.phase !== chain.phase;
+		this.manualLine(
+			scope.scrub.scrubId,
+			chain.oldName,
+			`issue #${used.originalNumber} returned as #${landed.number} (references to #${used.originalNumber} break)`
+		);
+		const archive = ended ? this.abortedArchive(scope.scrub.scrubId, after) : undefined;
+		this.writeChain(state, scope.scrub.scrubId, after);
+		return { ended, archive };
 	}
 
 	/** Write the section's chain back with fresh copies (a failed write leaves the state
@@ -5895,11 +5984,22 @@ export class ScrubService implements ScrubVerbs {
 		// Settle any `pending:` transfer record first: abort must never transfer by a
 		// `pending:` key, and nothing downstream may see one.
 		await this.adoptPendingRecords(scope, action);
+		const chain = this.resolveSentScope(this.mustRead(), action, scope).chain;
+		const next = await this.nextToReturn(chain);
+		if (next.pick === undefined && next.skipped.length > 0)
+			throw new ScrubRefusal(
+				`abort can't return what is left on ${chain.oldName}, and sent nothing: ${next.skipped.join("; ")}${next.retire ? retireWay(chain) : ""}`,
+				{ scrub: context }
+			);
 		let aborted = false;
 		let archive: ReturnType<typeof archiveNotice>;
 		/** What abort's answer says of the archive of a chain it ended. */
 		const kept = (): { archive?: { until: string } } => (archive ? { archive: { until: archive.until } } : {});
 		let transfer: { nodeId: string; originalNumber: number } | undefined;
+		// The retry list as it was before this call, and whether GitHub already showed the issue back.
+		let retryBefore: string[] | undefined;
+		let landed: { number: number; nodeId?: string } | undefined;
+		let phaseChanged = false;
 		const transferUsed = (): { nodeId: string; originalNumber: number } => {
 			if (!transfer)
 				throw new ScrubRefusal("the transfer to return vanished before its section ran — refusing fail closed", { scrub: context });
@@ -5922,9 +6022,7 @@ export class ScrubService implements ScrubVerbs {
 					{ scrub: sectionContext }
 				);
 			}
-			const pending = Object.entries(scope2.chain.movedOut)
-				.filter(([, v]) => v.resolution === "in-holding")
-				.sort((a, b) => a[1].originalNumber - b[1].originalNumber);
+			const pending = Object.entries(scope2.chain.movedOut).filter(([, v]) => v.resolution === "in-holding");
 			if (pending.length === 0) {
 				// Nothing left to return: the chain goes to aborted (the phase is snapshotted
 				// or moved-out here, never aborted yet). Its open sessions close with it, so
@@ -5948,76 +6046,80 @@ export class ScrubService implements ScrubVerbs {
 				this.store.write({ ...fresh, grants });
 				return;
 			}
-			// The lowest original number first (the walk's order).
-			const first = pending[0];
+			const first = pending.find(([nodeId]) => nodeId === next.pick);
 			if (!first)
 				throw new ScrubRefusal("the pending transfers vanished while the section ran — refusing fail closed", { scrub: sectionContext });
 			const [nodeId, record] = first;
 			transfer = { nodeId, originalNumber: record.originalNumber };
+			const reset = clearAttempted ? { attempted: null, confirmed: null, retries: scope2.chain.delete.retries } : scope2.chain.delete;
+			if (next.landed) {
+				landed = next.landed;
+				({ ended: phaseChanged, archive } = this.writeReturned(state, scope2, transfer, landed, reset));
+				return;
+			}
+			retryBefore = scope2.chain.retry;
 			const spentSession = this.spendBudget(scope2.session, "abortTransfers", sectionContext);
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
 				sessions,
+				// Recorded before it is sent: without an answer the next call reads first. Last, so the others go before it.
+				retry: [...(retryBefore ?? []).filter((n) => n !== nodeId), nodeId],
 				// Should-fix 7: the reset keeps the retry counter — the one-retry allowance is
 				// not re-armed by an abort.
-				delete: clearAttempted ? { attempted: null, confirmed: null, retries: scope2.chain.delete.retries } : scope2.chain.delete
+				delete: reset
 			});
 		});
 		if (!transfer) {
 			return { result: { returned: 0, phase: aborted ? "aborted" : scope.chain.phase, ...kept() }, audit: context };
 		}
+		const done = (returned: { number: number }, used: number) => ({
+			result: { returned: used, numberAfterReturn: returned.number, phase: phaseChanged ? "aborted" : scope.chain.phase, ...kept() },
+			audit: context
+		});
+		if (landed) return done(landed, transfer.originalNumber);
 		await this.pacer.acquire();
-		let returned: { number: number };
+		let returned: { number: number; nodeId?: string };
+		let gone = false;
 		try {
 			// The destination is the live repo at the chain's recorded name, its id compared
 			// (a squatter at the name has a different id; a rename follows the redirect with
 			// the same id) — the transfer can never land on anything else (round-3 item 4).
 			const dest = await this.gh.identity(scope.chain.oldName);
-			if (!dest || dest.id !== scope.chain.oldId)
+			if (!dest || dest.id !== scope.chain.oldId) {
+				gone = true;
 				throw Object.assign(new Error(`the chain's old repo (id ${scope.chain.oldId}) is gone — the transfer back has nowhere to land`), {
 					status: 404
 				});
+			}
 			returned = await this.gh.transferNode(transfer.nodeId, dest.fullName);
 		} catch (err) {
-			if (this.isRefundable(err)) {
-				const refund = await this.refundBudget(scope, scope.session, "abortTransfers");
-				throw new ScrubRefusal(
-					`the transfer back of #${transfer.originalNumber} failed (${errMessage(err)}) — nothing was written, and ${refund}`,
-					{ scrub: context }
-				);
+			const refundable = this.isRefundable(err);
+			const why = escapeText(errMessage(err));
+			// After a read put it in holding, a refusal of the transfer itself is one a person can get past.
+			const byHand =
+				next.holding !== undefined && this.holdingRepoName && !gone && !this.isRateLimit(err) && (refundable || this.isForbidden(err))
+					? `GitHub refused to transfer issue #${transfer.originalNumber} back to ${scope.chain.oldName} (${why}). It was in the holding repo when this call read it. Do it by hand:\n1. Open https://github.com/${this.holdingRepoName}/issues/${next.holding}\n2. Choose "Transfer issue" in the right-hand column, then ${scope.chain.oldName}.\n3. Run abort again. It finds the issue there and goes on.`
+					: undefined;
+			if (refundable) {
+				// A rate limit or a missing old repo says nothing about the issue, so it isn't one to read first.
+				const unmarked = gone || this.isRateLimit(err) ? { retry: retryBefore } : undefined;
+				const refund = await this.refundBudget(scope, scope.session, "abortTransfers", unmarked);
+				const failure = `the transfer back of #${transfer.originalNumber} failed (${errMessage(err)}) — nothing was written, and ${refund}`;
+				// The steps by hand say nothing of the refund, so one that was not saved is added.
+				const unsaved = byHand !== undefined && !wasRefunded(refund) ? `\n${refund}` : "";
+				throw new ScrubRefusal(byHand !== undefined ? `${byHand}${unsaved}` : `${failure}${gone ? retireWay(scope.chain) : ""}`, {
+					scrub: context
+				});
 			}
+			if (byHand) throw new ScrubRefusal(byHand, { scrub: context });
 			throw err;
 		}
-		let phaseChanged = false;
 		await this.savingAnswer(`the issue was transferred back as #${returned.number}`, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
-			const used = transferUsed();
-			const movedOut = {
-				...scope2.chain.movedOut,
-				[used.nodeId]: { originalNumber: used.originalNumber, resolution: "returned" as const }
-			};
-			const stillPending = Object.values(movedOut).some((v) => v.resolution === "in-holding");
-			const back = { ...scope2.chain, movedOut };
-			const after = stillPending ? back : endChain(back, "aborted", state, this.now());
-			phaseChanged = after.phase !== scope2.chain.phase;
-			this.manualLine(
-				scope.scrub.scrubId,
-				scope.chain.oldName,
-				`issue #${used.originalNumber} returned as #${returned.number} (references to #${used.originalNumber} break)`
-			);
-			archive = phaseChanged ? this.abortedArchive(scope2.scrub.scrubId, after) : undefined;
-			this.writeChain(state, scope2.scrub.scrubId, after);
+			({ ended: phaseChanged, archive } = this.writeReturned(state, scope2, transferUsed(), returned, scope2.chain.delete));
 		});
-		return {
-			result: {
-				returned: transfer.originalNumber,
-				numberAfterReturn: returned.number,
-				phase: phaseChanged ? "aborted" : scope.chain.phase,
-				...kept()
-			},
-			audit: context
-		};
+		return done(returned, transfer.originalNumber);
 	}
 
 	/**
@@ -6713,7 +6815,7 @@ export class ScrubService implements ScrubVerbs {
 				// attempt of this chain can be sitting at the name, and the adoption test
 				// decides between it and a squatter.
 				const refund = await this.refundBudget(scope, scope.session, "create");
-				const note = refund === "the op is refunded" ? "" : `; the create was refused (the name exists), and ${refund}`;
+				const note = wasRefunded(refund) ? "" : `; the create was refused (the name exists), and ${refund}`;
 				if (note) console.error(`gh-broker: repo_create${note}`);
 				const there = await this.readForOpen(
 					"repo_create",
