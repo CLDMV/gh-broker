@@ -74,10 +74,11 @@ const LADDER: ReadonlyMap<string, string> = new Map<string, string>([
 type Row = Record<string, unknown>;
 
 /**
- * An entry whose value is a list of rows. An item's name is taken from `name` and its right from `right`, here only:
- * the comparison and the writing can't answer either differently.
+ * An entry for a list of who has access. Only for lists where a name and a right are the whole setting: any other field
+ * that differs counts as the same. The name is taken from `name` and the right from `right`, here only, so the comparison
+ * and the writing can't answer either differently.
  */
-function listEntry(
+function accessEntry(
 	kind: string,
 	name: string,
 	right: (row: Row) => unknown,
@@ -103,7 +104,7 @@ function listEntry(
 	} satisfies Setting;
 }
 
-const collaborators = listEntry(
+const collaborators = accessEntry(
 	"collaborators",
 	"login",
 	(row) => row.role_name,
@@ -118,7 +119,7 @@ const collaborators = listEntry(
 		})
 );
 
-const teams = listEntry(
+const teams = accessEntry(
 	"teams",
 	"slug",
 	(row) => row.permission ?? row.role_name,

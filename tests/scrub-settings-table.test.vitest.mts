@@ -189,22 +189,23 @@ describe("the names", () => {
 
 describe("every entry of the table", () => {
 	const TABLE = "../src/core/verbs/scrub/settings.ts";
-	// One sample of saved rows for each entry, with a row whose write is refused.
-	const samples: Record<string, unknown[]> = {
-		collaborators: [...COLLABORATORS, { login: "carol" }],
-		teams: [...TEAMS, { slug: "none" }]
+	// Saved values for each entry: `good` has a row whose write is refused, `bad` can't be read.
+	const samples: Record<string, { good: unknown; bad: unknown }> = {
+		collaborators: { good: [...COLLABORATORS, { login: "carol" }], bad: [{ role_name: "write" }] },
+		teams: { good: [...TEAMS, { slug: "none" }], bad: [{ permission: "push" }] }
 	};
 
-	it("writes the items it names, in that order, and a row without its name throws in both", async () => {
+	it("writes the items it names, in that order, and a value that can't be read throws in both", async () => {
 		const { SETTINGS } = await import(TABLE);
 		expect(Object.keys(SETTINGS)).toEqual(Object.keys(samples));
-		for (const [kind, sample] of Object.entries(samples)) {
+		for (const [kind, { good, bad }] of Object.entries(samples)) {
 			const entry = SETTINGS[kind];
-			const written = entry.write({ fullName: REPO }, sample).map((write: { item: string }) => write.item);
-			expect(written, kind).toEqual(entry.items(sample));
 			const unreadable = `the snapshot's ${kind} cannot be read`;
-			expect(() => entry.items([...sample, {}]), kind).toThrow(unreadable);
-			expect(() => entry.write({ fullName: REPO }, [...sample, {}]), kind).toThrow(unreadable);
+			expect(() => entry.items(bad), kind).toThrow(unreadable);
+			if (!entry.write) continue;
+			const written = entry.write({ fullName: REPO }, good).map((write: { item: string }) => write.item);
+			expect(written, kind).toEqual(entry.items(good));
+			expect(() => entry.write({ fullName: REPO }, bad), kind).toThrow(unreadable);
 		}
 	});
 });
