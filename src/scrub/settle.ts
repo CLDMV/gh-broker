@@ -23,7 +23,7 @@ import { shellQuote } from "../shell-quote.ts";
 import { errMessage } from "./narrow.ts";
 import { LOOK_AFTER_MS, openMoves, rootResolve, withoutTransfer, type OpenMove } from "./moves.ts";
 import { HALT_WAYS, haltsOf, resumeCommand, type ResumeWay } from "./phases.ts";
-import { issuesInHolding, pacificStamp, recordStandIn, retireWay, standIn } from "./reservations.ts";
+import { issuesInHolding, owedLock, pacificStamp, paid, recordStandIn, retireWay, standIn } from "./reservations.ts";
 import { askRootForDelete, awaitsConfirm, openDeletes } from "./unanswered.ts";
 import { goneFromList } from "./reads.ts";
 import { sourcePlace, type ScrubGithub } from "./github.ts";
@@ -45,6 +45,10 @@ function lastFailure(chain: ChainRecord, kind: string, item: string): RestoreFai
 	return all.filter((f) => f.kind !== "read").at(-1) ?? all.at(-1);
 }
 
+/** manual.md's line for a lock that is given up; `how` says by whom. */
+export const lockWaivedLine = (chain: ChainRecord, item: string, how: string, reason: string): string =>
+	`${chain.oldName}: the lock of issue #${item} ${how}: ${reason}. Lock it by hand: ${owedLock(chain, Number(item))}`;
+
 /** What a restore kind's failed read says. */
 export const unreadWhy = (kind: string): string => `its ${kind === "default_branch" ? "branch" : "list"} could not be read`;
 
@@ -56,45 +60,79 @@ export const waiveWords = (chain: ChainRecord, kind: string, item: string, reaso
 	return `sudo gh-broker scrub waive ${args.join(" ")}`;
 };
 
-/** Who may waive what, for restore_waive and for root's waive: why this caller may not waive the item, or undefined. */
-export function waiveRefusal(
+/** Why an item can't be waived by this caller: the cause, and the words root's command and `restore_waive` print. */
+export interface WaiveFault {
+	cause: "actions-off" | "protected" | "public" | "public-restored" | "unread" | "no-failure" | "actions-root" | "root-only";
+	text: string;
+}
+
+/** The one decision who may waive what: why this caller may not waive the item, or undefined. */
+export function waiveFault(
 	chain: ChainRecord,
 	kind: string,
 	item: string,
 	by: "agent" | "root",
 	/** What GitHub says of the repo now. A caller that words the way for a repo that stays private leaves it out. */
 	repo: RepoPrivacy = "private"
-): string | undefined {
+): WaiveFault | undefined {
 	const what = `"${item}" under ${kind}`;
 	const run = `"${waiveWords(chain, kind, item, "--reason <text>")}"`;
-	if (item === "actions:off") return `${what} can't be waived: it records that Actions could not be switched back off`;
+	const fault = (cause: WaiveFault["cause"], text: string): WaiveFault => ({ cause, text });
+	if (item === "actions:off")
+		return fault("actions-off", `${what} can't be waived: it records that Actions could not be switched back off`);
 	if (by === "agent" && kind === "environments" && protectedEnvironments(chain).includes(item))
-		return `"${item}" is a protected environment (the snapshot's protection rules are access control) — waiving it needs ROOT: ${run}`;
+		return fault(
+			"protected",
+			`"${item}" is a protected environment (the snapshot's protection rules are access control) — waiving it needs ROOT: ${run}`
+		);
 	// A restored environment of a repo that was public has no protection while the repo is private: root may give it up.
 	if (by === "root" && waiveNeedsPrivacy(chain, kind, item)) {
 		// Giving up is for a repo that stays private: a public one can simply have it restored.
-		if (repo === "public")
-			return `${what} is not root-waivable: ${chain.oldName} is public again, ${
-				restoredAndWaiting(chain, item)
-					? "and it is already restored, so nothing is left to do"
-					: "so it can be restored: have the agent run settings_restore for environments"
-			}`;
+		if (repo === "public") {
+			const done = restoredAndWaiting(chain, item);
+			return fault(
+				done ? "public-restored" : "public",
+				`${what} is not root-waivable: ${chain.oldName} is public again, ${
+					done
+						? "and it is already restored, so nothing is left to do"
+						: "so it can be restored: have the agent run settings_restore for environments"
+				}`
+			);
+		}
 		if (repo !== "private")
-			return `${what} is not root-waivable yet: whether ${chain.oldName} is private could not be read (${repo.unread}). Read again: once that is put right, run the command once more${repo.way ? `. ${repo.way}` : ""}`;
+			return fault(
+				"unread",
+				`${what} is not root-waivable yet: whether ${chain.oldName} is private could not be read (${repo.unread}). Read again: once that is put right, run the command once more${repo.way ? `. ${repo.way}` : ""}`
+			);
 		if (restoredAndWaiting(chain, item)) return undefined;
 	}
 	const seen = lastFailure(chain, kind, item);
 	if (!seen)
-		return by === "root"
-			? `${what} is not root-waivable: the broker has recorded no failure for it`
-			: `the "item" given has no recorded 404/422 restore failure of this broker's under ${kind} — only what the broker saw fail can be waived`;
+		return fault(
+			"no-failure",
+			by === "root"
+				? `${what} is not root-waivable: the broker has recorded no failure for it`
+				: `the "item" given has no recorded 404/422 restore failure of this broker's under ${kind} — only what the broker saw fail can be waived`
+		);
 	if (by === "root") return undefined;
 	if (kind === "actions" && (chain.restoreFailures.actions ?? []).some((f) => f.item === "actions:off"))
-		return `${what} needs ROOT to waive: switching Actions back off failed. Switch it off at ${actionsSettings(chain.oldName)}, then ${run}`;
+		return fault(
+			"actions-root",
+			`${what} needs ROOT to waive: switching Actions back off failed. Switch it off at ${actionsSettings(chain.oldName)}, then ${run}`
+		);
 	if (kind !== "secret_access" && seen.kind === undefined && (seen.status === 404 || seen.status === 422)) return undefined;
 	const why = seen.kind === "read" ? unreadWhy(kind) : seen.kind === "mapping" ? "a mapping failure" : "recorded failure";
-	return `${what} needs ROOT to waive (${why}: status ${seen.status}) — ${run}`;
+	return fault("root-only", `${what} needs ROOT to waive (${why}: status ${seen.status}) — ${run}`);
 }
+
+/** {@link waiveFault}'s words. */
+export const waiveRefusal = (...args: Parameters<typeof waiveFault>): string | undefined => waiveFault(...args)?.text;
+
+/** Whether the item is given up already. */
+const isWaived = (chain: ChainRecord, kind: string, item: string): boolean => (chain.waivedItems[kind] ?? []).some((w) => w.item === item);
+
+/** What a refusal adds where the owner can give the item up with a code. */
+export const WAIVE_WAY = "Or reserve a further session with settle: { waive: [{ kind, item, reason }] }. The code for it is the approval.";
 
 /** Why `actions` may not be waived now, or undefined. Both waives ask GitHub first: a call that timed out may have
  * switched Actions on. */
@@ -109,8 +147,18 @@ export async function actionsOnRefusal(fullName: string, enabled: () => Promise<
 }
 
 /** The chain with one waive recorded and its phase moved: both waives write this. */
-export function waived(chain: ChainRecord, kind: string, item: string, reason: string, by: "agent" | "root"): ChainRecord {
-	const items = [...(chain.waivedItems[kind] ?? []).filter((w) => w.item !== item), { item, reason, by }];
+export function waived(
+	chain: ChainRecord,
+	kind: string,
+	item: string,
+	reason: string,
+	by: "agent" | "root" | "owner",
+	listed = false
+): ChainRecord {
+	const items = [
+		...(chain.waivedItems[kind] ?? []).filter((w) => w.item !== item),
+		{ item, reason, by, ...(listed ? { listed: true as const } : {}) }
+	];
 	// A waive of `actions` has just read Actions as off, so a recorded failure to switch it off is over.
 	const restoreFailures =
 		kind === "actions"
@@ -224,7 +272,7 @@ export function* waivableByPerson(
 		...(by === "root" ? (chain.restoreKinds.environments ?? []).map((item) => ({ kind: "environments", item })) : [])
 	];
 	for (const { kind, item } of tried) {
-		if ((chain.waivedItems[kind] ?? []).some((w) => w.item === item)) continue;
+		if (isWaived(chain, kind, item)) continue;
 		if (waiveRefusal(chain, kind, item, by) !== undefined) continue;
 		// Until the repo is public such an item is only waiting: giving it up is for a repo that stays private.
 		yield { kind, item, onlyIfPrivate: by === "root" && waiveNeedsPrivacy(chain, kind, item) };
@@ -232,7 +280,7 @@ export function* waivableByPerson(
 }
 
 /** Whether a waive was the word of a person, which alone gives up access control. */
-export const byPerson = (w: { by?: string | undefined }): boolean => w.by === "root";
+export const byPerson = (w: { by?: string | undefined }): boolean => w.by === "root" || w.by === "owner";
 
 /** Waive's checks in their order: why `by` may not waive the item now, or undefined. Throws for a snapshot kind that
  * can't be read, so that nothing is saved over it. */
@@ -527,6 +575,12 @@ export interface SettleSeen {
 	opened: Map<number, string | null>;
 	/** Why nothing is started over although the name is free: the owner's list still shows the repo. */
 	listed?: string;
+	/** Whether the repo is private, where a waive is for one that stays so. */
+	privacy?: RepoPrivacy;
+	/** Whether Actions is on, where it is to be given up. */
+	actionsOn?: boolean;
+	/** Whether a text holds a word of the chain's lists; absent when a list can't be read. */
+	holds?: ((text: string) => boolean) | undefined;
 }
 
 const NOTHING: LiftSeen = { startOver: false, gone: [] };
@@ -558,9 +612,14 @@ export const stillAsked = (settle: Settle, chain: ChainRecord): Settle => ({
 export async function lookForSettle(
 	chain: ChainRecord,
 	settle: Settle,
-	reads: LookReads & { issueAt: (fullName: string, number: number) => Promise<{ gone: boolean; createdAt?: string } | undefined> }
+	reads: LookReads & {
+		issueAt: (fullName: string, number: number) => Promise<{ gone: boolean; createdAt?: string } | undefined>;
+		actionsEnabled: (fullName: string) => Promise<boolean>;
+	}
 ): Promise<SettleSeen> {
 	const seen: SettleSeen = { opened: new Map() };
+	// A snapshot that can't be read is judged by no waive.
+	if (settle.waive) requireReadableKinds(chain);
 	const numbers = accepted(chain);
 	if ("incomplete" in numbers) return seen;
 	if (settle.halts.includes("squat") || settle.lost)
@@ -576,6 +635,14 @@ export async function lookForSettle(
 		const issue = await reads.issueAt(chain.oldName, halt.expected);
 		seen.opened.set(halt.expected, issue && !issue.gone ? (issue.createdAt ?? null) : null);
 	}
+	// A start over drops what failed in the repo that is gone, so there is nothing left to read for a waive.
+	const waive = seen.squat?.startOver ? [] : (settle.waive ?? []);
+	if (waive.some((w) => waiveNeedsPrivacy(numbers.chain, w.kind, w.item))) {
+		seen.privacy = await repoPrivacy(numbers.chain, () => reads.identity(chain.oldName));
+		// A read that failed is no answer about the repo: it keeps the approval.
+		if (typeof seen.privacy === "object") throw new Error(sentence(`${seen.privacy.unread}. ${seen.privacy.way ?? ""}`));
+	}
+	if (waive.some((w) => w.kind === "actions")) seen.actionsOn = await reads.actionsEnabled(chain.oldName);
 	return seen;
 }
 
@@ -634,12 +701,76 @@ function sentences(
 	return { does, saw: still ? `${name} is ${which} (id ${still.id}).` : `nothing is at ${name}.`, fact: still?.id };
 }
 
+const ORGANIZATION: Record<string, string> = {
+	"actions-secret": "organization secret",
+	"dependabot-secret": "organization Dependabot secret",
+	"org-variable": "organization variable"
+};
+/** The restore kinds a new repo has a value of its own for. */
+const AS_NEW = ["default_branch", "labels", "milestones", "meta", "features", "merge"];
+
+/** Why the owner's code can't give the item up, by its cause and never by its name, or undefined. */
+function ownerFault(chain: ChainRecord, kind: string, item: string, seen: SettleSeen): string | undefined {
+	const GONE = "isn't something this scrub still owes";
+	if (kind === "lock") return Object.hasOwn(chain.unlocked ?? {}, item) ? undefined : GONE;
+	if (isWaived(chain, kind, item)) return GONE;
+	const own = waiveFault(chain, kind, item, "agent");
+	if (own === undefined) return "is yours to give up: call restore_waive";
+	const fault = waiveFault(chain, kind, item, "root", seen.privacy);
+	if (fault?.cause === "actions-off") return "can't be given up by anyone";
+	if (fault?.cause === "public") return "can't be given up: the repo is public again, so settings_restore can restore it";
+	if (fault?.cause === "public-restored") return "can't be given up: the repo is public again and it is already restored";
+	if (fault) return GONE;
+	if (kind === "actions" && seen.actionsOn !== false)
+		return `needs Actions off, and it is on. Run settings_restore for actions, which switches it off again when it fails, or switch it off at ${actionsSettings(chain.oldName)}`;
+	return undefined;
+}
+
+/** What giving up one item does, as the approval says it, what the broker saw, and the facts it is compared by. */
+function waiveSentences(
+	chain: ChainRecord,
+	{ kind, item, reason }: { kind: string; item: string; reason: string },
+	seen: SettleSeen
+): { lines: string[]; fact: unknown } {
+	const marked = (text: string): string =>
+		!seen.holds ? " (the word list can't be read, so this wasn't searched)" : seen.holds(text) ? " (holds a listed name)" : "";
+	const failure = lastFailure(chain, kind, item);
+	const forPrivate = kind !== "lock" && waiveNeedsPrivacy(chain, kind, item);
+	const what = kind === "environments" ? `Environment "${item}"` : `"${item}" under ${kind}`;
+	const [family = "", ...name] = item.split(":");
+	let does: string;
+	if (kind === "lock") does = `Issue #${item} stays open for comments. It was locked before.`;
+	else if (kind === "actions") does = "Actions stays off. The broker won't switch it on again.";
+	else if (kind === "secret_access")
+		does = `The repo can't use the ${ORGANIZATION[family] ?? "organization secret"} ${name.join(":")} until someone adds it.`;
+	else if (forPrivate) does = `${what} is given up because the repo stays private. ${ifPublicLater(chain, item)}`;
+	else if (AS_NEW.includes(kind)) does = `${what} is given up: it stays as in a new repo until someone sets it.`;
+	else if (ACCESS_KINDS.includes(kind)) does = `${what} is given up: ${UNDONE[kind] ?? "It stays unset until someone sets it."}`;
+	else does = `${what} is given up: it stays as it is until someone sets it.`;
+	const status = failure?.status;
+	const saw = [
+		...(failure && !forPrivate ? [`GitHub answered ${status} at the last try.`] : []),
+		...(forPrivate ? ["The repo is private."] : []),
+		...(kind === "actions" ? ["Actions is off."] : [])
+	].join(" ");
+	return {
+		lines: [
+			` - ${does}${marked(item)}`,
+			...(saw ? [`    The broker saw: ${saw}`] : []),
+			`    The agent says, not checked: "${reason}"${marked(reason)}`
+		],
+		fact: [kind, item, reason, status, failure?.kind, forPrivate, chain.unlocked?.[item]?.reason]
+	};
+}
+
 /** What settling leaves: the chain, the block of the approval, the facts it is compared by, and the manual.md lines. */
 export interface Settled {
 	chain: ChainRecord;
 	things: Record<string, string>;
 	lines: string[];
 	manual: string[];
+	/** manual.md's lines and the audit's for what is given up: listed words are left out. */
+	waives: string[];
 	/** How many things are settled. */
 	count: number;
 }
@@ -770,5 +901,34 @@ export function settled(chain: ChainRecord, settle: Settle, seen: SettleSeen, no
 		lines.push(
 			` - The delete of ${name} got no answer. The broker saw the old repo gone and recorded it as done; before treating this as final, check the original wasn't transferred.`
 		);
-	return { chain: at, things, lines, manual, count };
+	// The waives are judged on the settled chain, and every fault is said at once.
+	const faults: string[] = [];
+	const waives: string[] = [];
+	for (const [i, w] of (settle.waive ?? []).entries()) {
+		const fault = ownerFault(at, w.kind, w.item, seen);
+		if (fault) {
+			faults.push(`waive number ${i + 1} ${fault}`);
+			continue;
+		}
+		count++;
+		const said = waiveSentences(at, w, seen);
+		lines.push(...said.lines);
+		things[`waive number ${i + 1}`] = JSON.stringify(said.fact);
+		// Without the list nothing is known to be clean.
+		const hidden = seen.holds?.(w.item) !== false;
+		const name = hidden ? "(a name that holds a listed word)" : w.item;
+		const why = seen.holds?.(w.reason) !== false ? "(a reason that holds a listed word)" : w.reason;
+		if (w.kind === "lock") {
+			waives.push(lockWaivedLine(at, w.item, "was waived; the agent says", why));
+			at = paid(at, Number(w.item));
+			continue;
+		}
+		waives.push(`${at.oldName}: the restore of ${w.kind} "${name}" was waived; the agent says: ${why}`);
+		const undone = staysUndone(at, w.kind, w.item);
+		if (undone !== undefined) waives.push(hidden ? undone.replace(`"${w.item}"`, name) : undone);
+		at = waived(at, w.kind, w.item, w.reason, "owner", hidden);
+	}
+	if (faults.length > 0) return refuse(`${faults.join("; ")}.`);
+
+	return { chain: at, things, lines, manual, waives, count };
 }

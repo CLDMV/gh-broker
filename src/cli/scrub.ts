@@ -98,6 +98,7 @@ import {
 	type HaltDetail,
 	type LiftRefusal,
 	waivableByPerson,
+	lockWaivedLine,
 	waiveChecks,
 	waiveWords
 } from "../scrub/settle.ts";
@@ -1381,9 +1382,7 @@ function waiveLock(config: ConfigLayer, d: ScrubDeps, read: ChainRead, chainName
 	const debt = chain.unlocked?.[item];
 	if (!debt) throw new Error(`no lock is owed for issue ${item} at ${chain.oldName}`);
 	const where = owedLock(chain, Number(item));
-	saveChain(config, d, read, paid(chain, Number(item)), [
-		`${chain.oldName}: the lock of issue #${item} was waived BY ROOT: ${reason}. Lock it by hand: ${where}`
-	]);
+	saveChain(config, d, read, paid(chain, Number(item)), [lockWaivedLine(chain, item, "was waived BY ROOT", reason)]);
 	d.audit({
 		ts: new Date(d.now()).toISOString(),
 		decision: "scrub-waive",

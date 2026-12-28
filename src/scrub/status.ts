@@ -34,9 +34,9 @@ const searchShown = (chain: ChainRecord): { search?: ReturnType<typeof standing>
 
 /** The environment items root gave up because the repo stays private, for `session_status`. */
 export function givenUpItems(chain: ChainRecord): string[] {
-	const waived = (chain.waivedItems.environments ?? []).filter(byPerson).map((w) => w.item);
+	const waived = (chain.waivedItems.environments ?? []).filter(byPerson);
 	try {
-		return waived.filter((item) => givenUpForPrivate(chain, item));
+		return waived.filter((w) => givenUpForPrivate(chain, w.item)).map((w) => (w.listed ? "(a name that holds a listed word)" : w.item));
 	} catch {
 		// A snapshot that can't be read is shown by restoreComplete.
 		return [];

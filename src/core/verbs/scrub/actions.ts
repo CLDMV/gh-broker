@@ -159,7 +159,21 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 							empty: true
 						})
 					),
-					lost: optional(flag("true when the recreated repo is gone too: with a halt other than squat"))
+					lost: optional(flag("true when the recreated repo is gone too: with a halt other than squat")),
+					waive: optional(
+						listOf(
+							objectOf({
+								kind: oneOf(
+									[...RESTORE_KINDS, "secret_access", "lock"],
+									'the snapshot kind the item belongs to, "secret_access" or "lock"'
+								),
+								item: text("the item's name as the restore recorded its failure; for a lock the issue's number"),
+								reason: text("why it is given up, at most 300 characters; the approval prints it")
+							}),
+							"restore items the owner gives up with the code, at most 20",
+							{ empty: true }
+						)
+					)
 				})
 			),
 			accept: optional(

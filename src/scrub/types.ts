@@ -51,6 +51,8 @@ export interface Settle {
 	halts: HaltKind[];
 	/** The recreated repo is gone: the scrub starts over with a new one. */
 	lost?: true;
+	/** Restore items the owner gives up with this code. */
+	waive?: Array<{ kind: string; item: string; reason: string }>;
 }
 export const isHaltKind = (v: unknown): v is HaltKind => HALT_KINDS.some((kind) => kind === v);
 
@@ -431,7 +433,8 @@ export interface ChainRecord {
 	restoreKinds: Record<string, string[]>;
 	/** Restore items the caller waived, per kind (design §4c, restore_waive): only for an
 	 * item whose restore the broker itself saw fail with a recorded 404 or 422. */
-	waivedItems: Record<string, Array<{ item: string; reason: string; by?: "root" | "agent" }>>;
+	/** `listed`: the name held a listed word when it was given up, so only the approval showed it. */
+	waivedItems: Record<string, Array<{ item: string; reason: string; by?: "root" | "agent" | "owner"; listed?: true }>>;
 	/** The restore failures the broker itself recorded, per kind (design §4c, B2): the
 	 * only thing that authorizes a waive. */
 	restoreFailures: Record<string, RestoreFailure[]>;
@@ -1088,7 +1091,12 @@ function chainFields(v: Record<string, unknown>, place: Place, ...names: ChainFi
 
 /** What a reserved item and a granted one may carry, by step; a reservation uses some of the same lines. */
 const isSettle = (v: unknown): v is Settle =>
-	isObject(v) && Array.isArray(v.halts) && v.halts.every(isHaltKind) && (v.lost === undefined || v.lost === true);
+	isObject(v) &&
+	Array.isArray(v.halts) &&
+	v.halts.every(isHaltKind) &&
+	(v.lost === undefined || v.lost === true) &&
+	(v.waive === undefined ||
+		(Array.isArray(v.waive) && v.waive.every((w) => isObject(w) && isText(w.kind) && isText(w.item) && isText(w.reason))));
 
 const APPROVAL_FIELDS: Fields<Optional<BatchItemPayload>> = {
 	budgets: when(isBudgetMap),
@@ -1278,11 +1286,14 @@ function parseWaivedItems(v: unknown, place: Place): ChainRecord["waivedItems"] 
 		for (const [i, item] of items.entries()) {
 			if (!isObject(item) || typeof item.item !== "string" || typeof item.reason !== "string") return refuse(place, `${at}[${i}]`);
 			const by = item.by;
-			if (by !== undefined && by !== "root" && by !== "agent") return refuse(place, `${at}[${i}].by`);
+			if (by !== undefined && by !== "root" && by !== "agent" && by !== "owner") return refuse(place, `${at}[${i}].by`);
+			const listed = item.listed;
+			if (listed !== undefined && listed !== true) return refuse(place, `${at}[${i}].listed`);
 			parsed.push({
 				item: item.item,
 				reason: item.reason,
-				...(by !== undefined ? { by } : {})
+				...(by !== undefined ? { by } : {}),
+				...(listed ? { listed } : {})
 			});
 		}
 		out[kind] = parsed;

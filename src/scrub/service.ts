@@ -174,7 +174,9 @@ import {
 	unreadWhy,
 	waivableByPerson,
 	waived,
+	waiveFault,
 	waiveRefusal,
+	WAIVE_WAY,
 	waiveWords,
 	type RepoPrivacy,
 	type SettleSeen
@@ -278,8 +280,8 @@ import {
 	type Listed,
 	type Paused
 } from "./search.ts";
-import { wordFaults } from "./words.ts";
-import { savedList, takeWords, wordsInForce, type WordsFile } from "./words-store.ts";
+import { shown, wordFaults } from "./words.ts";
+import { readList, savedList, takeWords, wordsInForce, type WordsFile } from "./words-store.ts";
 
 /** The issues one `abort` call goes past before it stops. */
 const ABORT_SKIPS = 10;
@@ -2041,17 +2043,32 @@ export class ScrubService implements ScrubVerbs {
 		const value = asRecord(raw);
 		const halts = Array.isArray(value?.halts) ? value.halts.filter(isHaltKind) : [];
 		const lost = value?.lost === true;
+		const entries = Array.isArray(value?.waive) ? value.waive.map((w) => asRecord(w)) : [];
+		const waive = entries.map((w) => ({ kind: str(w?.kind) ?? "", item: str(w?.item) ?? "", reason: str(w?.reason) ?? "" }));
+		const faults = waive.flatMap((w, i) => {
+			const long = (["item", "reason"] as const).filter((key) => w[key].length > 300);
+			const first = waive.findIndex((o) => o.kind === w.kind && o.item === w.item);
+			return [
+				...(!w.kind || !w.item || !w.reason ? [`number ${i + 1} needs "kind", "item" and "reason"`] : []),
+				...long.map((key) => `number ${i + 1} has a "${key}" of more than 300 characters`),
+				...(first < i ? [`number ${i + 1} names the same item as number ${first + 1}`] : [])
+			];
+		});
 		const why = !continuation
 			? "comes only with a continuation"
-			: halts.length === 0 && !lost
-				? 'is empty: name the halts, or give "lost"'
+			: halts.length === 0 && !lost && waive.length === 0
+				? 'is empty: name the halts, or give "lost" or "waive"'
 				: new Set(halts).size !== halts.length
 					? "names a halt twice"
 					: lost && halts.includes("squat")
 						? 'takes no "lost" with a squat halt, which starts over by itself'
-						: undefined;
+						: waive.length > 20
+							? 'takes at most 20 entries in "waive"'
+							: faults.length > 0
+								? `has faults in "waive": ${faults.join("; ")}`
+								: undefined;
 		if (why) throw new ScrubRefusal(`scrub reserve: "settle" ${why}. Nothing was reserved.`, { scrub: { action: "reserve" } });
-		return { halts, ...(lost ? { lost: true } : {}) };
+		return { halts, ...(lost ? { lost: true } : {}), ...(waive.length > 0 ? { waive } : {}) };
 	}
 
 	/**
@@ -2078,7 +2095,8 @@ export class ScrubService implements ScrubVerbs {
 			if (awaitsConfirm(mine.chain) && !at.identity)
 				await this.confirmLookedUp(repo, "", (now) => ({ scrubId: scrub.scrubId, chain: this.startedChain(now, scope)?.chain }));
 			const chain = this.startedChain(this.mustRead(), scope)?.chain ?? mine.chain;
-			return await this.readOrRefuse("what is to be settled", { scrub: context }, () => this.seeToSettle(scrub, chain, settle));
+			const seen = await this.readOrRefuse("what is to be settled", { scrub: context }, () => this.seeToSettle(scrub, chain, settle));
+			return { ...seen, holds: this.holdsListed(scrub.scrubId, chain) };
 		} finally {
 			release();
 		}
@@ -2103,10 +2121,24 @@ export class ScrubService implements ScrubVerbs {
 		return where;
 	}
 
-	/** What settling the chain's halts is judged by, read from GitHub. */
+	/** Whether a text holds a word of the chain's list or of one that waits for a code; undefined when one can't be read. */
+	private holdsListed(scrubId: string, chain: ChainRecord): ((text: string) => boolean) | undefined {
+		const held = chain.words;
+		if (!held) return () => false;
+		const lists = [held, ...(held.proposed ? [held.proposed] : [])].map((ref) => {
+			const file = ref === held ? savedList(this.store.path, scrubId, chain) : readList(this.store.path, scrubId, chain.oldId, ref.id);
+			return file && { id: ref.id, words: file.words };
+		});
+		const known = lists.flatMap((list) => (list ? [list] : []));
+		if (known.length !== lists.length) return undefined;
+		return (text) => known.some((list) => shown(list, text, "") === "" && text !== "");
+	}
+
+	/** What settling the chain is judged by, read from GitHub. */
 	private seeToSettle(scrub: ScrubRecord, chain: ChainRecord, settle: Settle): Promise<SettleSeen> {
 		const gh = this.gh;
 		return lookForSettle(chain, settle, {
+			actionsEnabled: (fullName) => gh.actionsEnabled(fullName),
 			identity: (fullName) => gh.identity(fullName),
 			ownerListHas: async (fullName, id, ownerType) => {
 				const [owner = ""] = fullName.split("/");
@@ -6754,12 +6786,14 @@ export class ScrubService implements ScrubVerbs {
 			// are one save, and until it the halts stand.
 			let judged = chain;
 			const manual: string[] = [];
+			let waives: string[] = [];
 			if (openR2.settle) {
 				const found = settledForOpen(chain, openR2, section1.seen, now);
 				const changes = "refused" in found ? found.refused : unsaid(approvedOf(openR2), { ...openR2.said, settle: found.things })?.text;
 				if (changes !== undefined || "refused" in found) this.voidHere(state, `${changes} The code was used.`, context, section1.otpAudit);
 				judged = found.chain;
 				manual.push(...found.manual);
+				waives = found.waives.map((line) => `${line} (approved by the owner in reservation ${openR2.id})`);
 			}
 			const changed = approvedChange(openR2, judged, {
 				now,
@@ -6773,6 +6807,7 @@ export class ScrubService implements ScrubVerbs {
 				// Queued before the write, so that the same save holds them.
 				for (const line of manual)
 					this.store.queue(`${section1.record.scrubId} ${line} (settled by the owner in reservation ${openR2.id})`);
+				for (const line of waives) this.store.queue(`${section1.record.scrubId} ${line}`);
 				this.store.write({
 					...state,
 					reservation: null,
@@ -6801,6 +6836,8 @@ export class ScrubService implements ScrubVerbs {
 					{ scrub: context, ...(section1.otpAudit ? { otp: section1.otpAudit } : {}) }
 				);
 			}
+			for (const line of waives)
+				audit({ tool: SCRUB_TOOL, user: openR2.agent, decision: "custom", ok: true, detail: line, scrub: context });
 			return {
 				result: {
 					scrubId: section1.record.scrubId,
@@ -9433,7 +9470,7 @@ export class ScrubService implements ScrubVerbs {
 							? "waivable with restore_waive"
 							: f.kind === "read"
 								? `${unreadWhy(kind)}, run settings_restore again`
-								: "only root can waive it";
+								: `only root can waive it. ${WAIVE_WAY}`;
 				emit(
 					f.status === 0 && f.kind === undefined
 						? `the restore of ${kind} "${f.item}" failed without an HTTP status from GitHub — retry settings_restore`
@@ -10148,7 +10185,9 @@ export class ScrubService implements ScrubVerbs {
 		const refuse = (why: string | undefined): void => {
 			if (why !== undefined) throw new ScrubRefusal(why, { scrub: context });
 		};
-		refuse(waiveRefusal(scope.chain, kind, item, "agent"));
+		const fault = waiveFault(scope.chain, kind, item, "agent");
+		const rootOnly = fault && ["protected", "actions-root", "root-only"].includes(fault.cause);
+		refuse(fault && (rootOnly ? `${fault.text}. ${WAIVE_WAY}` : fault.text));
 		if (kind === "actions") refuse(await actionsOnRefusal(scope.chain.oldName, () => this.gh.actionsEnabled(scope.chain.oldName)));
 		let resultPhase: ChainPhase = scope.chain.phase;
 		await this.store.run(() => {
@@ -10522,7 +10561,9 @@ export class ScrubService implements ScrubVerbs {
 			);
 		this.requireReadableSnapshot(chain, context);
 		if (!restoreCompleteOf(chain))
-			throw new ScrubRefusal("not every restore item is applied or waived — settings_restore and restore_waive first", { scrub: context });
+			throw new ScrubRefusal(`not every restore item is applied or waived — settings_restore and restore_waive first. ${WAIVE_WAY}`, {
+				scrub: context
+			});
 		if (!chain.secretAccess) throw new ScrubRefusal("secret_access has not run", { scrub: context });
 		// A PARTIAL run (a mid-loop failure recorded some re-grants) is not done: every
 		// org secret/variable the snapshot held must appear in the record.
