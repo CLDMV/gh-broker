@@ -34,10 +34,8 @@ export interface ChainSwitches {
 }
 /** As a reservation and a grant item carry them, with what saving the owner's memory needs. */
 export interface SwitchAnswers extends ChainSwitches {
-	/** The names this call said "unused" of. */
-	said: string[];
-	/** The names among `used` and `unsure` that stand from the chain, not from this call. */
-	kept?: string[];
+	/** Every name this call answered. The others stand from the chain. */
+	given: string[];
 	/** GitHub's id of the owner, when it gave one. */
 	owner?: number;
 }
@@ -52,8 +50,6 @@ export interface About {
 	was?: ChainSwitches["used"];
 	/** The names whose value holds a word of the list. */
 	listed?: string[];
-	/** The chain's "unused" names which the owner's memory no longer holds. */
-	alone?: string[];
 }
 
 const NONE: ChainSwitches = { used: {}, here: [], unsure: [], unused: {} };
@@ -65,21 +61,27 @@ export const switchesFor = (repo: AskedRepo): Switch[] => {
 	return SWITCHES.filter((s) => !s.only?.some((kind) => lacks[kind]) && !(repo.private === true && entryOf(s)?.repo === "public"));
 };
 
+/** The names this call said "unused" of: answered, and in none of the other three. */
+const saidUnused = ({ given, used, here, unsure }: Pick<SwitchAnswers, "given" | "used" | "here" | "unsure">): string[] =>
+	given.filter((name) => !Object.hasOwn(used, name) && !here.includes(name) && !unsure.includes(name));
+
 /** The owners' memory after these repos: "unused" is kept, and "in use" and "not sure" end it where the call said so. */
 export function keptOwners(
 	owners: OwnerSwitches,
-	repos: ReadonlyArray<Pick<SwitchAnswers, "owner" | "said" | "used" | "unsure" | "kept">>,
+	repos: ReadonlyArray<Pick<SwitchAnswers, "owner" | "given" | "used" | "here" | "unsure">>,
 	at: string
 ): OwnerSwitches {
 	const out: OwnerSwitches = { ...owners };
-	for (const { owner, said } of repos) {
+	for (const answers of repos) {
+		const { owner } = answers;
 		if (owner === undefined) continue;
+		const said = saidUnused(answers);
 		const kept = SWITCHES.filter((s) => said.includes(s.name)).map((s) => [s.name, { at, version: s.version }]);
 		out[String(owner)] = { ...out[String(owner)], ...Object.fromEntries(kept) };
 	}
-	for (const { owner, used, unsure, kept = [] } of repos) {
+	for (const { owner, given, used, unsure } of repos) {
 		if (owner === undefined) continue;
-		const ended = [...Object.keys(used), ...unsure].filter((name) => !kept.includes(name));
+		const ended = [...Object.keys(used), ...unsure].filter((name) => given.includes(name));
 		const left = Object.entries(out[String(owner)] ?? {}).filter(([name]) => !ended.includes(name));
 		out[String(owner)] = Object.fromEntries(left);
 	}
@@ -97,7 +99,6 @@ export function resolveSwitches(
 	const own = repos.map(({ repo, given, identity, had = NONE }) => {
 		const named = [...Object.keys(given.used ?? {}), ...(given.here ?? []), ...(given.unused ?? []), ...(given.unsure ?? [])];
 		const open = (name: string): boolean => !named.includes(name);
-		const kept = [...Object.keys(had.used), ...had.unsure].filter(open);
 		return {
 			repo,
 			ask: switchesFor(identity),
@@ -109,8 +110,7 @@ export function resolveSwitches(
 				]),
 				here: [...had.here.filter(open), ...(given.here ?? [])],
 				unsure: [...had.unsure.filter(open), ...(given.unsure ?? [])],
-				said: [...(given.unused ?? [])],
-				...(kept.length > 0 ? { kept } : {}),
+				given: named,
 				...(identity.ownerId === undefined ? {} : { owner: identity.ownerId })
 			}
 		};
@@ -122,18 +122,17 @@ export function resolveSwitches(
 	);
 	return own.map(({ repo, ask, had, answers }) => {
 		const unused: Record<string, string> = {};
-		const alone: string[] = [];
 		for (const s of SWITCHES) {
 			if (Object.hasOwn(answers.used, s.name) || answers.here.includes(s.name) || answers.unsure.includes(s.name)) continue;
 			const before = after[String(answers.owner)]?.[s.name];
 			const kept = had.unused[s.name];
-			if (answers.said.includes(s.name)) unused[s.name] = at;
-			else if (kept !== undefined) {
-				unused[s.name] = kept;
-				if (answers.owner !== undefined && before === undefined) alone.push(s.name);
-			} else if (ask.includes(s) && before?.version === s.version) unused[s.name] = before.at;
+			if (answers.given.includes(s.name)) unused[s.name] = at;
+			// The owner no longer says it of them all, so the chain's "no" is of this repo alone.
+			else if (kept !== undefined && answers.owner !== undefined && before === undefined) answers.here.push(s.name);
+			else if (kept !== undefined) unused[s.name] = kept;
+			else if (ask.includes(s) && before?.version === s.version) unused[s.name] = before.at;
 		}
-		return { repo, ask, was: had.used, alone, answers: { ...answers, unused } };
+		return { repo, ask, was: had.used, answers: { ...answers, unused } };
 	});
 }
 
@@ -181,13 +180,10 @@ export function switchClash(repos: readonly About[]): string | undefined {
 	for (const a of repos)
 		for (const b of repos) {
 			if (ownerOf(a.repo).toLowerCase() !== ownerOf(b.repo).toLowerCase()) continue;
-			const name = a.answers.said.find((n) => Object.hasOwn(b.answers.used, n) || b.answers.unsure.includes(n));
+			const name = saidUnused(a.answers).find((n) => Object.hasOwn(b.answers.used, n) || b.answers.unsure.includes(n));
 			if (!name) continue;
 			const word = Object.hasOwn(b.answers.used, name) ? "in use" : "not sure";
-			const none = `"unused" at ${a.repo} says no repo of ${ownerOf(a.repo)} uses it.`;
-			if (b.answers.kept?.includes(name))
-				return `${name} is saved as ${word} in ${b.repo}, and ${none} An answer for ${b.repo} settles it.`;
-			return `"switches" says ${name} is ${word} in ${b.repo}, and ${none}`;
+			return `${name} is ${word} in ${b.repo}, and "unused" at ${a.repo} says no repo of ${ownerOf(a.repo)} uses it. Change one of the two answers.`;
 		}
 	return undefined;
 }
@@ -210,12 +206,12 @@ export function switchLines(repos: readonly About[]): { under: string[][]; every
 			const mark = about.listed?.includes(s.name) ? " (holds a listed name)" : "";
 			if (value !== undefined) used.push(`  ${label(s)}: "${value}"${mark}`, `  ${switchPlace(s, repo)}`);
 			else if (answers.unsure.includes(s.name)) unsure.push(`  ${label(s)}: ${switchPlace(s, repo)}`);
-			else if (since !== undefined && !about.alone?.includes(s.name)) {
+			else if (since !== undefined) {
 				const head = `As in a new repo, in every repo of ${ownerOf(repo)}, as you said on ${pacificDay(Date.parse(since))}`;
 				every.set(head, (every.get(head) ?? new Set()).add(s));
 			}
 		}
-		const here = SWITCHES.filter((s) => answers.here.includes(s.name) || about.alone?.includes(s.name));
+		const here = SWITCHES.filter((s) => answers.here.includes(s.name));
 		const changed = SWITCHES.flatMap((s) => {
 			const old = about.was?.[s.name]?.value;
 			const value = answers.used[s.name]?.value;
@@ -305,7 +301,7 @@ export function putBack(chain: ChainRecord, hidden: { names: string[]; why: stri
 	const open = unasked({
 		repo,
 		ask: switchesFor({ private: isPrivate, ownerType: chain.ownerType, releases: chain.destructionSet?.releases }),
-		answers: { ...answers, said: [] }
+		answers: { ...answers, given: [] }
 	});
 	const used = SWITCHES.filter((s) => answers.used[s.name] !== undefined);
 	const unsure = SWITCHES.filter((s) => answers.unsure.includes(s.name));

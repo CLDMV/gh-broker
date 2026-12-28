@@ -1052,11 +1052,7 @@ const isChainSwitches = (v: unknown): v is ChainSwitches =>
 	isStringMap(v.unused) &&
 	(v.listed === undefined || isTexts(v.listed));
 const isSwitchAnswers = (v: unknown): v is SwitchAnswers =>
-	isObject(v) &&
-	isChainSwitches(v) &&
-	isTexts(v.said) &&
-	(v.kept === undefined || isTexts(v.kept)) &&
-	(v.owner === undefined || isCount(v.owner));
+	isObject(v) && isChainSwitches(v) && isTexts(v.given) && (v.owner === undefined || isCount(v.owner));
 const isOwnerSwitches = (v: unknown): v is OwnerSwitches =>
 	isObject(v) &&
 	Object.values(v).every(

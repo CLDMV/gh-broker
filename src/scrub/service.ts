@@ -10663,9 +10663,10 @@ export class ScrubService implements ScrubVerbs {
 			const scope2 = this.resolveStartedScope(state, caller, action, scope, "Nothing was changed on GitHub by this call.");
 			// The sessions close with the chain (round-3 item 3): a finished chain frees its
 			// share of the cap.
-			const closing = this.closingSwitches(scope.scrub.scrubId, scope2.chain);
-			toPutBack = closing.lines;
-			const done = endChain(closing.chain, "finished", state, this.now());
+			// The listed names are noted first, while the list's file is still there.
+			const noted = noteListed(this.store.path, scope.scrub.scrubId, scope2.chain);
+			toPutBack = putText(putBackList(noted, hiddenValues(this.store.path, scope.scrub.scrubId, noted)));
+			const done = endChain(noted, "finished", state, this.now());
 			archive = archiveNotice(done);
 			line = finishedLine(scope2.chain);
 			this.manualLine(scope.scrub.scrubId, chain.oldName, `${line}${archive ? ` ${archive.text}` : ""}`);
@@ -10693,13 +10694,6 @@ export class ScrubService implements ScrubVerbs {
 			},
 			audit: { ...context, target: chain.oldName }
 		};
-	}
-
-	/** At finish: the chain with the listed names noted, while the list's file is still there, and the list to show. */
-	private closingSwitches(scrubId: string, chain: ChainRecord): { chain: ChainRecord; lines: string[] } {
-		const hidden = hiddenValues(this.store.path, scrubId, chain);
-		const noted = noteListed(this.store.path, scrubId, chain);
-		return { chain: noted, lines: putText(putBackList(noted, hidden)) };
 	}
 
 	/** `switch_done`: a tick on the agent's own chain of the repo, finished or not. It needs no code. */
