@@ -16,7 +16,7 @@
 /** The settings GitHub shows to no program, after the opening: at the delete, put back by hand and ticked off. */
 
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { scrubCommand, writeScrubFile, type ScrubDeps } from "../src/cli/scrub.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
@@ -76,7 +76,8 @@ const tick = (h: World, name: string, more: Record<string, unknown> = {}) =>
 	h.call({ action: "switch_done", repo: REPO, name, scrubToken: "tok-1", ...more });
 const manual = async (h: World): Promise<string> => {
 	await h.store.flush();
-	return readFileSync(join(dirname(h.statePath), "manual.md"), "utf8");
+	const file = join(dirname(h.statePath), "manual.md");
+	return existsSync(file) ? readFileSync(file, "utf8") : "";
 };
 
 /** Root's `scrub switch-done` on a harness's store. */
@@ -235,7 +236,7 @@ describe("ticking one off", () => {
 			sessions: [{ openedAt: iso(openedAt), expiresAt: iso(openedAt), declared: {}, remaining: {} }]
 		});
 		const h = harness({ chains: [remade({ ...over(T0), nonce: "nonce-0" }), remade(over(T0 + 1000)), chainFixture()] });
-		await tick(h, "lfs");
+		await expect(tick(h, "lfs")).resolves.toMatchObject({ text: expect.stringContaining("Ticked lfs") });
 		expect(chainOf(h, 0).switches!.used.lfs!.done).toBeUndefined();
 		expect(chainOf(h, 1).switches!.used.lfs!.done).toBeDefined();
 	});
