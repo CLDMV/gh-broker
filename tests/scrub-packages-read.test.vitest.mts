@@ -415,7 +415,7 @@ describe("a look by name", () => {
 	it("the last read asks for the six lists only", async () => {
 		const gh = github();
 		await gh.read({ ...REPO, last: true });
-		expect(gh.requests.map((r) => r.path)).toEqual(["/user", ...TYPES.map(() => "/orgs/example-org/packages")]);
+		expect(gh.requests.map((r) => r.path)).toEqual(TYPES.map(() => "/orgs/example-org/packages"));
 	});
 });
 
@@ -576,9 +576,9 @@ describe("the destruction set's packages", () => {
 		expect(destructionGrown(linkedSet([bare]), linkedSet([bare, { ...bare, id: 2 }]))).toBe(true);
 	});
 
-	it("a set saved without the list covers no package", () => {
-		expect(destructionGrown(READ_SET({ packages: 1 }) as never, linkedSet([pkg(1)]))).toBe(true);
-		expect(destructionGrown(READ_SET({ packages: 0 }) as never, linkedSet([]))).toBe(false);
+	it("a set saved without the list is growth", () => {
+		expect(destructionGrown(READ_SET({ packages: 0 }) as never, linkedSet([]))).toBe(true);
+		expect(destructionGrown(linkedSet([]), linkedSet([]))).toBe(false);
 	});
 
 	it("the list survives the state file, and a wrong one rejects the file", async () => {
