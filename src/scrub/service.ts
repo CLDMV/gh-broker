@@ -3715,16 +3715,26 @@ export class ScrubService implements ScrubVerbs {
 		// The crash point: the delete is on disk as `attempted`, the call has not run.
 		await crashPoint("delete-attempted");
 		let deleteFailed: { err: unknown } | undefined;
+		// Ends the refusal where the refused DELETE's entry is still on the chain.
+		let kept = "";
 		try {
 			await github.repoDelete(dest.fullName);
 		} catch (err) {
 			deleteFailed = { err };
 			// GitHub clearly refused it (404, 422, 429, a rate-limit 403): nothing was written, so its entry goes at once.
 			// `attempted` stays for the retry.
-			// A save that fails leaves the entry, which only makes later steps wait; GitHub's answer is still what is reported.
+			// A save that fails leaves the entry, which holds abort back: GitHub's answer is still reported, with the way out.
 			if (this.isRefundable(err))
-				await this.patchStartedChain(a.start, (c) => withoutOwnDelete(c, sent.attempted)).catch((saveError: unknown) =>
-					console.error(`gh-broker: the refused delete's entry could not be taken off the chain (${errMessage(saveError)})`)
+				kept = await this.savingAfter(
+					(state) => {
+						this.changeStartedChain(state, a.start, (c) => withoutOwnDelete(c, sent.attempted));
+						return "";
+					},
+					(why) => {
+						const left = openDeletes({ deleteSent: [sent.attempted] }, this.now());
+						const way = left ? ` ${askRootForDelete(a.start.chain, left)}` : "";
+						return ` The entry of this DELETE, sent ${sent.attempted}, could not be taken off the chain (${why}), so abort is refused while it is there.${way}`;
+					}
 				);
 			// A 404 on the DELETE is NOT confirmation on its own: the record confirms only when the repo
 			// with the old id is really gone. A follow-up read that fails settles nothing.
@@ -3732,17 +3742,17 @@ export class ScrubService implements ScrubVerbs {
 				try {
 					return await github.identity(fullName);
 				} catch (readErr) {
-					return fail(notDone(err, { err: readErr }));
+					return fail(`${notDone(err, { err: readErr })}${kept}`);
 				}
 			})();
 			// M-E (round 4): only a 404 confirms here — a different id at the name means the delete's
 			// outcome is not settled (the old repo may live renamed).
 			if (gone && gone.id !== a.repoId)
 				throw new ScrubRefusal(
-					`a different repo (id ${gone.id}) sits at ${fullName} — the delete's outcome is not settled; the record stays attempted. Remove the repo at the name, or retire the chain.`,
+					`a different repo (id ${gone.id}) sits at ${fullName} — the delete's outcome is not settled; the record stays attempted. Remove the repo at the name, or retire the chain.${kept}`,
 					{ scrub: context, ...(otpAudit ? { otp: otpAudit } : {}) }
 				);
-			if (gone) return fail(notDone(err));
+			if (gone) return fail(`${notDone(err)}${kept}`);
 			// The name is gone: the goal state is reached, the record confirms below.
 		}
 		// The crash point: GitHub answered the delete, the `confirmed` record has not run.
