@@ -178,7 +178,7 @@ import {
 	withoutPackagesOf,
 	type Refusal
 } from "./approval.ts";
-import { shownByList, ownerList, readNow, whenUnread, whereIs, type Stage } from "./reads.ts";
+import { shownByList, ownerList, readNow, whenUnread, whereIs, whyText, type Stage } from "./reads.ts";
 import { differences, hookForm, labelForm, otherRules, sameKind } from "./compare.ts";
 import { settingOf, snapshotRows, type Write } from "../core/verbs/scrub/settings.ts";
 import { isLimit403, whyUnread } from "../core/verbs/scrub/rest.ts";
@@ -10809,7 +10809,7 @@ export class ScrubService implements ScrubVerbs {
 			const read = await readNow(() => this.gh.issueNodes(chain.oldName));
 			if ("unread" in read)
 				throw refused(
-					`the issues of ${chain.oldName} couldn't be listed (${read.unread.why}), so nothing can be said about which are searched. Call issue_search again.`
+					`the issues of ${chain.oldName} couldn't be listed (${whyText(read.unread)}), so nothing can be said about which are searched. Call issue_search again.`
 				);
 			return read.read;
 		};
