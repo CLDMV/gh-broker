@@ -396,7 +396,7 @@ describe("a chain that starts over while a call runs", () => {
 					(err: Error) => err.message
 				);
 			// Past that refusal, a state with the chain started over must still not take what this call did.
-			const state = h.store.read();
+			const state = h.readState();
 			state.scrubs["scrub-1"]!.chains[0] = restartedRecreate(state.scrubs["scrub-1"]!.chains[0]!);
 			h.store.write(state);
 		});
