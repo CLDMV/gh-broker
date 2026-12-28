@@ -288,6 +288,13 @@ describe("what an arrival writes", () => {
 		expect(fits.chain.nextNumber).toBe(5);
 		expect(fits.line).toBe("issue #4 landed as #4");
 	});
+
+	it("18: the id the issue came back under is kept, on the record and on a halt", () => {
+		const record = after({ movedOut: { n4: held(4) }, transfers: { n4: iso(T0) } });
+		const landing = (number: number) => ({ to: "back" as const, keys: ["n4"], nodes: [{ nodeId: "new4", number }] });
+		expect(recordArrival(record, landing(4), { at }).chain.movedOut.n4).toMatchObject({ landedNode: "new4" });
+		expect(recordArrival(record, landing(6), { at }).halt).toMatchObject({ landedNode: "new4" });
+	});
 });
 
 /** The broker over one chain, with what GitHub says about each issue. */

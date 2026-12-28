@@ -22,6 +22,8 @@ import { harness, cleanHarnessDirs, chainFixture, grantFixture, iso, T0 } from "
 import { holdingHarness } from "./scrub-holding-harness.mjs";
 import { answerWith, noAnswer, realError } from "./scrub-real-errors.mjs";
 import { writeScrubFile } from "../src/cli/scrub.ts";
+import { archiveNotice } from "../src/scrub/store.ts";
+import type { ChainRecord } from "../src/scrub/types.ts";
 
 afterAll(() => cleanHarnessDirs());
 
@@ -474,6 +476,16 @@ describe("44: clean-up of a finished or aborted chain", () => {
 		h.clock.t = T0 + 30 * DAY;
 		await h.store.prune();
 		expect(names(h)).toEqual([NAME, "example-org/plain"]);
+	});
+});
+
+describe("the day said for a chain's archive", () => {
+	it.each([
+		["with a `deleteSent`", { deleteSent: [iso(T0 - DAY)] }, 90],
+		["without one", {}, 30]
+	])("is the day the clean-up takes it, %s", (_what, extra, days) => {
+		const chain = chainFixture({ phase: "aborted", abortedAt: iso(T0), ...extra }) as unknown as ChainRecord;
+		expect(archiveNotice(chain)?.until).toBe(iso(T0 + days * DAY).slice(0, 10));
 	});
 });
 
