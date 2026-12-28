@@ -333,8 +333,8 @@ export function claimStale(claim: NonNullable<ChainRecord["claim"]>, now: number
 	return Date.parse(claim.at) <= now - CLAIM_STALE_MS;
 }
 
-/** The state after a change to `chain` that a delete's approval doesn't cover, `why` (a root record, another word list): no batch item left ready to delete its repo, and no delete reservation
- * that waits for its code. Refused while such a code is being used. */
+/** The state after a change to `chain` that a delete's approval doesn't cover, `why` (a root record, another word list): no batch item left ready to
+ * delete its repo, and no delete reservation that waits for its code. Refused while such a code is being used. */
 export function withoutDeleteApprovals(
 	state: ScrubState,
 	chain: ChainRecord,

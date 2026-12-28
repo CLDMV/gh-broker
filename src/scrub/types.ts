@@ -813,7 +813,8 @@ const isChainWords = (v: unknown): v is ChainWords =>
 	"approved" in v &&
 	"print" in v &&
 	(v.approved === null ? v.print === null : isIso(v.approved) && typeof v.print === "string") &&
-	(!("proposed" in v) || isWordsRef(v.proposed));
+	// A proposal stands only beside an approved list.
+	(!("proposed" in v) || (v.approved !== null && isWordsRef(v.proposed)));
 
 function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 	if (!isObject(v)) return undefined;
