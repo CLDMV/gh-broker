@@ -68,12 +68,12 @@ function viewOf(lines: string[], user: string): unknown {
 }
 
 const OTHER = chainFixture({ oldId: 12, oldName: "example-org/other", agent: "agent-c", nonce: "nonce-other" });
-const halt = (kind: string) => ({ kind, reason: "stopped here", at: iso(T0) });
+const halt = { kind: "squat", label: "create-quieting", reason: "stopped here", at: iso(T0) };
 const pendingMove = { "pending:I_node1": { originalNumber: 3, resolution: "in-holding", createdAt: iso(T0) } };
 
 describe("status", () => {
 	it("shows each agent what session_status shows that agent, and needs no key", async () => {
-		const h = harness({ chains: [chainFixture({ halt: halt("quieting") }), OTHER], grants: [grantFixture()] });
+		const h = harness({ chains: [chainFixture({ halt }), OTHER], grants: [grantFixture()] });
 		const r = root(h);
 		expect(await r.run()).toBe(0);
 		for (const user of ["repo", "agent-c"]) {
@@ -93,11 +93,11 @@ describe("status", () => {
 	});
 
 	it("names the next command of a halt and of an unsettled transfer, one a line, with the names quoted", async () => {
-		const chain = chainFixture({ oldName: "example-org/it's", halt: halt("quieting"), movedOut: pendingMove });
+		const chain = chainFixture({ oldName: "example-org/it's", halt, movedOut: pendingMove });
 		const r = root(harness({ chains: [chain] }));
 		await r.run();
 		const name = `'example-org/it'\\''s'`;
-		const resolve = `Next for example-org/it's: sudo gh-broker scrub resolve ${name} 'I_node1'`;
+		const resolve = `Next for example-org/it's: sudo gh-broker scrub resolve ${name} I_node1`;
 		expect(r.lines).toContain("If the agent can't go on by itself:");
 		expect(r.text()).toContain(`sudo gh-broker scrub resume ${name} --`);
 		expect(r.lines).toContain(`${resolve} --not-transferred`);
@@ -106,10 +106,10 @@ describe("status", () => {
 	});
 
 	it("names retire for a chain whose snapshot can't be read", async () => {
-		const chain = chainFixture({ snapshot: { takenAt: iso(T0), kinds: { labels: 7 }, issueState: {}, orgSecretAccess: [] } });
+		const chain = chainFixture({ snapshot: { ...(chainFixture().snapshot as object), kinds: { labels: 7 } } });
 		const r = root(harness({ chains: [chain] }));
 		await r.run();
-		expect(r.text()).toContain("sudo gh-broker scrub retire 'example-org/repo'");
+		expect(r.text()).toContain("sudo gh-broker scrub retire example-org/repo");
 	});
 
 	const prod = {
@@ -128,20 +128,20 @@ describe("status", () => {
 		[
 			"a delete without an answer",
 			{ deleteSent: [iso(T0 - 3_600_000)] },
-			`Next for example-org/repo: after ${iso(T0 + 82_800_000)}: sudo gh-broker scrub resolve 'example-org/repo' delete`
+			`Next for example-org/repo: after ${iso(T0 + 82_800_000)}: sudo gh-broker scrub resolve example-org/repo delete`
 		],
-		["a claim left over", { claim: { number: 5, intent: "rebuild", at: iso(T0 - 3_600_000) } }, `${NEXT} resolve 'example-org/repo' claim`],
+		["a claim left over", { claim: { number: 5, intent: "rebuild", at: iso(T0 - 3_600_000) } }, `${NEXT} resolve example-org/repo claim`],
 		[
 			"a restore item that failed",
 			{ snapshot: withKinds({ labels: [{ name: "bug" }] }), restoreFailures: { labels: [{ item: "bug", status: 422 }] } },
-			`${NEXT} waive 'example-org/repo' 'labels' 'bug' --reason <text>`
+			`${NEXT} waive example-org/repo labels bug --reason <text>`
 		],
 		[
 			"a restored environment that waits",
 			{ snapshot: withKinds({ meta: { private: false }, environments: [prod] }), restoreKinds: { environments: ["prod"] } },
-			`Next for example-org/repo: only if the repo is to stay private: sudo gh-broker scrub waive 'example-org/repo' 'environments' 'prod' --reason <text>`
+			`Next for example-org/repo: only if the repo is to stay private: sudo gh-broker scrub waive example-org/repo environments prod --reason <text>`
 		],
-		["a lock still owed", { unlocked: { "7": { reason: null } } }, `${NEXT} waive 'example-org/repo' 'lock' '7' --reason <text>`],
+		["a lock still owed", { unlocked: { "7": { reason: null } } }, `${NEXT} waive example-org/repo lock 7 --reason <text>`],
 		["Actions maybe on", { switching: { actions: iso(T0) } }, switchLeft(switched as unknown as ChainRecord)]
 	])("names the way on for %s", async (_what, over, line) => {
 		const r = root(harness({ chains: [chainFixture(over)] }));
@@ -155,7 +155,7 @@ describe("status", () => {
 		expect(r.text()).not.toContain("Next for");
 	});
 
-	const LOCK = "Scrub scrub-1 holds the lock on the holding repo with no unfinished chain: sudo gh-broker scrub lock-clear 'scrub-1'";
+	const LOCK = "Scrub scrub-1 holds the lock on the holding repo with no unfinished chain: sudo gh-broker scrub lock-clear scrub-1";
 	const ended = chainFixture({ phase: "finished", sessions: [], finishedAt: iso(T0) });
 
 	it.each([
@@ -209,12 +209,12 @@ describe("status", () => {
 			await r.run();
 			return r.text();
 		};
-		expect(await at("in-holding")).not.toContain("'lock'");
-		expect(await at("transferred-back")).toContain("sudo gh-broker scrub waive 'example-org/repo' 'lock' '7' --reason <text>");
+		expect(await at("in-holding")).not.toContain("lock 7");
+		expect(await at("transferred-back")).toContain("sudo gh-broker scrub waive example-org/repo lock 7 --reason <text>");
 	});
 
 	it("gives the view and one line while a call runs, and every command once it is done", async () => {
-		const chain = chainFixture({ halt: halt("quieting"), unlocked: { "7": { reason: null } }, switching: { actions: iso(T0) } });
+		const chain = chainFixture({ halt, unlocked: { "7": { reason: null } }, switching: { actions: iso(T0) } });
 		const h = harness({ chains: [chain] });
 		const state = JSON.parse(bytes(h)) as { scrubs: Record<string, Record<string, unknown>> };
 		const lock = { scrubId: "scrub-2", acquiredAt: iso(T0) };
@@ -229,7 +229,7 @@ describe("status", () => {
 		done();
 		const after = root(h);
 		await after.run();
-		for (const command of ["scrub resume", "scrub waive", "scrub lock-clear 'scrub-2'", "scrub hand-over"])
+		for (const command of ["scrub resume", "scrub waive", "scrub lock-clear scrub-2", "scrub hand-over"])
 			expect(after.text()).toContain(command);
 		expect(after.lines).toContain(switchLeft(chain as unknown as ChainRecord));
 		expect(after.lines).not.toContain(WAIT);
