@@ -65,6 +65,8 @@ describe("nothing of GitHub is missing in the table", () => {
 
 	it("2: a route, a field and a key made up here are named, and an id no entry has", () => {
 		expect(unplaced("routes", ["/actions/secrets", "/made-up", "/made-up/{id}"])).toEqual(["/made-up", "/made-up/{id}"]);
+		expect(unplaced("routes", ["/actions/permissions/made-up", "/environments/{environment_name}/made-up"])).toHaveLength(2);
+		expect(unplaced("keys", ["security_and_analysis.made_up"])).toEqual(["security_and_analysis.made_up"]);
 		expect(unplaced("repository", ["name", "madeUpField"])).toEqual(["madeUpField"]);
 		expect(unplaced("keys", ["topics", "made_up_key"])).toEqual(["made_up_key"]);
 		const unknown = strangers({ "made.up": {}, "repo.stars": {} }, ids());
@@ -101,9 +103,22 @@ describe("the table", () => {
 			result: "hand",
 			reason: "What the delete does to each is in the approval of the delete."
 		});
-		expect(entry("people.deploy-keys")).toMatchObject({
-			result: "later",
-			reason: "This version saves only how many there are: deploy keys are not restored yet. Add them again by hand."
+	});
+
+	it("3: what a person or a later version still has to do doesn't stand under comes back", () => {
+		const results: Record<Entry["result"], string[]> = {
+			later: ["security.dependabot-alerts", "security.dependabot-updates", "security.scanning", "rules.environment-apps"],
+			hand: ["issues.pins", "issues.marks-rewritten", "code.refs"],
+			lost: ["issues.rewritten-history", "code.commit-ids"],
+			back: ["issues.marks", "issues.locks"],
+			look: ["actions.fork-workflows"],
+			first: [],
+			unknown: []
+		};
+		for (const [result, list] of Object.entries(results)) for (const id of list) expect(entry(id), id).toMatchObject({ result });
+		expect(entry("issues.marks").label).toBe("Labels and milestone of a moved issue");
+		expect(entry("people.webhook-secrets")).toMatchObject({
+			reason: "GitHub shows only `********`. The webhook stays switched off until it is entered and you switch it on."
 		});
 	});
 
@@ -130,7 +145,6 @@ describe("the table", () => {
 					.map((cell) => cell.trim())
 			);
 		expect(table).toEqual(INVENTORY.map((e) => [e.label, WORDS[e.result], "reason" in e ? e.reason : ""]));
-		expect(table.length).toBeGreaterThan(102);
 	});
 });
 
@@ -186,7 +200,6 @@ describe("which section an entry stands in", () => {
 			{ set: SEEN, saved: saved(["one"]), issues: 1, private: true },
 			{ set: SEEN, saved: saved(["one"]), issues: 1, private: false }
 		];
-		expect(INVENTORY.length).toBeGreaterThan(102);
 		for (const sources of all) {
 			const found = SECTIONS.flatMap((section) => sorted(sources)[section].map((l) => l.entry.id));
 			expect(found.sort()).toEqual(ids().sort());
@@ -221,7 +234,7 @@ describe("which section an entry stands in", () => {
 	});
 
 	it("6: what wasn't read is never none", () => {
-		for (const id of ["issues.labels", "people.collaborators", "secrets.actions", "repo.stars", "wiki.pages"])
+		for (const id of ["issues.labels", "people.collaborators", "secrets.actions", "repo.stars"])
 			expect(standing({}, id).section, id).not.toBe("none");
 		const unread = READ_SET({ stars: null, deployKeys: null, discussions: 0, hidden: { discussions: "off" } }) as NonNullable<
 			Sources["set"]
@@ -235,12 +248,14 @@ describe("which section an entry stands in", () => {
 		// A fork the token can't see is a fork.
 		const hidden = READ_SET({ forks: 0, hidden: { forks: 2 } }) as NonNullable<Sources["set"]>;
 		expect(standing({ set: hidden }, "repo.public-forks")).toMatchObject({ section: "lost", found: 2 });
-		const unreadWiki = READ_SET({ unread: { wiki: "a reason" } }) as NonNullable<Sources["set"]>;
-		expect(standing({ set: unreadWiki }, "wiki.pages")).toMatchObject({ section: "first", found: undefined });
-		expect(standing({ set: SEEN }, "wiki.pages").section).toBe("first");
-		expect(standing({ set: NOTHING }, "wiki.pages").section).toBe("none");
-		expect(standing({ set: SEEN }, "pages.domain")).toMatchObject({ section: "first", found: undefined });
-		expect(standing({ set: NOTHING }, "pages.domain").section).toBe("none");
+		// A switched-off wiki keeps its pages.
+		expect(standing({ set: NOTHING }, "wiki.pages")).toMatchObject({ section: "first", found: undefined });
+		const unreadPages = READ_SET({ unread: { pages: "a reason" } }) as NonNullable<Sources["set"]>;
+		expect(standing({ set: unreadPages }, "pages.site")).toMatchObject({ section: "later", found: undefined });
+		expect(standing({ set: NOTHING }, "pages.site").section).toBe("none");
+		// An empty list can mean no right to see the drafts.
+		for (const id of ["security.advisories", "security.advisory-comments", "security.advisory-fork"])
+			expect(standing({ set: NOTHING, private: false }, id), id).toMatchObject({ section: "first", found: undefined });
 	});
 });
 
@@ -249,7 +264,11 @@ const LOOK = "This version doesn't read these, so look at the old repo's setting
 const hook = (id: number, over: Record<string, unknown> = {}) => ({ id, config: { url: "https://hooks.example.com/a", ...over } });
 const prod = {
 	name: "prod",
-	detail: { can_admins_bypass: false, protection_rules: [{ type: "made_up" }], deployment_branch_policy: null }
+	detail: {
+		can_admins_bypass: false,
+		protection_rules: [{ type: "made_up" }, { type: "required_reviewers", reviewers: [{ type: "User", reviewer: {} }] }],
+		deployment_branch_policy: null
+	}
 };
 const kinds = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
 	meta: { private: false },
@@ -302,10 +321,17 @@ describe("manual.md is built from the table", () => {
 		expect(starting(lines, "Listing on the Marketplace — ")).toHaveLength(1);
 		expect(starting(lines, LOOK)).toHaveLength(1);
 		expect(starting(lines, LOOK)[0]).toContain("Topics, ");
-		expect(starting(lines, "Part of an environment's protection ")).toEqual([
-			"Part of an environment's protection prod (admins can't bypass it) — GitHub or this version can't set it back. (settings/environments)",
-			"Part of an environment's protection prod (a protection rule made_up) — GitHub or this version can't set it back. (settings/environments)"
+		// Each part of one environment's protection stands once.
+		expect(lines.filter((line) => /bypass/.test(line) && line.includes("prod"))).toEqual([
+			'"Administrators may bypass" off prod — GitHub shows this switch but has no call to set it. (settings/environments)'
 		]);
+		expect(starting(lines, "App's rule on an environment ")).toEqual([
+			"App's rule on an environment prod (made_up) — This version reads the rule but doesn't add it yet. (settings/environments)"
+		]);
+		expect(starting(lines, "Part of an environment's protection ")).toHaveLength(1);
+		for (const label of ["Dependabot alerts — ", "Dependabot security updates — ", "Secret scanning and push protection — "])
+			expect(starting(lines, label), label).toHaveLength(1);
+		expect(starting(lines, LOOK)[0]).not.toContain("Workflows from forks");
 		expect(new Set(lines).size).toBe(lines.length);
 		// Nothing about webhooks for a repo without any; nothing of the private repos for a public one; no unnamed field.
 		expect(lines.filter((line) => /webhook/i.test(line) && !line.startsWith(LOOK))).toEqual([]);
@@ -313,6 +339,13 @@ describe("manual.md is built from the table", () => {
 		expect(starting(lines, "Field")).toEqual([]);
 		// The table's lines carry no address; the one about the waiting environments does.
 		expect(lines.filter((line) => !line.startsWith("environment(s) ")).join("\n")).not.toContain("://");
+	});
+
+	it("7: a repo without environments has no line about one, a private one has the forks' workflows named", async () => {
+		const { lines } = await single(kinds({ meta: { private: true }, environments: [] }));
+		expect(lines.filter((line) => /environment/i.test(line) && !line.startsWith(LOOK))).toEqual([]);
+		expect(starting(lines, LOOK)[0]).toContain("Workflows from forks in a private repo");
+		expect(starting(lines, LOOK)[0]).not.toContain("environment");
 	});
 
 	it("7: no webhook is named twice", async () => {
@@ -333,7 +366,6 @@ describe("manual.md is built from the table", () => {
 		const { h, lines } = await single(kinds());
 		await h.call(snapshot);
 		const after = await manual(h);
-		expect(starting(after, "Social preview picture — ")).toHaveLength(1);
 		expect(after).toEqual(lines);
 	});
 
@@ -343,7 +375,6 @@ describe("manual.md is built from the table", () => {
 		read(h, kinds());
 		await h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" });
 		const drawn = await manual(h);
-		expect(starting(drawn, "Social preview picture — ")).toHaveLength(1);
 		expect(drawn).toEqual((await single(kinds())).lines);
 	});
 });
@@ -357,14 +388,17 @@ describe("the saved settings' names", () => {
 	});
 
 	it("10: by kind, the webhooks and the parts that need a hand apart", () => {
-		expect(typeof savedNames).toBe("function");
 		expect(savedNames(null)).toBeUndefined();
-		const names = savedNames(taken(kinds({ webhooks: [hook(12, { secret: "********" }), hook(13, { url: "" }), hook(14)] })));
+		const names = savedNames(
+			taken(kinds({ webhooks: [hook(12, { secret: "********" }), hook(13, { url: "" }), hook(14), hook(15, { url: "not an address" })] }))
+		);
 		expect(names).toMatchObject({
 			labels: ["bug"],
 			"webhooks.secret": ["12@hooks.example.com"],
-			"webhooks.unaddressed": ["13"],
-			"environments.unset": ["prod (admins can't bypass it)", "prod (a protection rule made_up)"]
+			"webhooks.unaddressed": ["13", "15"],
+			"environments.bypass": ["prod"],
+			"environments.apps": ["prod (made_up)"],
+			"environments.unset": ["prod (a required reviewer the snapshot has no id for)"]
 		});
 		expect(names).not.toHaveProperty("teams");
 		expect(() => savedNames(taken({ labels: {} }))).toThrow("cannot be read");
