@@ -171,7 +171,7 @@ import {
 	holdingExtraText,
 	isHalted,
 	oldSnapshotText,
-	pcHaltOf,
+	isChainOf,
 	sameSessionLive,
 	stopOf
 } from "./stops.ts";
@@ -207,7 +207,6 @@ import {
 import {
 	backRepoId,
 	confirmMove,
-	deleteWaits,
 	lookAt,
 	lookEach,
 	moveBeforeCreate,
@@ -2300,10 +2299,7 @@ export class ScrubService implements ScrubVerbs {
 		// whose coverage proof never ran.
 		// Read again: an action that ran while GitHub answered has saved its result.
 		const fresh = this.mustRead().scrubs[scrub.scrubId]?.chains ?? [];
-		const chainByName = this.findUnfinishedChain(
-			fresh,
-			(c) => c.oldId === identity?.id || c.oldName.toLowerCase() === fullName.toLowerCase()
-		);
+		const chainByName = this.findUnfinishedChain(fresh, isChainOf(identity?.id, fullName));
 		if (chainByName && chainByName.oldId !== byName?.oldId) hold(chainByName);
 		// A chain found only by id can also be halted (round-13 item 8).
 		if (chainByName && chainByName !== byName && stopOf("halted", "reserve")(chainByName))
@@ -2460,7 +2456,7 @@ export class ScrubService implements ScrubVerbs {
 					scrub: { action: "reserve", target: `${fullName} (id ${identity.id})` }
 				}
 			);
-		let chain = this.findUnfinishedChain(fresh, (c) => c.oldId === identity.id || c.oldName.toLowerCase() === fullName.toLowerCase());
+		let chain = this.findUnfinishedChain(fresh, isChainOf(identity.id, fullName));
 		if (stopOf("noChain", "reserve")(chain))
 			throw new ScrubRefusal(
 				`no chain of this scrub at ${fullName} — the chain must exist and be in the moved-out phase. Nothing was reserved.`,
@@ -2488,7 +2484,8 @@ export class ScrubService implements ScrubVerbs {
 				`the chain at ${fullName} is already deleted (confirmed) — the next step is repo_create, not another reserve${createUnprovenWindow(chain) ? "; while the create is unproven (PC), only a continuation's open reserve and its repo_create retry are allowed" : ""}`,
 				{ scrub: context }
 			);
-		if (stopOf("phase", "reserve")(chain))
+		const runs = kind === "delete" ? "repo_delete" : "npm_ack";
+		if (stopOf("phase", "reserve")(chain, runs))
 			throw new ScrubRefusal(`a ${kind} reserve runs in the moved-out phase (the chain is ${chain.phase}). Nothing was reserved.`, {
 				scrub: context
 			});
@@ -2496,7 +2493,13 @@ export class ScrubService implements ScrubVerbs {
 		if (kind === "delete") {
 			// An open move means an issue may be in holding with no record of it, or on its way back: a delete would
 			// strand it, or take it with the repo.
-			const looked = await this.lookBeforeDelete("reserve", { scrub, chain }, context, "Nothing was reserved.");
+			const looked = await this.lookBeforeDelete(
+				"reserve",
+				{ scrub, chain },
+				context,
+				"Nothing was reserved.",
+				stopOf("moveOpen", "reserve")
+			);
 			if (looked.waits !== undefined) throw new ScrubRefusal(looked.waits, { scrub: context });
 			chain = looked.chain;
 			if (stopOf("oldSnapshot", "reserve")(chain)) throw new ScrubRefusal(oldSnapshotText(fullName), { scrub: context });
@@ -2588,13 +2591,10 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
 					scrub: { action: "reserve" }
 				});
-			const chain2 = this.findUnfinishedChain(
-				scrub2.chains,
-				(c) => c.oldId === identity.id || c.oldName.toLowerCase() === fullName.toLowerCase()
-			);
+			const chain2 = this.findUnfinishedChain(scrub2.chains, isChainOf(identity.id, fullName));
 			if (stopOf("noChain", "reserve")(chain2) || stopOf("replaced", "reserve")(chain2, chain))
 				throw new ScrubRefusal(`the chain at ${fullName} vanished while the reserve ran. Nothing was reserved.`, { scrub: context });
-			if (stopOf("phase", "reserve")(chain2))
+			if (stopOf("phase", "reserve")(chain2, runs))
 				throw new ScrubRefusal(`the chain at ${fullName} is not in the moved-out phase anymore. Nothing was reserved.`, { scrub: context });
 			// session_close takes no entry, so it can land while the reserve reads.
 			this.refuseClosedSession(chain2, context, "Nothing was reserved.");
@@ -2782,11 +2782,13 @@ export class ScrubService implements ScrubVerbs {
 		// Round-3 nit: a scrub with a PC-halted chain cannot approve a batch (the approve
 		// refuses before the spend), so the reserve refuses too — a user is never shown a
 		// batch they cannot approve.
-		const pcHalted = (existingScrub?.chains ?? []).find((c) => !chainOver(c) && stopOf("pcHalt", "batch reserve")(c) !== undefined);
-		const pcHalt = pcHalted ? pcHaltOf(pcHalted) : undefined;
-		if (pcHalted && pcHalt)
+		const [pcHalted] = (existingScrub?.chains ?? []).flatMap((chain) => {
+			const halt = chainOver(chain) ? undefined : stopOf("pcHalt", "batch reserve")(chain);
+			return halt ? [{ chain, halt }] : [];
+		});
+		if (pcHalted)
 			throw new ScrubRefusal(
-				`scrub ${scrubId} has a PC-halted chain at ${pcHalted.oldName} (${pcHalt.label}) — only the create's retry runs against a PC halt; resume it first. Nothing was reserved.`,
+				`scrub ${scrubId} has a PC-halted chain at ${pcHalted.chain.oldName} (${pcHalted.halt.label}) — only the create's retry runs against a PC halt; resume it first. Nothing was reserved.`,
 				{ scrub: { action: "reserve" } }
 			);
 		const ids = this.repoIds();
@@ -3312,7 +3314,7 @@ export class ScrubService implements ScrubVerbs {
 			// The item's chain, if one exists, in THIS scrub (every item belongs to one
 			// scrub): not halted, and no unproven create (PC).
 			const chainAmong = (chains: ChainRecord[]): ChainRecord | undefined =>
-				this.findUnfinishedChain(chains, (c) => c.oldId === item.id || c.oldName.toLowerCase() === item.name.toLowerCase());
+				this.findUnfinishedChain(chains, isChainOf(item.id, item.name));
 			const chain = chainAmong(pre.state.scrubs[r.scrubId]?.chains ?? []);
 			if (chain && stopOf("halted", "batch approve")(chain))
 				return refuse(`item ${i + 1} (${item.name}): the chain is halted: ${this.haltReason(chain)}`);
@@ -3352,11 +3354,13 @@ export class ScrubService implements ScrubVerbs {
 		// per-item loop above already refused the item's own halted chains (any reason);
 		// this scrub-wide check catches the unrelated ones, before the spend.
 		const scrubChains = pre.state.scrubs[r.scrubId]?.chains ?? [];
-		const pcHalted = scrubChains.find((c) => !chainOver(c) && stopOf("pcHalt", "batch approve")(c) !== undefined);
-		const pcHalt = pcHalted ? pcHaltOf(pcHalted) : undefined;
-		if (pcHalted && pcHalt)
+		const [pcHalted] = scrubChains.flatMap((chain) => {
+			const halt = chainOver(chain) ? undefined : stopOf("pcHalt", "batch approve")(chain);
+			return halt ? [{ chain, halt }] : [];
+		});
+		if (pcHalted)
 			return refuse(
-				`scrub ${r.scrubId} has a PC-halted chain at ${pcHalted.oldName} (${pcHalt.label}) — only the create's retry runs against a PC halt; resume it first. Nothing was spent.`
+				`scrub ${r.scrubId} has a PC-halted chain at ${pcHalted.chain.oldName} (${pcHalted.halt.label}) — only the create's retry runs against a PC halt; resume it first. Nothing was spent.`
 			);
 		// One section: every check on the saved state, the approval used, the code checked, and the
 		// grant written (a batch open registers a new scrubId here, with its token hash). The code is
@@ -3673,11 +3677,11 @@ export class ScrubService implements ScrubVerbs {
 		// the grant and halts the item's chain (only when the chain belongs to the grant's
 		// scrub — a chain of another scrub is never touched). Nothing is written upstream.
 		const preStateChains = pre.state.scrubs[grant.scrubId]?.chains ?? [];
-		let chain = this.findUnfinishedChain(preStateChains, (c) => c.oldId === item.id || c.oldName.toLowerCase() === item.name.toLowerCase());
+		let chain = this.findUnfinishedChain(preStateChains, isChainOf(item.id, item.name));
 		const foreignChain = Object.values(pre.state.scrubs)
 			.filter((s) => s.scrubId !== grant.scrubId)
 			.flatMap((s) => s.chains)
-			.find((c) => !chainOver(c) && (c.oldId === item.id || c.oldName.toLowerCase() === item.name.toLowerCase()));
+			.find((c) => !chainOver(c) && isChainOf(item.id, item.name)(c));
 		// Another action on this repo leaves the item ready: looked at here, before any read,
 		// before either halt below is saved, and again in the compare-and-set.
 		const heldId = chain?.oldId ?? item.id;
@@ -3692,10 +3696,7 @@ export class ScrubService implements ScrubVerbs {
 		 * action that started and ended during a read leaves no entry to see, only this. */
 		const sameGround = (state: ScrubState): void => {
 			const status = state.grants.find((g) => g.grantId === grantId)?.items.find((i) => i.name === item.name)?.status;
-			const now = this.findUnfinishedChain(
-				state.scrubs[grant.scrubId]?.chains ?? [],
-				(c) => c.oldId === item.id || c.oldName.toLowerCase() === item.name.toLowerCase()
-			);
+			const now = this.findUnfinishedChain(state.scrubs[grant.scrubId]?.chains ?? [], isChainOf(item.id, item.name));
 			if (status !== "ready" || JSON.stringify(now) !== JSON.stringify(chain)) {
 				if (status === "ready") requireSession(state, now);
 				throw new ScrubRefusal(
@@ -3837,7 +3838,7 @@ export class ScrubService implements ScrubVerbs {
 			// scrub's own.
 			const anyChain = Object.values(pre.state.scrubs)
 				.flatMap((s) => s.chains)
-				.find((c) => !chainOver(c) && (c.oldId === item.id || c.oldName.toLowerCase() === item.name.toLowerCase()));
+				.find((c) => !chainOver(c) && isChainOf(item.id, item.name)(c));
 			if (anyChain) return await bucket4(`${item.name} already has an unfinished scrub chain — one unfinished chain per repo`);
 			// §3c: a first open for another scrub is refused while the repo is a ready item
 			// in any live grant of a different scrub.
@@ -3858,7 +3859,8 @@ export class ScrubService implements ScrubVerbs {
 			// The §5 checks, in their own order: the phase, the live session, the snapshot,
 			// the unresolved transfers, the issue count, npm, then the coverage proof.
 			if (stopOf("noChain", "draw")(chain)) return await bucket4(`no chain of scrub ${grant.scrubId} at ${item.name} for the delete`);
-			if (stopOf("phase", "draw")(chain)) return await bucket4(`the chain at ${item.name} is in phase ${chain.phase}, not moved-out`);
+			if (stopOf("phase", "draw")(chain, "repo_delete"))
+				return await bucket4(`the chain at ${item.name} is in phase ${chain.phase}, not moved-out`);
 			// H6: the live repo must be the chain's old id — a recreated repo at the name is
 			// not this chain's repo.
 			if (stopOf("otherId", "draw")(identity.id, chain))
@@ -3875,7 +3877,13 @@ export class ScrubService implements ScrubVerbs {
 			// An open move leaves the item ready: nothing is halted, and it is drawn again once the move is confirmed.
 			const scrubRecord = pre.state.scrubs[grant.scrubId];
 			if (!scrubRecord) return await bucket4(`no chain of scrub ${grant.scrubId} at ${item.name} for the delete`);
-			const looked = await this.lookBeforeDelete(action, { scrub: scrubRecord, chain }, context, "The item stays ready.");
+			const looked = await this.lookBeforeDelete(
+				action,
+				{ scrub: scrubRecord, chain },
+				context,
+				"The item stays ready.",
+				stopOf("moveOpen", "draw")
+			);
 			if (looked.waits !== undefined) throw new ScrubRefusal(looked.waits, { scrub: context });
 			chain = looked.chain;
 			const issues = await drawRead("the repo's issues", () => github.allIssues(item.name));
@@ -4001,10 +4009,7 @@ export class ScrubService implements ScrubVerbs {
 					`the grant is no longer live (revoked${grant2.revoked ? `: ${grant2.revoked}` : ""} or expired) — the item is not drawn`,
 					{ scrub: context }
 				);
-			const chainNow = this.findUnfinishedChain(
-				state.scrubs[grant.scrubId]?.chains ?? [],
-				(c) => c.oldId === item.id || c.oldName.toLowerCase() === fullName.toLowerCase()
-			);
+			const chainNow = this.findUnfinishedChain(state.scrubs[grant.scrubId]?.chains ?? [], isChainOf(item.id, fullName));
 			if (chainNow && stopOf("halted", "draw cas")(chainNow))
 				throw new ScrubRefusal(`the chain at ${fullName} is halted: ${this.haltReason(chainNow)} — the item is not drawn`, {
 					scrub: context
@@ -4018,7 +4023,7 @@ export class ScrubService implements ScrubVerbs {
 					`${fullName}: the lock became free after the holding repo was looked at, and it was not read. Nothing was drawn; the item stays ready, so draw it again.`,
 					{ scrub: context }
 				);
-			if (grant.step === "delete" && (stopOf("noChain", "draw cas")(chainNow) || stopOf("phase", "draw cas")(chainNow)))
+			if (grant.step === "delete" && (stopOf("noChain", "draw cas")(chainNow) || stopOf("phase", "draw cas")(chainNow, "repo_delete")))
 				throw new ScrubRefusal(`the chain at ${fullName} is not in moved-out — the item is not drawn`, { scrub: context });
 			this.checkInFlight(heldId, context);
 			sameGround(state);
@@ -4394,7 +4399,7 @@ export class ScrubService implements ScrubVerbs {
 					...(otpAudit ? { otp: otpAudit } : {})
 				});
 			const chain2 = this.startedChain(state, a.start)?.chain;
-			if (stopOf("noChain", "send save")(chain2) || stopOf("phase", "send save")(chain2))
+			if (stopOf("noChain", "send save")(chain2) || stopOf("phase", "send save")(chain2, "repo_delete"))
 				return refuseSave("the chain is not in the moved-out phase anymore");
 			if (stopOf("halted", "send save")(chain2))
 				return refuseSave(`the chain is halted: ${this.haltReason(chain2)} — the attempted write refuses`);
@@ -6069,12 +6074,13 @@ export class ScrubService implements ScrubVerbs {
 		action: string,
 		scope: { scrub: ScrubRecord; chain: ChainRecord },
 		context: ScrubAudit,
-		tail: string
+		tail: string,
+		waitsOn: ReturnType<typeof stopOf<"moveOpen">>
 	): Promise<{ chain: ChainRecord; waits: string | undefined; unread?: string }> {
 		const settled = await this.look(action, scope, context);
-		if (settled.is === "none") return { chain: scope.chain, waits: deleteWaits(scope.chain, this.now(), tail) };
+		if (settled.is === "none") return { chain: scope.chain, waits: waitsOn(scope.chain, this.now(), tail) };
 		const { chain } = this.resolveSentScope(this.mustRead(), action, scope);
-		const waits = deleteWaits(chain, this.now(), tail);
+		const waits = waitsOn(chain, this.now(), tail);
 		const outcome = settled.is === "open" ? settled.outcome : undefined;
 		const failed = outcome?.is === "unreachable" ? outcome.error : outcome?.is === "unknown" ? outcome.unread : undefined;
 		// The one place that says whether GitHub couldn't be asked, for a move out and a move back.
@@ -6560,7 +6566,7 @@ export class ScrubService implements ScrubVerbs {
 	private takenOverDeletes(state: ScrubState, oldId: number, oldName: string): Partial<Pick<ChainRecord, "deleteSent" | "deleteCleared">> {
 		const ended = Object.values(state.scrubs)
 			.flatMap((sc) => sc.chains)
-			.filter((c) => chainOver(c) && (c.oldId === oldId || c.oldName.toLowerCase() === oldName.toLowerCase()))
+			.filter((c) => chainOver(c) && isChainOf(oldId, oldName)(c))
 			.filter((c) => deleteWentUnanswered(c));
 		if (ended.length === 0) return {};
 		const open = ended.flatMap((c) => openDeletes(c, this.now())?.sent ?? []).sort();
@@ -8201,16 +8207,22 @@ export class ScrubService implements ScrubVerbs {
 		// session (kept alive by this pending delete reservation) is required.
 		const scrub = Object.values(pre.state.scrubs).find((s) => s.tokenHash === tokenHash);
 		if (!scrub) return refuse("no scrub with this scrub token — the reservation's scrub is gone");
-		const chain = this.findUnfinishedChain(scrub.chains, (c) => c.oldId === r.repoId || c.oldName.toLowerCase() === fullName.toLowerCase());
+		const chain = this.findUnfinishedChain(scrub.chains, isChainOf(r.repoId, fullName));
 		if (stopOf("noChain", "repo_delete")(chain)) return refuse(`no chain of this scrub at ${fullName} for this delete`);
 		const session = this.requireLiveSession(pre.state, chain, caller, context);
-		const deletePhase = stopOf("phase", "repo_delete")(chain);
+		const deletePhase = stopOf("phase", "repo_delete")(chain, "repo_delete");
 		if (deletePhase !== undefined) return refuse(deletePhase);
 		if (stopOf("confirmed", "repo_delete")(chain)) return refuse("the delete is already confirmed");
 		if (stopOf("noSnapshot", "repo_delete")(chain)) return refuse("the chain has no snapshot — the delete refuses without it");
 		// An open move means an issue may be in holding with no record of it, or on its way back: looked up before the
 		// code is used.
-		const looked = await this.lookBeforeDelete(action, { scrub, chain }, context, "Nothing was deleted.");
+		const looked = await this.lookBeforeDelete(
+			action,
+			{ scrub, chain },
+			context,
+			"Nothing was deleted.",
+			stopOf("moveOpen", "repo_delete")
+		);
 		if (looked.unread !== undefined) return this.keep(looked.unread, context);
 		if (looked.waits !== undefined) return refuse(looked.waits);
 		// (3) The live issue count: zero, PRs excluded.
@@ -8385,7 +8397,7 @@ export class ScrubService implements ScrubVerbs {
 									scrub: { action: "reserve" }
 								});
 							const chain2 = this.startedChain(state, { scrub, chain })?.chain;
-							if (stopOf("noChain", "repo_delete lock")(chain2) || stopOf("phase", "repo_delete lock")(chain2))
+							if (stopOf("noChain", "repo_delete lock")(chain2) || stopOf("phase", "repo_delete lock")(chain2, "repo_delete"))
 								throw new ScrubRefusal("the chain is not in the moved-out phase anymore", { scrub: context });
 							// A halt landing during the reads, or an attempted record that is not the one
 							// this call saw (the crash-path retry sees its own), costs no code.
@@ -8474,10 +8486,7 @@ export class ScrubService implements ScrubVerbs {
 			return refuse(`the session name does not match the reservation — the reserve was made for "${r.session}" (self-reported)`);
 		const scrub = Object.values(pre.state.scrubs).find((s) => s.tokenHash === tokenHash);
 		if (!scrub) return refuse("no scrub with this scrub token — the reservation's scrub is gone");
-		const chain = this.findUnfinishedChain(
-			scrub.chains,
-			(c) => c.oldId === r.repoId || c.oldName.toLowerCase() === `${r.owner}/${r.repo}`.toLowerCase()
-		);
+		const chain = this.findUnfinishedChain(scrub.chains, isChainOf(r.repoId, `${r.owner}/${r.repo}`));
 		if (!chain) return refuse(`no chain of this scrub at ${r.owner}/${r.repo} for this ack`);
 		const session = this.requireLiveSession(pre.state, chain, caller, context);
 		const ackPhase = phaseRefusal("npm_ack", chain.phase);
