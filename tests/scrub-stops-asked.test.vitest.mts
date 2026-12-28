@@ -62,8 +62,11 @@ const stopsAre = (h: H, over: Record<string, unknown>): void =>
 const grantWith = (scrubId: string, grantId: string, step: "delete" | "open") =>
 	grantFixture({ grantId, scrubId, step, session: "sess-2", tokenHash: hashToken(scrubId === "scrub-1" ? "tok-1" : "tok-2") });
 const protect = (h: H): void => {
-	(h.service as unknown as { repoIds(): { protectedIds: Set<number> } }).repoIds().protectedIds.add(11);
+	const { protectedIds } = (h.service as unknown as { repoIds(): { protectedIds: Set<number> } }).repoIds();
+	protectedIds.add(11).add(99);
 };
+/** What a reserve has to say about the pull requests it saved, where the repo has some. */
+const saved = new WeakMap<H, { saved: number }>();
 const PAT = { id: 1, type: "npm", name: "pkg", visibility: "public" };
 
 interface Stop {
@@ -102,6 +105,15 @@ const DELETE_STOPS: Record<string, Stop> = {
 	attempted: { fault: (h) => chainIs(h, (c) => (c.delete = { attempted: iso(T0), confirmed: null, retries: 0 })) },
 	move: { fault: (h) => chainIs(h, (c) => (c.movedOut["pending:node-9"] = { originalNumber: 9, resolution: "in-holding" })) },
 	issues: { fault: (h) => answer(h, "allIssues", () => ({ count: 1, lowest: 4 })) },
+	issuesoff: {
+		// The real read refuses an empty list while Issues is off; the test's read does the same.
+		fault: (h) => {
+			identityIs(h, (i) => ({ ...i, hasIssues: false }));
+			answer(h, "allIssues", () => {
+				throw new Error("the issue list is empty, but Issues is turned off, so old issues may exist. Turn Issues on and try again");
+			});
+		}
+	},
 	extra: { fault: (h) => answer(h, "holdingIssues", () => 5) },
 	highest: { fault: (h) => answer(h, "maxIssueNumber", () => 99) },
 	coverage: { fault: (h) => answer(h, "ownerRepoList", () => []) },
@@ -128,6 +140,7 @@ const DELETE_STOPS: Record<string, Stop> = {
 	},
 	pulls: {
 		prepare: (h) => {
+			saved.set(h, { saved: 1 });
 			setIs(h, { pullRequests: 1 });
 			(h.github as any).pullStates = vi.fn(async () => ({ "3": "open" }));
 			chainIs(h, (c) => {
@@ -262,9 +275,15 @@ type Entry = {
 
 const before = (_h: H, fault: () => void): void => fault();
 
+function withPulls(h: H, args: Record<string, unknown>): Record<string, unknown> {
+	const pulls = saved.get(h);
+	if (!pulls) return args;
+	return Array.isArray(args.items) ? { ...args, items: args.items.map((item) => ({ ...(item as object), pulls })) } : { ...args, pulls };
+}
+
 const reservationId = (h: H): string => h.readState().reservation!.id;
 const reserveThen = async (h: H, args: Record<string, unknown>, action: string): Promise<() => Promise<unknown>> => {
-	await h.call({ action: "reserve", ...WHO, ...args });
+	await h.call({ action: "reserve", ...WHO, ...withPulls(h, args) });
 	const id = reservationId(h);
 	return () => h.call({ action, reservationId: id, otp: "123456", ...WHO });
 };
@@ -272,7 +291,7 @@ const reserveOnly =
 	(args: Record<string, unknown>) =>
 	async (h: H): Promise<() => Promise<unknown>> =>
 	() =>
-		h.call({ action: "reserve", ...WHO, ...args });
+		h.call({ action: "reserve", ...WHO, ...withPulls(h, args) });
 const draw =
 	async (h: H): Promise<() => Promise<unknown>> =>
 	() =>
@@ -362,8 +381,8 @@ const CODES: Array<[string, RegExp]> = [
 	["protected", /holding repo or a protected repo/],
 	["otherid", /not the (recorded|reserved|chain's old) id|not the recorded \d|not the reserved \d|neither the chain's old id/],
 	["nochain", /no chain of (this )?scrub/],
-	["onechain", /already has an unfinished scrub chain/],
 	["halted", /is halted:/],
+	["onechain", /already has an unfinished scrub chain/],
 	["pc", /attempted create|PC window|create is attempted|PC halt|\(PC\)/],
 	["session", /no live session|was closed|closed or ran out/],
 	["nosnapshot", /has no snapshot/],
@@ -371,9 +390,9 @@ const CODES: Array<[string, RegExp]> = [
 	["confirmed", /already deleted \(confirmed\)|delete is already confirmed/],
 	["attempted", /already attempted|has an attempted delete/],
 	["move", /still unresolved|is being moved/],
+	["holdingzero", /needs a zero-issue holding/],
 	["issues", /issue\(s\)/],
 	["extra", /holding repo has \d+ issues, but/],
-	["holdingzero", /needs a zero-issue holding/],
 	["highest", /highest number grew/],
 	["coverage", /complete owner list|prove coverage/],
 	["personal", /belongs to a personal account/],
@@ -401,6 +420,7 @@ async function cell(open: boolean, entry: Entry, names: string[]): Promise<strin
 	const h = open
 		? harness({ chains: [], grants: entry.mode === "draw" ? [openGrant()] : [] })
 		: harness({ grants: entry.mode === "draw" ? [grantFixture()] : [] });
+	(h.service as unknown as { holdingRepoName: string }).holdingRepoName = "example-org/holding";
 	if (open)
 		write(h, (s) => {
 			s.scrubs["scrub-1"].holdingLock = null;
@@ -451,9 +471,9 @@ function table(source: string): { columns: string[]; rows: Array<[string, string
 
 const DELETES = table(`
 stop        R           BR          A          D          L          W              M             S            V            Sd             Vd
-gone        gone        gone        gone/v     notread/v  gone/vs    gone/dropped   gone/drawn    gone/vs      -            gone/drawn     -
-renamed     renamed     renamed     renamed/v  notread/v  -          renamed/dropped -            -            -            -              -
-otherid     otherid     otherid     otherid/v  otherid/v  otherid/vs otherid/dropped otherid/drawn otherid/vs  -            otherid/drawn  -
+gone gone gone gone/v notread/v gone/vs gone/dropped+h gone/drawn gone/vs - gone/drawn -
+renamed renamed renamed renamed/v notread/v - renamed/dropped+h - - - - -
+otherid otherid otherid otherid/v otherid/v otherid/vs otherid/dropped+h otherid/drawn otherid/vs - otherid/drawn -
 protected   protected   protected   protected/v protected/v -        -              -             -            -            -              -
 nochain     nochain     -           -          nochain/v  phase/k    nochain/dropped phase/ready  phase/vs     phase/vs     phase/drawn    phase/drawn
 replaced    -           -           -          -          phase/k    -              changed/ready phase/vs     phase/vs     phase/drawn    phase/drawn
@@ -469,6 +489,7 @@ confirmed   confirmed   attempted   -          confirmed/v attempted/v attempted
 attempted   -           attempted   -          -          attempted/v attempted/dropped+h changed/ready attempted/vs attempted/vs attempted/drawn attempted/drawn
 move        move        -           -          move/v     move/vs    move/ready     changed/ready move/vs      move/vs      move/drawn     move/drawn
 issues      issues      -           -          issues/v   issues/vs  issues/dropped+h issues/drawn issues/vs   -            issues/drawn   -
+issuesoff issuesoff - - issuesoff/k issuesoff/vs issuesoff/ready issuesoff/drawn issuesoff/vs - issuesoff/drawn -
 extra       extra       -           -          extra/vs   extra/vs   extra/ready    extra/drawn   extra/vs     -            extra/drawn    -
 highest     -           -           -          highest/vs highest/vs highest/drawn  highest/drawn highest/vs   -            highest/drawn  -
 coverage    coverage    coverage    -          -          -          coverage/dropped+h -         -            -            -              -
@@ -502,7 +523,7 @@ onechain    onechain    onechain    -           onechain/v  onechain/v  onechain
 halted      halted      onechain    halted/v    halted/v    halted/v    halted/dropped+h halted/ready   onechain/drawn
 pcwindow    onechain    onechain    pc/v        onechain/v  onechain/v  pc/dropped       pc/ready       onechain/drawn
 held        held        held        held/v      -           -           held/dropped     -              -
-token       token       token       -           token/v     token/v     -                -              -
+token token token token/v token/v token/v - - -
 lock        -           -           -           lock/v      lock/v      lock/dropped     lock/drawn     lock/drawn
 holdingzero -           -           -           holdingzero/v -         holdingzero/dropped -           -
 marker      -           -           -           marker/v    -           marker/dropped   -              -
@@ -542,40 +563,40 @@ describe("what stops an opening, by entry", () => {
 // ---- Which wins: everything an entry answers to, at once, the winner taken away in turn. ----
 
 /** The rows that change the world the healthy call runs in, or that hide another row. */
-const APART = new Set(["sha256", "package", "pulls", "token", "replaced", "pcwindow"]);
+const APART = new Set(["sha256", "package", "pulls", "token", "replaced", "pcwindow", "nochain", "otherid"]);
 
 async function peel(open: boolean, name: string): Promise<string[]> {
 	const source = open ? OPENINGS : DELETES;
 	const at = source.columns.indexOf(name);
 	const entry = (open ? OPEN_ENTRIES : DELETE_ENTRIES)[name]!;
-	const left = source.rows.filter(([row, cells]) => cells[at] !== "-" && !APART.has(row)).map(([row]) => row);
+	let left = source.rows.filter(([row, cells]) => cells[at] !== "-" && !APART.has(row)).map(([row]) => row);
 	const order: string[] = [];
 	while (left.length > 0) {
 		const got = await cell(open, entry, left);
 		if (got === "-") break;
-		order.push(got.split("/")[0]!);
-		// The row the answer came from: the one of that name, else the first whose own cell says so.
 		const code = got.split("/")[0]!;
-		const row = left.includes(code) ? code : source.rows.find(([r, cells]) => left.includes(r) && cells[at]!.split("/")[0] === code)?.[0];
-		if (row === undefined) break;
-		left.splice(left.indexOf(row), 1);
+		order.push(code);
+		// Every row with this answer goes: two rows may answer alike (gone and renamed at repo_delete, say).
+		const rest = left.filter((row) => row !== code && source.rows.find(([name]) => name === row)![1][at]!.split("/")[0] !== code);
+		if (rest.length === left.length) break;
+		left = rest;
 	}
 	return order;
 }
 
 const DELETE_ORDER: Record<string, string> = {
-	R: "gone renamed protected nochain halted coverage otherid confirmed phase session move oldsnapshot issues extra unknown immutable held",
-	BR: "gone renamed protected halted pc attempted oldsnapshot otherid coverage unknown immutable held",
-	A: "gone otherid protected grew unknown halted renamed unsaid",
-	D: "notread otherid protected nochain session phase confirmed nosnapshot move issues grew unknown",
-	W: "gone otherid renamed pc halted nochain phase attempted session nosnapshot move issues extra npm coverage grew unknown"
+	R: "halted gone renamed protected confirmed coverage phase session move oldsnapshot issuesoff issues extra unknown immutable held",
+	BR: "gone renamed protected held halted pc attempted oldsnapshot coverage unknown immutable",
+	A: "gone protected grew unknown halted renamed unsaid",
+	D: "notread protected session phase confirmed nosnapshot halted move issuesoff issues grew unknown npm highest extra root",
+	W: "grant gone renamed pc halted phase attempted session nosnapshot move issuesoff issues extra npm coverage grew unknown highest root"
 };
 const OPEN_ORDER: Record<string, string> = {
-	O: "gone renamed protected personal issuesoff halted onechain unknown archived immutable held",
-	BO: "gone renamed protected personal held onechain unknown archived immutable",
-	A: "gone otherid protected grew unknown held halted renamed",
-	P: "reread otherid grew unknown onechain halted lock holdingzero marker",
-	W: "gone otherid renamed halted onechain held lock holdingzero marker grew unknown"
+	O: "gone renamed protected personal issuesoff unknown held onechain halted archived immutable",
+	BO: "gone renamed protected personal issuesoff held onechain unknown archived immutable",
+	A: "gone protected grew unknown held halted renamed",
+	P: "reread grew onechain halted lock holdingzero marker unknown",
+	W: "gone renamed onechain halted held lock grew unknown holdingzero marker"
 };
 
 describe("which of two stops answers", () => {
@@ -591,11 +612,30 @@ describe("which of two stops answers", () => {
 	);
 });
 
+/** What two rows that hide each other answer together. */
+const PAIRS: Array<[string, string, Record<string, string>]> = [
+	["otherid", "protected", { R: "protected", BR: "protected", A: "otherid", D: "otherid", W: "otherid" }],
+	["nochain", "gone", { R: "gone", BR: "gone", A: "gone", D: "notread", W: "gone" }],
+	// Without a chain the batch reserve has no id to compare, and its owner list doesn't show the other one.
+	["nochain", "otherid", { R: "nochain", BR: "coverage", A: "otherid", D: "otherid", W: "otherid" }]
+];
+
+describe("rows that hide each other", () => {
+	it.each(PAIRS)(
+		"%s with %s",
+		async (first, second, want) => {
+			const got: Record<string, string> = {};
+			for (const name of Object.keys(want)) got[name] = (await cell(false, DELETE_ENTRIES[name]!, [first, second])).split("/")[0]!;
+			expect(got).toEqual(want);
+		},
+		120_000
+	);
+});
+
 describe("the refusals' texts", () => {
 	// With STOPS_TEXTS set to a file, the first run writes it and the next compares with it, byte for byte.
-	it("are the ones the earlier run gave", () => {
-		const file = process.env.STOPS_TEXTS;
-		if (!file) return;
+	it.skipIf(!process.env.STOPS_TEXTS)("are the ones the earlier run gave", () => {
+		const file = process.env.STOPS_TEXTS!;
 		const now = texts.map(([what, text]) => `${what}: ${text}`).join("\n");
 		if (!existsSync(file)) writeFileSync(file, now);
 		else expect(now).toBe(readFileSync(file, "utf8"));
