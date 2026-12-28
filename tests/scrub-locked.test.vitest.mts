@@ -129,6 +129,15 @@ describe("a locked issue on its way out", () => {
 		expect(taken).toHaveLength(3);
 	});
 
+	it("takes its two slots before a first move out is recorded", async () => {
+		const t = movingOut();
+		const recorded: number[] = [];
+		const service = t.h.service as unknown as { pacer: { acquire: () => Promise<void> } };
+		service.pacer = { acquire: async () => void recorded.push(Object.keys(t.stored().movedOut).length) };
+		await t.act("issue_transfer_out");
+		expect(recorded).toEqual([0, 0]);
+	});
+
 	it("keeps what it is owed when the entry of an unsent move is taken back", async () => {
 		const t = movingBack("abort", {
 			unlockIssue: vi.fn(async () => {
