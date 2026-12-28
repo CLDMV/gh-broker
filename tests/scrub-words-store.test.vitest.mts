@@ -14,7 +14,7 @@
 
 /** The file a scrub's word list is in (#536). */
 
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -29,6 +29,8 @@ const MODULE = "../src/scrub/words-store.ts";
 const words: any = await import(/* @vite-ignore */ MODULE).catch(() => undefined);
 
 const LIST = ["example-host", "10.0.0.5"];
+/** A name of the store's own form that no chain names. */
+const UNNAMED = `${"f".repeat(32)}-11-${"f".repeat(32)}.json`;
 const dirs: string[] = [];
 afterEach(() => {
 	for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -68,12 +70,15 @@ function setup(over: Record<string, unknown> = {}) {
 	/** Approves the list the chain holds, as the delete's code will. */
 	const approve = (): void => {
 		const held = chain().words;
-		change({ words: { ...held, approved: iso(T0), print: words?.listPrint(chain().nonce, read(held.id).words) } });
+		change({ words: { ...held, approved: iso(T0), print: words?.listPrint(chain().nonce, read(held.id)) } });
 	};
 	return { dir, path, store, state, chain, change, send, approve, folder, files, read };
 }
 
-const DELETE_SENT = { deleteSent: [iso(T0)] };
+/** This chain's own delete, sent and not answered. */
+const DELETE_SENT = { deleteSent: [iso(T0)], delete: { attempted: iso(T0), confirmed: null } };
+/** An unanswered delete an ended chain of the repo left to this one, which sent none yet. */
+const TAKEN_OVER = { deleteSent: [iso(T0 - 1_000)] };
 
 describe("a saved list (#536)", () => {
 	it("is a 0600 file in a 0700 folder, and the state holds no word", () => {
@@ -225,7 +230,175 @@ describe("an approved list whose file is lost (#536)", () => {
 	});
 });
 
+describe("which delete is the chain's own (#536)", () => {
+	const reservation = (spent: boolean) => ({
+		id: "res-1",
+		kind: "delete",
+		scrubId: "scrub-1",
+		session: "sess-1",
+		repoId: 11,
+		expiresAt: iso(T0 + 600_000),
+		...(spent ? { spentAt: iso(T0) } : {})
+	});
+	const waiting = (over: Record<string, unknown>, spent: boolean, approved: boolean) => {
+		const t = setup();
+		t.send(LIST);
+		if (approved) t.approve();
+		t.change(over);
+		t.store.write({ ...t.state(), reservation: reservation(spent) as never });
+		return t;
+	};
+
+	it.each([false, true])("a delete taken over isn't: another list voids what waits (approved: %s)", (approved) => {
+		const t = waiting(TAKEN_OVER, false, approved);
+		t.send(["other-name"]);
+		expect(t.state().reservation).toBeNull();
+		expect(t.chain().words).toMatchObject({ count: 1, approved: null });
+		expect(t.chain().words.proposed).toBeUndefined();
+	});
+
+	it("a delete taken over isn't: another list is refused while a code is used", () => {
+		const t = waiting(TAKEN_OVER, true, false);
+		expect(() => t.send(["other-name"])).toThrow(/in flight/);
+		expect(t.chain().words.count).toBe(2);
+	});
+
+	it("its own, without an approved list: another list voids what waits for a further try", () => {
+		const t = waiting(DELETE_SENT, false, false);
+		t.send(["other-name"]);
+		expect(t.state().reservation).toBeNull();
+	});
+});
+
+describe("the list in force (#536)", () => {
+	const inForce = (t: ReturnType<typeof setup>): unknown => words?.wordsInForce(t.chain())?.id;
+	const sent = (over: Record<string, unknown> = {}) => {
+		const t = setup();
+		t.send(LIST);
+		t.change(over);
+		return t;
+	};
+
+	it("is none when none was sent", () => {
+		expect(words ? inForce(setup()) : "no module").toBeUndefined();
+	});
+
+	it.each([
+		["before the delete", {}],
+		["beside a delete taken over", TAKEN_OVER]
+	])("is the one sent last, %s", (_what, over) => {
+		const t = sent(over);
+		expect(inForce(t)).toBe(t.chain().words.id);
+	});
+
+	it("is the approved one, also with a proposal beside it", () => {
+		const t = sent();
+		t.approve();
+		const approved = t.chain().words.id;
+		expect(inForce(t)).toBe(approved);
+		t.change(DELETE_SENT);
+		t.send([...LIST, "other-name"]);
+		expect(inForce(t)).toBe(approved);
+	});
+
+	it("is none after the chain's own delete without an approved list", () => {
+		expect(words ? inForce(sent(DELETE_SENT)) : "no module").toBeUndefined();
+	});
+});
+
+describe("an approved list and its proposal (#536)", () => {
+	const proposed = () => {
+		const t = setup();
+		t.send(LIST);
+		t.approve();
+		t.change(DELETE_SENT);
+		t.send([...LIST, "other-name"]);
+		return t;
+	};
+
+	it("sending the approved list again takes the proposal back", () => {
+		const t = proposed();
+		t.send(LIST);
+		expect(t.chain().words.proposed).toBeUndefined();
+		expect(t.files()).toHaveLength(1);
+	});
+
+	it("a lost approved file is refused although the proposal's is there", () => {
+		const t = proposed();
+		rmSync(
+			join(
+				t.folder,
+				t.files().find((f) => f.endsWith(`-${t.chain().words.id}.json`))!
+			)
+		);
+		expect(() => t.send([...LIST, "other-name"])).toThrow(/send the approved list again/);
+	});
+
+	it("an empty list with another reason is another list", () => {
+		const t = setup();
+		t.send([], "only build output is removed");
+		t.approve();
+		const before = t.chain().words.id;
+		t.send([], "nothing personal in it");
+		expect(t.chain().words.id).not.toBe(before);
+		expect(t.read(t.chain().words.id)).toEqual({ words: [], reason: "nothing personal in it" });
+	});
+
+	it("a lost empty list is only taken back with its reason", () => {
+		const t = setup();
+		t.send([], "only build output is removed");
+		t.approve();
+		rmSync(t.folder, { recursive: true });
+		expect(() => t.send([], "nothing personal in it")).toThrow(/send the approved list again/);
+	});
+
+	it("the state doesn't read with a proposal beside a list nobody approved", () => {
+		const t = setup();
+		t.send(LIST);
+		const held = t.chain().words;
+		t.change({ words: { ...held, proposed: { id: held.id, count: 2, at: iso(T0) } } });
+		expect(new ScrubStore(t.path, () => T0).read().ok).toBe(false);
+	});
+
+	it("a chain that is gone from the state takes no list", () => {
+		const t = setup();
+		const chain = t.chain();
+		t.store.write({ ...t.state(), scrubs: {} });
+		expect(() => words.takeWords(t.store, t.state(), "scrub-1", chain, { words: LIST }, { now: T0, cooldownUntilMs: T0 })).toThrow(
+			/not on record/
+		);
+	});
+});
+
 describe("the clean-up of lists (#536)", () => {
+	it("leaves a file that isn't one of its own", () => {
+		const t = setup();
+		t.send(LIST);
+		writeFileSync(join(t.folder, "notes.txt"), "x");
+		t.send(["other-name"]);
+		expect(words ? t.files() : []).toContain("notes.txt");
+	});
+
+	it("goes on past one it can't remove", () => {
+		const t = setup();
+		t.send(LIST);
+		// Sorted before the other one, and a folder, which unlink refuses.
+		mkdirSync(join(t.folder, `${"0".repeat(32)}-11-${"0".repeat(32)}.json`));
+		writeFileSync(join(t.folder, UNNAMED), "x");
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		t.store.dropUnusedWords?.();
+		expect(words ? t.files() : [UNNAMED]).not.toContain(UNNAMED);
+	});
+
+	it("removes what a broken save left", () => {
+		const t = setup();
+		t.send(LIST);
+		const left = `.${UNNAMED}.0123456789abcdef.tmp`;
+		writeFileSync(join(t.folder, left), "x");
+		t.store.dropUnusedWords?.();
+		expect(words ? t.files() : [left]).not.toContain(left);
+	});
+
 	it.each(["finished", "aborted"])("removes the file when the chain is %s", (phase) => {
 		const t = setup();
 		t.send(LIST);
@@ -243,10 +416,10 @@ describe("the clean-up of lists (#536)", () => {
 	it("leaves a file written under the lock it can't get, and takes it afterwards", () => {
 		const t = setup();
 		t.send(LIST);
-		writeFileSync(join(t.folder, "not-yet-named"), "x");
+		writeFileSync(join(t.folder, UNNAMED), "x");
 		vi.spyOn(console, "error").mockImplementation(() => {});
 		withLock(t.path, 0, () => t.store.dropUnusedWords?.());
-		expect(t.files()).toContain("not-yet-named");
+		expect(t.files()).toContain(UNNAMED);
 		t.store.dropUnusedWords?.();
 		expect(t.files()).toHaveLength(words ? 1 : 0);
 	});
