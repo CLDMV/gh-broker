@@ -587,7 +587,7 @@ async function peel(open: boolean, name: string): Promise<string[]> {
 
 const DELETE_ORDER: Record<string, string> = {
 	R: "halted gone renamed protected confirmed coverage phase session move oldsnapshot issuesoff issues extra highest unknown immutable held",
-	BR: "gone renamed protected held halted pc attempted oldsnapshot coverage unknown immutable highest",
+	BR: "gone renamed protected held halted pc attempted oldsnapshot coverage highest unknown immutable",
 	A: "gone protected grew unknown halted renamed unsaid",
 	D: "notread protected session phase confirmed nosnapshot halted move issuesoff issues grew unknown npm highest extra root",
 	W: "grant gone renamed pc halted phase attempted session nosnapshot move issuesoff issues extra highest npm coverage grew unknown root"
