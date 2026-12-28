@@ -1492,7 +1492,12 @@ function saveWithLine(
 ): void {
 	const added = [line ?? []].flat().map((text) => ({ id: randomBytes(8).toString("hex"), line: text }));
 	const queued = added.length === 0 ? state : { ...state, manual: [...(state.manual ?? []), ...added] };
-	d.writeStore(path, queued, seen);
+	// The look and the save are under one hold of the lock: a call makes its mark under it, so none begins between them.
+	const save = (): void => {
+		requireNoRunningCall(path, { absentPasses: true });
+		d.writeStore(path, queued, seen);
+	};
+	lockedState(path, ROOT_WAIT, save, rootRefused(path));
 	if (line !== undefined) flushManual(d, path);
 }
 
@@ -1683,6 +1688,7 @@ const rootRefused =
 /** Moves the old file aside and writes the new state under one lock. Returns where the old one went. */
 const swapState = (d: ScrubDeps, path: string, state: ScrubState, seen: string, now: number): string | undefined => {
 	const swap = (): string | undefined => {
+		requireNoRunningCall(path, { absentPasses: true });
 		const replaced = replaceStore(d, path, seen, now);
 		writeReplaced(d, path, state, replaced);
 		return replaced.aside;
@@ -1878,21 +1884,31 @@ function scrubAt(state: ScrubState, target: string): ScrubState["scrubs"][string
 	return found;
 }
 
-/** A call the broker is running would go on with the old key, so there must be none, and that must be known. */
-function requireNoRunningCall(path: string): void {
-	let running: ReturnType<typeof runningCalls>;
+/** Whether a call of the broker is running: what runs, or why that can't be told. `absent` says the folder of marks was
+ * never made: a current broker runs no call then, as it refuses one whose mark it can't make. */
+function callRunning(path: string): { running: string } | { unread: unknown; absent: boolean } | undefined {
 	try {
-		running = runningCalls(path);
+		const marks = runningCalls(path);
+		if (marks.length === 0) return undefined;
+		return { running: marks.map((m) => `${shellQuote(m.file)}, process ${m.holder ?? "unknown"}`).join("; ") };
 	} catch (err) {
-		throw new Error(
-			`the marks of running calls can't be read (${errMessage(err)}). Restart the broker, then run this again. Nothing was changed.`,
-			{ cause: err }
-		);
+		return { unread: err, absent: errnoCode(err) === "ENOENT" };
 	}
-	if (running.length > 0)
+}
+
+/** A running call's answer would find another state than the one it started on, so there must be none, and that must
+ * be known. `absentPasses` takes a folder of marks that was never made for none. */
+function requireNoRunningCall(path: string, { absentPasses = false } = {}): void {
+	const call = callRunning(path);
+	if (!call || (absentPasses && "absent" in call && call.absent)) return;
+	if ("unread" in call)
 		throw new Error(
-			`a call of the broker is running (${running.map((m) => `${shellQuote(m.file)}, process ${m.holder ?? "unknown"}`).join("; ")}). Run this again when it is done; if it hangs, restart the broker. Nothing was changed.`
+			`the marks of running calls can't be read (${errMessage(call.unread)}). Restart the broker, then run this again. Nothing was changed.`,
+			{ cause: call.unread }
 		);
+	throw new Error(
+		`a call of the broker is running (${call.running}). Run this again when it is done; if it hangs, restart the broker. Nothing was changed.`
+	);
 }
 
 function chainQuestion(state: ScrubState, chain: ChainRecord, now: number): string {
@@ -2069,12 +2085,11 @@ function status(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	// A running call writes what every command acts on: with one, this line is all root is told to do.
 	let wait: string | undefined;
 	const again = "Look again when it is done; if it hangs, restart the broker.";
-	try {
-		if (runningCalls(path).length > 0) wait = `A call is running. ${again}`;
-	} catch (err) {
-		// A folder that was never made has no marks either: only a state with something in it needs them.
-		if (reading.status === "ok") wait = `A call may be running. ${again} Whether one is can't be told (${errMessage(err)}).`;
-	}
+	const call = callRunning(path);
+	if (call && "running" in call) wait = `A call is running. ${again}`;
+	// A folder that was never made has no marks either: only a state with something in it needs them.
+	else if (call && reading.status === "ok")
+		wait = `A call may be running. ${again} Whether one is can't be told (${errMessage(call.unread)}).`;
 	const { state } = reading;
 	const now = effectiveNow(state, d.now());
 	const chains = Object.values(state.scrubs).flatMap((scrub) => scrub.chains);
