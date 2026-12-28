@@ -14,7 +14,7 @@
  */
 
 /**
- * Root's commands that save the scrub's state refuse while a call of the broker runs (#558): the call's answer would
+ * Root's commands that save the scrub's state, and lock-clear before it deletes the marker, refuse while a call of the broker runs (#558): the call's answer would
  * have nowhere to go, or land in a state without its record. The rows make the folder of marks themselves.
  */
 
@@ -150,15 +150,42 @@ describe("root's commands during a call", () => {
 		done();
 	});
 
-	it.each(COMMANDS.filter(([name]) => ["reset", "import", "retire"].includes(name)))(
-		"runs %s where the folder of marks was never made",
-		async (command, seed, args) => {
-			const w = world(seed);
-			copyFileSync(w.h.statePath, join(w.dir, "copy.json"));
-			rmSync(w.running, { recursive: true, force: true });
-			await expect(w.root(command, ...args(w.dir))).resolves.toBe(0);
-		}
-	);
+	it.each(COMMANDS)("runs %s where the folder of marks was never made", async (command, seed, args) => {
+		const w = world(seed);
+		copyFileSync(w.h.statePath, join(w.dir, "copy.json"));
+		rmSync(w.running, { recursive: true, force: true });
+		await expect(w.root(command, ...args(w.dir))).resolves.toBe(0);
+	});
+
+	/** The state holds no lock any more and only the marker is left, so lock-clear has nothing to save. */
+	const markerOnly = () => {
+		const w = world({ chains: [] });
+		const state = w.h.readState();
+		const scrubs = { "scrub-1": { ...state.scrubs["scrub-1"]!, holdingLock: null } };
+		writeScrubFile(w.h.statePath, { ...state, scrubs }, OWNER);
+		return w;
+	};
+
+	it("refuses to delete a marker that is left alone while a call runs, and deletes it once the call is done", async () => {
+		const w = markerOnly();
+		const done = w.call();
+		const before = w.left();
+		await expect(w.root("lock-clear", "scrub-1")).rejects.toThrow(RUNNING);
+		expect(w.deps.holdingMarkerDelete).not.toHaveBeenCalled();
+		expect(w.left()).toEqual(before);
+		done();
+		await expect(w.root("lock-clear", "scrub-1")).resolves.toBe(0);
+		expect(w.deps.holdingMarkerDelete).toHaveBeenCalledWith("m1");
+	});
+
+	it("looks for a call under the state's lock before it deletes a marker alone", { timeout: 20_000 }, async () => {
+		const w = markerOnly();
+		symlinkSync(`${process.ppid}:other`, `${w.h.statePath}.lock`);
+		const done = w.call();
+		await expect(w.root("lock-clear", "scrub-1")).rejects.toThrow(/Nothing was changed, run the command again/);
+		expect(w.deps.holdingMarkerDelete).not.toHaveBeenCalled();
+		done();
+	});
 
 	it.each(COMMANDS.filter(([name]) => ["reset", "waive"].includes(name)))(
 		"refuses %s when the marks can't be read",

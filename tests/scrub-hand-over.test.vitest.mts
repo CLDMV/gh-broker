@@ -279,8 +279,7 @@ describe("hand-over", () => {
 				}),
 			/delete of example-org\/repo.*[Rr]un this again after/s
 		],
-		["a running call", (h: Harness) => void mark(runningOf(h), "one"), /call of the broker is running/],
-		["no folder of marks", (h: Harness) => rmSync(runningOf(h), { recursive: true }), /Restart the broker, then run this again/]
+		["a running call", (h: Harness) => void mark(runningOf(h), "one"), /call of the broker is running/]
 	])("is refused during %s", async (_what, arrange, text) => {
 		const h = harness();
 		arrange(h);
@@ -290,6 +289,12 @@ describe("hand-over", () => {
 		expect(r.questions).toHaveLength(0);
 		expect(bytes(h)).toBe(before);
 		rmSync(runningOf(h), { recursive: true, force: true });
+	});
+
+	it("goes through where the folder of marks was never made, with a broker of this version", async () => {
+		const h = harness();
+		rmSync(runningOf(h), { recursive: true });
+		expect(await root(h).over()).toBe(0);
 	});
 
 	it.skipIf(isRoot)("is refused when the marks can't be listed", async () => {

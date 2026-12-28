@@ -196,6 +196,7 @@ describe("status", () => {
 	it("names no command for records and claims when it can't tell whether a call runs", async () => {
 		const h = harness({ chains: [stuck()] });
 		rmSync(runningOf(h), { recursive: true });
+		writeFileSync(runningOf(h), "not a folder");
 		const r = root(h);
 		await r.run();
 		expect(r.text()).not.toContain("Next for");
@@ -265,9 +266,19 @@ describe("status", () => {
 		done();
 	});
 
+	it("takes a folder of marks that was never made for no call, and names the commands", async () => {
+		const h = harness({ chains: [stuck()] });
+		rmSync(runningOf(h), { recursive: true });
+		const r = root(h);
+		expect(await r.run()).toBe(0);
+		expect(r.text()).toContain("scrub resolve");
+		expect(r.text()).not.toContain("A call");
+	});
+
 	it("says when it can't tell whether a call is running", async () => {
 		const h = harness();
 		rmSync(runningOf(h), { recursive: true });
+		writeFileSync(runningOf(h), "not a folder");
 		const r = root(h);
 		expect(await r.run()).toBe(0);
 		expect(r.text()).toMatch(/A call may be running.*restart the broker.*can't be told/s);
