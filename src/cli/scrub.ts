@@ -1240,6 +1240,26 @@ function chainChange(was: ChainRecord, now: ChainRecord | undefined): string | u
 	return gone ? "records of moved issues missing" : "differs";
 }
 
+/** The record of the same chain in `state`. A later chain of the same repo is another one. */
+const sameChain = (state: ScrubState, scrubId: string, chain: ChainRecord): ChainRecord | undefined =>
+	state.scrubs[scrubId]?.chains.find((c) => c.oldId === chain.oldId && c.nonce === chain.nonce);
+
+/**
+ * The notes of switches on that the new state doesn't have, finished and retired chains too (#496, #497). Without
+ * them the broker doesn't check again, and root's command can't switch Actions off.
+ */
+function reportLostNotes(d: ScrubDeps, before: Before, next: ScrubState): void {
+	if (before.unreadable) {
+		d.log("the state from before can't be read, so it can't be said in which repos Actions may still be on.");
+		return;
+	}
+	for (const s of Object.values(before.state?.scrubs ?? {}))
+		for (const chain of s.chains) {
+			const now = sameChain(next, s.scrubId, chain);
+			if (actionsSwitch(chain) && !(now && actionsSwitch(now))) d.log(switchLeft(chain));
+		}
+}
+
 /** The chains the new state doesn't have or records differently, and how to get the earlier records back. */
 function reportLost(d: ScrubDeps, before: Before, next: ScrubState, aside: string | undefined, repair: boolean): void {
 	const moved = aside ?? before.bak;
@@ -1253,7 +1273,7 @@ function reportLost(d: ScrubDeps, before: Before, next: ScrubState, aside: strin
 	const changed: string[] = [];
 	for (const s of Object.values(before.state?.scrubs ?? {}))
 		for (const c of s.chains) {
-			const now = next.scrubs[s.scrubId]?.chains.find((n) => n.oldId === c.oldId && n.nonce === c.nonce);
+			const now = sameChain(next, s.scrubId, c);
 			const how = chainChange(c, now);
 			if (how === undefined) continue;
 			const name = `${how}: ${c.oldName}, scrub ${s.scrubId}`;
@@ -1288,9 +1308,7 @@ function reset(config: ConfigLayer, repair: boolean, d: ScrubDeps): number {
 	d.log(PICKED_UP);
 	reportTime(d, { path, now, before, next, ahead });
 	reportLost(d, before, next, aside, repair);
-	// The notes of switches on go with the old state, and root's command can't switch Actions off.
-	const chains = Object.values(before.state?.scrubs ?? {}).flatMap((s) => s.chains);
-	for (const chain of chains.filter((c) => actionsSwitch(c))) d.log(switchLeft(chain));
+	reportLostNotes(d, before, next);
 	return 0;
 }
 
@@ -1374,6 +1392,7 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	for (const day of days) d.log(day.text);
 	if (days.length > 0) flushManual(d, path);
 	reportLost(d, before, next, aside, repair);
+	reportLostNotes(d, before, next);
 	if (Object.values(reading.state.scrubs).some((s) => s.holdingLock !== null))
 		d.log(
 			"This copy holds the holding lock, so SCRUB-LOCK.json in the holding repo will now follow it. Repos added since the copy was made disappear from it. Its earlier content is in the file's history there."
