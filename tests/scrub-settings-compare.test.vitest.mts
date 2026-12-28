@@ -145,12 +145,16 @@ describe("the delete's reserve", () => {
 	});
 
 	it("keeps an unchanged repo, in any order of lists and keys, and saves a line per item without values", async () => {
-		const h = setup();
-		h.live.now = settings({ "repo.topics": { value: { topics: ["two", "one"] } } });
+		const claims = (keys: string[]) => ({ value: { use_default: false, include_claim_keys: keys } });
+		const h = setup(settings({ "actions.oidc": claims(["repo", "context"]) }));
+		h.live.now = settings({
+			"repo.topics": { value: { topics: ["two", "one"] } },
+			"actions.oidc": { value: { include_claim_keys: ["context", "repo"], use_default: false } }
+		});
 		await reserve(h);
 		expect(h.read).toHaveBeenLastCalledWith("example-org/repo");
 		const lines = saidLines(h)!;
-		expect(lines).toHaveLength(5);
+		expect(lines).toHaveLength(6);
 		expect(lines.filter((line) => /^people\.deploy-keys\*[0-9a-f]{32}#1$/.test(line))).toHaveLength(1);
 		expect(lines.join()).not.toContain("ssh-first-value");
 	});

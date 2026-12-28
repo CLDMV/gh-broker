@@ -83,10 +83,9 @@ export function settingsNamed(lines: readonly string[], happened = "came or chan
 	return [...counts].map(([id, n]) => (n === 0 ? id : `${id} (${n} ${n === 1 ? "item" : "items"} ${happened})`)).join(", ");
 }
 
-/** What is different now from what was saved, `undefined` when nothing is. What can't be read now isn't judged. */
+/** What is different now from what was saved, `undefined` when nothing is. Asked once {@link settingsUnread} found none. */
 export function settingsChanged(saved: SavedSettings, now: SavedSettings): string | undefined {
-	const unread = new Set(Object.keys(now).filter((id) => "unread" in (now[id] ?? {})));
-	const before = settingLines(saved).filter((line) => !unread.has(idOf(line)));
+	const before = settingLines(saved);
 	const after = settingLines(now);
 	// Sets: an approval's worth of lines against another is too many for a search per line.
 	const [had, has] = [new Set(before), new Set(after)];
