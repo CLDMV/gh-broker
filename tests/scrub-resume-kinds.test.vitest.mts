@@ -79,12 +79,19 @@ const kinds = (h: Harness): string[] => {
 /** Root's side of the harness: what GitHub says about the name and about the owner's repo list. */
 function root(
 	h: Harness,
-	opts: { identity?: () => Promise<{ id: number; fullName: string } | undefined>; listed?: () => Promise<unknown> } = {}
+	opts: {
+		identity?: () => Promise<{ id: number; fullName: string } | undefined>;
+		listed?: () => Promise<unknown>;
+		node?: (id: string) => Promise<{ nodeId: string; number: number; repoDatabaseId: number } | undefined>;
+	} = {}
 ) {
 	const out: string[] = [];
 	const identity = vi.fn(opts.identity ?? (async () => undefined));
 	const ownerListHas = vi.fn(opts.listed ?? (async () => ({ present: false, complete: true })));
+	const issueNodeById = vi.fn(opts.node ?? (async (nodeId: string) => ({ nodeId, number: 1, repoDatabaseId: 22 })));
 	const deps = {
+		holdingRepoId: async () => 22,
+		issueNodeById,
 		log: (line: string) => void out.push(line),
 		error: (line: string) => void out.push(line),
 		now: () => T0,
@@ -97,7 +104,7 @@ function root(
 	};
 	const run = (command: string, ...args: string[]) =>
 		scrubCommand(command, [REPO, ...args], { otp: { statePath: join(h.dir, "otp.json") } } as never, deps as never);
-	return { out, identity, ownerListHas, run, resume: (flag: Flag) => run("resume", flag), text: () => out.join("\n") };
+	return { out, identity, ownerListHas, issueNodeById, run, resume: (flag: Flag) => run("resume", flag), text: () => out.join("\n") };
 }
 
 const halt = (kind: HaltRecord["kind"], more: Partial<HaltRecord> = {}): HaltRecord => ({ at: AT, reason: `why ${kind}`, kind, ...more });
