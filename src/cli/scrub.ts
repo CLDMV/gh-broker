@@ -51,14 +51,18 @@ import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
 	chainOver,
+	standIn,
+	owedLock,
 	closeOpenSessions,
 	endChain,
 	endGrants,
 	issuesInHolding,
+	paid,
 	recordSecond,
 	claimStale,
 	CLAIM_STALE_MS,
 	nodesOf,
+	recordStandIn,
 	pendingAt,
 	rivalChains,
 	retireWay,
@@ -68,6 +72,7 @@ import {
 	uncheckedNote,
 	sameChain
 } from "../scrub/reservations.ts";
+import { goneFromList } from "../scrub/reads.ts";
 import { couldBeFrom, sourcePlace, theTransferred, type ListedIssue, type ScrubGithub } from "../scrub/github.ts";
 import { secondOf } from "../scrub/narrow.ts";
 import { effectiveNow, phaseStep, type ArchiveIdentity } from "../scrub/types.ts";
@@ -317,13 +322,13 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		// An issue on its way into it has to be in the holding repo still.
 		gone = openMoves(chain, Number.POSITIVE_INFINITY).filter((m) => m.to === "back");
 		if (gone.length > 0) {
-			const holdingId = await holdingForLook(d);
+			const holding = await holdingForLook(d);
 			const context = lookContext(
 				d,
 				() => read.state,
 				read.scrub.scrubId,
 				() => chain,
-				holdingId
+				holding
 			);
 			for (const move of gone) {
 				const seen = await lookById(context, move);
@@ -399,8 +404,8 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 				rebuilt[String(halt.originalNumber)] = halt.nodeId!;
 				const originalEntry = Object.entries(movedOut).find(([, m]) => m.originalNumber === halt.originalNumber);
 				if (originalEntry) movedOut[originalEntry[0]] = { ...originalEntry[1], resolution: "rebuilt-pending", landedNumber: halt.landed };
-			} else if (halt.intent === "placeholder") {
-				// The placeholder's node goes to the chain's placeholders (below).
+			} else if (standIn(halt.intent)) {
+				// The placeholder's or notice's node goes into the chain's record (below).
 			} else {
 				const existing = Object.entries(movedOut).find(([, m]) => m.originalNumber === halt.originalNumber);
 				delete movedOut[`pending:${halt.nodeId}`];
@@ -423,9 +428,9 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 					: [{ number: halt.expected!, at: halt.at }])
 			];
 		}
-		const placeholders =
-			halt.intent === "placeholder" && halt.kind === "shift" ? [...chain.placeholders, halt.nodeId!] : chain.placeholders;
-		updated = advance({ ...unhalted, offset, nextNumber, movedOut, rebuilt, foreign, placeholders });
+		const moved = { ...unhalted, offset, nextNumber, movedOut, rebuilt, foreign };
+		const stood = halt.kind === "shift" ? standIn(halt.intent) : undefined;
+		updated = advance(stood ? recordStandIn(moved, stood, halt.originalNumber!, halt.nodeId!, halt.landed!) : moved);
 		// An issue that landed on another number is recorded now, so no move of it is open.
 		if (halt.kind === "shift" && halt.intent === "transfer-back") updated = withoutTransfer(updated, halt.nodeId!);
 		line =
@@ -445,7 +450,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 type Scoped = { scrub: ScrubRecord; chain: ChainRecord };
 
 /** What a look at a chain's open moves reads, for a root command. */
-function lookContext(d: ScrubDeps, state: () => ScrubState, scrubId: string, chain: () => ChainRecord, holdingId?: number): LookContext {
+function lookContext(d: ScrubDeps, state: () => ScrubState, scrubId: string, chain: () => ChainRecord, holding: HoldingId): LookContext {
 	return {
 		reads: {
 			issueNodeById: (id) => d.issueNodeById(id),
@@ -462,14 +467,22 @@ function lookContext(d: ScrubDeps, state: () => ScrubState, scrubId: string, cha
 		holdingId: () => holding(),
 		holdingIssuesAt: (createdAt) => d.holdingIssuesAt(holding(), createdAt)
 	};
-	function holding(): number {
-		if (holdingId === undefined) throw new Error("the holding repo does not resolve");
-		return holdingId;
-	}
 }
 
-/** The holding repo's id for a look; a failed read leaves the look unable to tell. */
-const holdingForLook = (d: ScrubDeps): Promise<number | undefined> => d.holdingRepoId().catch(() => undefined);
+/** The holding repo's id, or why it isn't known. */
+type HoldingId = () => number;
+
+/** The holding repo's id for a look. A failed read is kept: a look that needs the id can't tell, and says why. */
+const holdingForLook = (d: ScrubDeps): Promise<HoldingId> =>
+	d.holdingRepoId().then(
+		(id) => () => {
+			if (id === undefined) throw new Error("the holding repo does not resolve");
+			return id;
+		},
+		(err: unknown) => () => {
+			throw new Error(`the holding repo could not be read (${errMessage(err)})`, { cause: err });
+		}
+	);
 
 /**
  * A root command's look at the open moves: what has arrived is recorded in the chain, with its `manual.md`
@@ -480,7 +493,7 @@ async function lookMoves(d: ScrubDeps, state: ScrubState, { scrub, chain }: Scop
 	let current = chain;
 	const lines: string[] = [];
 	if (openMoves(current, d.now()).length === 0) return { chain, lines };
-	const holdingId = await holdingForLook(d);
+	const holding = await holdingForLook(d);
 	const at = new Date(d.now()).toISOString();
 	await settleMoves(
 		{
@@ -491,7 +504,7 @@ async function lookMoves(d: ScrubDeps, state: ScrubState, { scrub, chain }: Scop
 					() => state,
 					scrub.scrubId,
 					() => current,
-					holdingId
+					holding
 				),
 			save: async (arrivals) => {
 				for (const arrival of arrivals) {
@@ -579,6 +592,10 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 		d.log(`resolved ${key} at ${chainName} as never transferred.`);
 		// Root's word ends the move at once, but the request may still be on its way.
 		d.log(`The move could still arrive in the holding repo. If it does, the count before a delete finds one issue more than recorded.`);
+		if (chain.unlocked?.[String(pending.originalNumber)])
+			d.log(
+				`Issue #${pending.originalNumber} was unlocked by the broker and is still unlocked. The next move action locks it again; this command sent nothing.`
+			);
 		return 0;
 	}
 	const found = await proveAdopted(d, config, read.state, { scrub, chain }, record, adopted, pending, reason !== undefined);
@@ -667,6 +684,8 @@ async function resolveGone(config: ConfigLayer, d: ScrubDeps, read: ChainRead, r
 		after = { ...after, maxNumber: Math.max(chain.maxNumber, number), claim: claimed ? null : claim };
 	}
 	after = withoutTransfer(after, record);
+	// A lost issue is locked nowhere; the copy of a rebuilt one still is owed its lock.
+	if (entry.resolution === "in-holding") after = paid(after, number);
 	saveRootRecord(config, d, read, advance(after), `${chain.oldName}: issue #${number} is recorded as lost by root: ${reason}`);
 	d.log(`recorded issue #${number} at ${chain.oldName} as lost.${uncheckedNote(unchecked)}`);
 	return 0;
@@ -881,7 +900,7 @@ async function repoToSearch(d: ScrubDeps, chain: ChainRecord): Promise<number | 
 /** GitHub answers 404 for a repo the token can't see too: the owner's list has to lack it as well. */
 async function requireOffOwnerList(d: ScrubDeps, chain: ChainRecord, id: number, consequence: string): Promise<void> {
 	const listed = await d.ownerListHas(chain.oldName, id, chain.ownerType);
-	if (listed.present || !listed.complete)
+	if (!goneFromList(listed))
 		throw new Error(
 			`${chain.oldName} answers 404, but the recreated repo (id ${id}) ${listed.present ? "is still in the owner's repo list" : "could not be shown gone: the owner's repo list changed between two reads"} — ${consequence}`
 		);
@@ -1217,6 +1236,7 @@ function leftBehind(chain: ChainRecord): string[] {
 	const lines = [...places].map(([where, issues]) => `${where} (${issues.length}): ${issues.join(" ")}`);
 	// Root's command can't switch Actions off: a switch on that was never settled is named.
 	if (actionsSwitch(chain)) lines.push(switchLeft(chain));
+	lines.push(...owedLocks(chain));
 	if (chain.delete.attempted === null) return lines;
 	try {
 		lines.push(`Settings not restored or waived: ${settingsLeft(chain)}.`);
@@ -1226,6 +1246,14 @@ function leftBehind(chain: ChainRecord): string[] {
 	const access = unsettledAccess(chain);
 	if (access.length > 0) lines.push(`Access to organization secrets and variables not restored or waived: ${access.join(", ")}.`);
 	return lines;
+}
+
+/** The locks the broker took off and has not put back, for root to set by hand. */
+function owedLocks(chain: ChainRecord): string[] {
+	const owed = Object.entries(chain.unlocked ?? {}).sort(([a], [b]) => Number(a) - Number(b));
+	if (owed.length === 0) return [];
+	const issues = owed.map(([original]) => owedLock(chain, Number(original)));
+	return [`Unlocked by the broker and not locked again, so lock by hand (${issues.length}): ${issues.join("; ")}`];
 }
 
 /** The steps root does by hand after a stranding. */
@@ -1303,7 +1331,8 @@ async function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		: "";
 	const count = issuesInHolding(chain).length;
 	const strands = count > 0 || chain.delete.attempted !== null;
-	const left = strands ? leftBehind(chain) : [];
+	// With nothing stranded there may still be locks to set.
+	const left = strands ? leftBehind(chain) : owedLocks(chain);
 	const command = `sudo gh-broker scrub retire ${shellQuote(chain.oldName)}`;
 	if (!strands && given !== undefined && given !== "0")
 		throw new Error(`retiring ${chain.oldName} leaves nothing behind: run ${command} without --strand. Nothing was changed.`);
@@ -1337,12 +1366,13 @@ async function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 					...unconfirmed,
 					...(lateLine ? [`${chain.oldName}:${lateLine}`] : [])
 				]
-			: [...looked.lines, `${retired}${lateLine ? `.${lateLine}` : ""}`]
+			: [...looked.lines, `${retired}${lateLine ? `.${lateLine}` : ""}`, ...left.map((line) => `${chain.oldName}: ${line}`)]
 	);
 	if (!strands) {
 		d.log(`retired ${chainName}: phase aborted. A later cycle starts with a fresh open.`);
 		const archive = archiveNotice(next);
 		if (archive) d.log(archive.text);
+		for (const line of left) d.log(`- ${line}`);
 		return 0;
 	}
 	d.log(`retired ${chainName}: phase aborted. Left behind for good:`);
@@ -1362,6 +1392,8 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 	const [chainName, kind, item] = args.words as [string, string, string];
 	const read = unfinishedChain(config, d, chainName, "name them apart or waive per scrub");
 	const { chain } = read;
+	// A lock the broker took off is no restore item, and only root may leave it off.
+	if (kind === "lock") return waiveLock(config, d, read, chainName, item, reason);
 	// A snapshot kind that cannot be read stops the waive before anything is saved, as the agent's calls do.
 	requireReadableKinds(chain);
 	const repo = waiveNeedsPrivacy(chain, kind, item) ? await repoPrivacy(chain, () => d.identity(chain.oldName)) : undefined;
@@ -1385,6 +1417,25 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 	});
 	d.log(`waived ${kind} "${item}" on ${chainName} (by root): ${reason}${phase !== chain.phase ? ` — the chain is ${phase}` : ""}`);
 	if (undone !== undefined) d.log(undone);
+	return 0;
+}
+
+/** `waive <chain> lock <number>`: the broker stops owing that issue its lock. */
+function waiveLock(config: ConfigLayer, d: ScrubDeps, read: ChainRead, chainName: string, item: string, reason: string): number {
+	const { chain } = read;
+	const debt = chain.unlocked?.[item];
+	if (!debt) throw new Error(`no lock is owed for issue ${item} at ${chain.oldName}`);
+	const where = owedLock(chain, Number(item));
+	saveChain(config, d, read, paid(chain, Number(item)), [
+		`${chain.oldName}: the lock of issue #${item} was waived BY ROOT: ${reason}. Lock it by hand: ${where}`
+	]);
+	d.audit({
+		ts: new Date(d.now()).toISOString(),
+		decision: "scrub-waive",
+		by: "root",
+		detail: `${chain.oldName}: lock "${item}" — ${reason}`
+	});
+	d.log(`waived the lock of issue #${item} on ${chainName} (by root): ${reason}. Lock it by hand: ${where}`);
 	return 0;
 }
 

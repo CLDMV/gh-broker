@@ -21,6 +21,8 @@
 
 import type { ChainArchive } from "./types.ts";
 
+export { answerStatus, errMessage } from "../core/verbs/scrub/rest.ts";
+
 /** A record the compiler can index: true only for a non-null object. */
 export function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null;
@@ -36,13 +38,6 @@ export function secondOf(time: string, what: string): number {
 	const ms = Date.parse(time);
 	if (Number.isNaN(ms)) throw new Error(`${what} (${JSON.stringify(time)}) is not a time`);
 	return Math.floor(ms / 1000);
-}
-
-/** An unknown throw value's message, without ever casting it. */
-export function errMessage(err: unknown): string {
-	if (err instanceof Error) return err.message;
-	if (isRecord(err) && typeof err.message === "string") return err.message;
-	return String(err);
 }
 
 /** An unknown error value's HTTP status, when it carries one (Octokit's RequestError). */
@@ -106,3 +101,5 @@ export function isChainArchive(v: unknown): v is ChainArchive {
 		return typeof issue.archivedAt === "string";
 	});
 }
+
+export const iso = (ms: number): string => new Date(ms).toISOString();

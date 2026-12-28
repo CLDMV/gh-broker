@@ -21,15 +21,22 @@
  * no GitHub, no clock of its own — everything takes what it needs as an argument.
  */
 
+import { covers } from "./compare.ts";
 import { createHash } from "node:crypto";
 import { STEP_SECONDS } from "@cldmv/lib-otp";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
+import { immutableTagsText } from "../core/verbs/scrub/repo-id.ts";
 import type {
+	IssueLock,
 	BatchGrantRecord,
 	BatchRevocation,
 	ChainRecord,
+	ChainSnapshot,
 	DestructionSet,
+	PullsWord,
+	Said,
+	Stands,
 	ScrubState,
 	ScrubReservation,
 	SessionRecord
@@ -37,6 +44,7 @@ import type {
 import { effectiveNow } from "./types.ts";
 import type { LinkedPackage, LinkedPackages, LookedName } from "../core/verbs/scrub/destruction.ts";
 import { sentName } from "../core/verbs/scrub/destruction.ts";
+import type { PullState } from "../core/verbs/scrub/snapshot.ts";
 import { keysOf, secondOf } from "./narrow.ts";
 import { escapeText } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
@@ -175,6 +183,133 @@ export function retireWay(chain: ChainRecord, lead = "To go on"): string {
 	return `. ${lead}, retire the chain: sudo gh-broker scrub retire ${shellQuote(chain.oldName)} (it lists what stays behind, gives the --strand number and prints the steps by hand)`;
 }
 
+/** The lock an issue is to carry: the one the broker took off, or else the one the snapshot saw. */
+export function lockOf(chain: ChainRecord, number: number): IssueLock | undefined {
+	const known = chain.unlocked?.[String(number)] ?? chain.locks?.[String(number)];
+	if (known) return { reason: known.reason };
+	const seen = chain.snapshot?.issueState[String(number)];
+	return seen?.locked ? { reason: seen.activeLockReason } : undefined;
+}
+
+/**
+ * The chain before issue `number` is moved: `seen` is the lock read on it just now, which is the newest word. An
+ * issue with none that the broker already owes one keeps it, also under the new number of one that came back.
+ */
+export function owing(chain: ChainRecord, number: number, seen: IssueLock | undefined): ChainRecord {
+	const debts = { ...chain.unlocked };
+	const earlier = Object.keys(debts).find((key) => debts[key]?.number === number);
+	const owed = seen ?? debts[String(number)] ?? (earlier === undefined ? undefined : debts[earlier]);
+	if (!owed) {
+		// Read as unlocked with nothing owed: what was put back before is no longer the newest word.
+		if (chain.locks?.[String(number)] === undefined) return chain;
+		const locks = { ...chain.locks };
+		delete locks[String(number)];
+		return { ...chain, locks };
+	}
+	if (earlier !== undefined) delete debts[earlier];
+	debts[String(number)] = { reason: owed.reason };
+	return { ...chain, unlocked: debts };
+}
+
+/** The chain with nothing owed for issue `number`. */
+export function paid(chain: ChainRecord, number: number): ChainRecord {
+	const { unlocked, ...rest } = chain;
+	const debts = { ...unlocked };
+	const debt = debts[String(number)];
+	if (!debt) return chain;
+	delete debts[String(number)];
+	const locks = { ...chain.locks, [String(number)]: { reason: debt.reason } };
+	return Object.keys(debts).length > 0 ? { ...rest, locks, unlocked: debts } : { ...rest, locks };
+}
+
+/** An issue still owed a lock, as a person finds it: where lockDue has it, or its original number where that can't
+ * be told. */
+export function owedLock(chain: ChainRecord, original: number): string {
+	const due = lockDue(chain, original, { rebuilt: true });
+	const reason = due ? due.reason : chain.unlocked?.[String(original)]?.reason;
+	const where = due
+		? `issue #${due.number} of ${due.repo} (originally #${original})`
+		: `the issue that was #${original} of ${chain.oldName}`;
+	return reason ? `${where}, reason ${reason}` : where;
+}
+
+/**
+ * Where the lock the broker took off issue `number` is to be put back now, or undefined: nothing is owed, the issue
+ * is in holding or being moved, or it can't be told where it is. A rebuilt copy is due only with `rebuilt`: it is
+ * still to be written to.
+ */
+export function lockDue(
+	chain: ChainRecord,
+	number: number,
+	{ rebuilt = false } = {}
+): ({ repo: string; number: number } & IssueLock) | undefined {
+	const owed = chain.unlocked?.[String(number)];
+	if (!owed) return undefined;
+	const records = Object.values(chain.movedOut).filter((m) => m.originalNumber === number);
+	if (records.some((m) => m.resolution === "in-holding")) return undefined;
+	const [record] = records;
+	const due = (at: number | undefined) => (at === undefined ? undefined : { repo: chain.oldName, number: at, reason: owed.reason });
+	// With no record it never left, and with `returned` it is back: both in the original, which a delete ends.
+	if (!record || record.resolution === "returned") return chain.delete.confirmed === null ? due(record ? owed.number : number) : undefined;
+	if (record.resolution === "transferred-back") return due(record.landedNumber);
+	return rebuilt ? due(record.landedNumber) : undefined;
+}
+
+/**
+ * The chain's debts with the numbers that returned issues landed on. Which of several is which can't be told, so
+ * they get numbers only when all are owed the same lock; `untold` names those that get none.
+ */
+export function landedDebts(
+	chain: ChainRecord,
+	originals: readonly number[],
+	numbers: readonly number[]
+): { chain: ChainRecord; untold: number[] } {
+	const owed = originals.filter((n) => chain.unlocked?.[String(n)] !== undefined);
+	if (owed.length === 0) return { chain, untold: [] };
+	const reasons = new Set(originals.map((n) => chain.unlocked?.[String(n)]?.reason));
+	if (originals.length !== numbers.length || reasons.size !== 1) return { chain, untold: owed };
+	const debts = { ...chain.unlocked };
+	const landed = [...numbers].sort((a, b) => a - b);
+	for (const [i, n] of [...originals].sort((a, b) => a - b).entries()) {
+		const debt = debts[String(n)];
+		const at = landed[i];
+		if (debt && at !== undefined) debts[String(n)] = { reason: debt.reason, number: at };
+	}
+	return { chain: { ...chain, unlocked: debts }, untold: [] };
+}
+
+/** The writes a session needs to unlock and lock again the issues the snapshot saw locked. */
+export function lockWrites(chain: ChainRecord | undefined): number {
+	return 2 * snapshotLocked(chain).length;
+}
+
+/** The numbers of the issues the snapshot saw locked. */
+function snapshotLocked(chain: ChainRecord | undefined): number[] {
+	return Object.entries(chain?.snapshot?.issueState ?? {}).flatMap(([number, seen]) => (seen.locked ? [Number(number)] : []));
+}
+
+/** Issue numbers as a list, in order. */
+export const issueList = (numbers: readonly number[]): string =>
+	[...numbers]
+		.sort((a, b) => a - b)
+		.map((n) => `#${n}`)
+		.join(", ");
+
+/** The numbers of the issues a delete's approval says are locked again. */
+const lockedAgain = (chain: ChainRecord | undefined): number[] => [
+	...new Set([...snapshotLocked(chain), ...Object.keys(chain?.unlocked ?? {}).map(Number)])
+];
+
+/** What a delete's approval says about locked issues. */
+function lockNotice(chain: ChainRecord): string[] {
+	const numbers = lockedAgain(chain);
+	if (numbers.length === 0) return [];
+	const one = numbers.length === 1;
+	return [
+		`Locked issue${one ? "" : "s"} ${issueList(numbers)} ${one ? "is unlocked for its move" : "are unlocked for their moves"} and locked again. The lock then shows the broker as its author and the new time.`
+	];
+}
+
 /** What root recorded about the chain's issues, one line each, with when. */
 export function rootRecords({ lost, confirmed }: Pick<ChainRecord, "lost" | "confirmed">): Array<{ at: string; line: string }> {
 	return [
@@ -196,7 +331,7 @@ export function uncheckedNote(unchecked: readonly string[]): string {
 
 /** The records a delete of the chain's repo is shown with; no other step shows them. */
 export function recordedForDelete(step: string, chain: ChainRecord | undefined): string[] {
-	return step === "delete" && chain ? rootRecords(chain).map((r) => r.line) : [];
+	return step === "delete" && chain ? [...rootRecords(chain).map((r) => r.line), ...lockNotice(chain)] : [];
 }
 
 /** A claim older than this is stale: its holder is dead. An in-flight call is bounded by the seam's request timeouts
@@ -348,6 +483,18 @@ export function remainingReservations(chain: ChainRecord | undefined, live?: { p
 	return n;
 }
 
+/** The notices a session may still have to make: the snapshot's pull requests without one, and GitHub's count while
+ * there is no snapshot. */
+export function noticesToMake(chain: ChainRecord | undefined, pullRequests: number | null | undefined): number {
+	if (!chain?.snapshot) return pullRequests ?? 0;
+	return Object.keys(chain.snapshot.pulls ?? {}).filter((number) => !chain.pulls?.[number]).length;
+}
+
+/** The writes a session plans: one for each operation, and one more for each notice, which is created and then closed. */
+export function plannedWrites(budgets: Record<string, number>, notices: number): number {
+	return Object.values(budgets).reduce((a, b) => a + b, 0) + Math.min(notices, budgets.placeholders ?? 0);
+}
+
 /**
  * The session length the budgets buy (design #291 §3, review 4):
  * `ceil((max(sum × pacingSeconds, sum ÷ share × 3600) + fixedWaits) × (1 + margin/100))`,
@@ -359,9 +506,12 @@ export function sessionLengthSeconds(
 	budgets: Record<string, number>,
 	remainingReservations: number,
 	share: number,
-	limits: ScrubLimits
+	limits: ScrubLimits,
+	notices = 0,
+	// Writes no budget counts.
+	unbudgeted = 0
 ): number {
-	const sum = Object.values(budgets).reduce((a, b) => a + b, 0);
+	const sum = plannedWrites(budgets, notices) + unbudgeted;
 	const pacingSeconds = sum * limits.pacingSeconds;
 	// A share of zero cannot happen (the cap and the live count are positive), but divide
 	// defensively: no cap constraint at all.
@@ -509,50 +659,58 @@ export const newPackagesText = (grown: readonly NewPackage[]): string =>
 		})
 		.join("; ");
 
-export const destructionGrown = (before: DestructionSet, after: DestructionSet): boolean =>
-	otherGrown(before, after) || newPackages(before.linked, after.linked).length > 0;
-
-/** Whether anything but the linked packages grew. */
-export function otherGrown(before: DestructionSet, after: DestructionSet): boolean {
+/** Which fields grew, and which the read left unknown now: those are not compared. */
+export function grownFields(before: DestructionSet, after: DestructionSet): { grew: string[]; unknown: string[] } {
+	const grew: string[] = [];
+	const unknown: string[] = [];
+	const count = (name: string, a: number | null, b: number | null): void => {
+		const answer = covers(a, b);
+		if (answer === "unread") unknown.push(name);
+		else if (answer === "no") grew.push(name);
+	};
 	for (const key of DESTRUCTION_COUNTS) {
-		// Shown only: growth in these two never fails a consume or a draw.
-		if (key === "stars" || key === "watchers") continue;
-		// The listed packages are compared one by one, by newPackages.
-		if (key === "packages" && after.linked) continue;
-		const a = before[key];
-		const b = after[key];
-		if (a === null || b === null) {
-			if (a !== b) return true;
-		} else if (b > a) return true;
+		// Stars and watchers are shown only. The listed packages are compared one by one.
+		if (key === "stars" || key === "watchers" || (key === "packages" && after.linked)) continue;
+		count(key, before[key], after[key]);
 	}
-	for (const key of DESTRUCTION_FLAGS) if (!before[key] && after[key]) return true;
-	for (const key of keysOf(before.secrets)) {
-		const a = before.secrets[key];
-		const b = after.secrets[key];
-		if (a === null || b === null) {
-			if (a !== b) return true;
-		} else if (b > a) return true;
-	}
+	if (newPackages(before.linked, after.linked).length > 0) grew.push("packages");
+	for (const key of DESTRUCTION_FLAGS) if (covers(before[key], after[key]) === "no") grew.push(key);
+	for (const key of keysOf(before.secrets)) count(`secrets.${key}`, before.secrets[key], after.secrets[key]);
 	// Environment secret identities are `<environment>/<name>`, and a secret name never
 	// holds a "/". A recorded entry without one is a bare name from state saved by an older
 	// version: it cannot be compared with the live entries, so it never passes as unchanged
 	// and the reservation must be made again.
-	if (before.identities?.secrets?.environment?.some((id) => !id.includes("/"))) return true;
+	if (before.identities?.secrets?.environment?.some((id) => !id.includes("/"))) grew.push("secrets.environment");
+	// A release can turn immutable under the same id. Unreadable stops are a failed read, not growth. A set
+	// saved without stops is compared without them: an update restarts the broker, which ends its codes.
+	const approved = before.stops?.immutable;
+	if (approved && after.stops && covers(approved, after.stops.immutable) === "no") grew.push("stops");
 	// The identity check (§3c): an entry holding an identity that wasn't recorded is
 	// growth, even at the same count. Stars and watchers have no identity list at all.
 	if (after.identities) {
 		const beforeIds = before.identities;
 		const live = after.identities;
 		const check = (beforeList: string[] | undefined, liveList: string[] | undefined): boolean =>
-			liveList !== undefined && liveList.some((id) => !(beforeList ?? []).includes(id));
-		if (check(beforeIds?.forks, live.forks)) return true;
-		if (check(beforeIds?.releases, live.releases)) return true;
-		if (check(beforeIds?.deployKeys, live.deployKeys)) return true;
-		if (check(beforeIds?.securityAdvisories, live.securityAdvisories)) return true;
+			liveList !== undefined && covers(beforeList ?? [], liveList) === "no";
+		if (check(beforeIds?.forks, live.forks)) grew.push("forks");
+		if (check(beforeIds?.releases, live.releases)) grew.push("releases");
+		if (check(beforeIds?.deployKeys, live.deployKeys)) grew.push("deployKeys");
+		if (check(beforeIds?.securityAdvisories, live.securityAdvisories)) grew.push("securityAdvisories");
 		for (const secretKey of ["repo", "environment", "dependabot", "codespaces"] as const)
-			if (check(beforeIds?.secrets?.[secretKey], live.secrets?.[secretKey])) return true;
+			if (check(beforeIds?.secrets?.[secretKey], live.secrets?.[secretKey])) grew.push(`secrets.${secretKey}`);
 	}
-	return false;
+	return { grew: [...new Set(grew)], unknown };
+}
+
+/** Whether anything grew, a field known before and unknown now included. */
+export function destructionGrown(before: DestructionSet, after: DestructionSet): boolean {
+	const { grew, unknown } = grownFields(before, after);
+	const known = (name: string): boolean => {
+		const [group, key] = name.split(".");
+		if (group === "secrets") return keysOf(before.secrets).some((k) => k === key && before.secrets[k] !== null);
+		return DESTRUCTION_COUNTS.some((k) => k === name && before[k] !== null);
+	};
+	return grew.length > 0 || unknown.some(known);
 }
 
 /**
@@ -572,17 +730,107 @@ export const PACKAGE_NAME_RE = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-
 /** Whether `name` is a package name reserve accepts: npm's grammar and length limit. */
 export const isPackageName = (name: string): boolean => name.length <= PACKAGE_NAME_MAX && PACKAGE_NAME_RE.test(name);
 
+/** What stood on an original number: an issue of this chain, a pull request of the snapshot's list, or neither (a
+ * deleted issue's number, and every other number when the snapshot has no list). */
+export function numberKind(chain: ChainRecord, original: number): "issue" | "pull" | "gap" {
+	if (Object.values(chain.movedOut).some((m) => m.originalNumber === original)) return "issue";
+	return chain.snapshot?.pulls?.[String(original)] !== undefined ? "pull" : "gap";
+}
+
+/** The highest number the walk has to fill. */
+export function walkBound(chain: ChainRecord): number {
+	return Math.max(chain.maxNumber, 0, ...Object.values(chain.movedOut).map((m) => m.originalNumber)) + chain.offset;
+}
+
+/** The pull requests whose notice is not closed yet, by original number. */
+export function openNotices(chain: ChainRecord): string[] {
+	return Object.entries(chain.pulls ?? {})
+		.filter(([, notice]) => !notice.closed && !notice.gone)
+		.map(([number]) => number);
+}
+
+/** The intent, when it is one that leaves an issue standing in for a number: a placeholder or a notice. */
+export function standIn(intent: string | undefined): "placeholder" | "pull" | undefined {
+	return intent === "placeholder" || intent === "pull" ? intent : undefined;
+}
+
+/** The chain with the issue that now holds `original`'s number: a notice is kept, a placeholder is deleted later. */
+export function recordStandIn(
+	chain: ChainRecord,
+	intent: "placeholder" | "pull",
+	original: number,
+	nodeId: string,
+	landed: number
+): ChainRecord {
+	if (intent === "placeholder") return { ...chain, placeholders: [...chain.placeholders, nodeId] };
+	return { ...chain, pulls: { ...chain.pulls, [String(original)]: { nodeId, number: landed, closed: false } } };
+}
+
+/** The chain with a newly taken snapshot. A pull request or issue opened since the open raises the highest number the
+ * walk has to fill, which is never lowered. */
+export function withSnapshot(chain: ChainRecord, snapshot: ChainSnapshot): ChainRecord {
+	const listed = [...Object.keys(snapshot.pulls ?? {}), ...Object.keys(snapshot.issueState)].map(Number);
+	return { ...chain, snapshot, maxNumber: listed.reduce((a, b) => (b > a ? b : a), chain.maxNumber) };
+}
+
+/** Why the delete can't go on with these pull requests: `count` is GitHub's, `live` the list read now. */
+export function pullListRefusal(chain: ChainRecord | undefined, count: number, live: Record<string, PullState>): string | undefined {
+	const numbers = Object.keys(live);
+	if (numbers.length < count)
+		return `the list of pull requests gave ${numbers.length} of the ${count} GitHub counts, so it can't be relied on`;
+	if (numbers.length === 0) return undefined;
+	const listed = chain?.snapshot?.pulls;
+	if (!listed) return "the snapshot has no list of the pull requests — take settings_snapshot again, then reserve again";
+	const unlisted = numbers.filter((n) => listed[n] === undefined);
+	if (unlisted.length === 0) return undefined;
+	return `the snapshot doesn't list pull request(s) ${unlisted.join(", ")} — take settings_snapshot again, then reserve again`;
+}
+
+/** The numbers of the open pull requests, in order. */
+export const openPulls = (live: Record<string, PullState>): number[] =>
+	Object.keys(live)
+		.filter((n) => live[n] === "open")
+		.map(Number)
+		.sort((a, b) => a - b);
+
+/** The delete's word about the pull requests, checked against GitHub's count. The file behind it can't be checked. */
+export function pullsWord(word: unknown, count: number, live: Record<string, PullState>): { refusal: string } | { pulls?: PullsWord } {
+	const saved = typeof word === "object" && word !== null && "saved" in word ? word.saved : undefined;
+	if (count === 0 && word === undefined) return {};
+	if (saved !== count)
+		return {
+			refusal: `"pulls" must be { saved: ${count} }: the repo has ${count} pull request(s) and their texts go with it. Save them first, then say how many`
+		};
+	const open = openPulls(live);
+	return count === 0 ? {} : { pulls: { saved: count, open } };
+}
+
+/** What the approval says about the pull requests, for a single delete and a batch item alike. */
+export function pullsLine(pulls: PullsWord | undefined): string {
+	if (!pulls) return "";
+	const line = ` Pull requests: ${pulls.saved} closed notice issue(s) will take their numbers, and their texts are not brought back. The agent says it saved all ${pulls.saved}; the broker can't check that.`;
+	if (pulls.open.length === 0) return line;
+	return `${line} Do first: pull request(s) ${pulls.open.join(", ")} still open — none can be merged after the delete, and an author would have to open a new one. Merge or close them first.`;
+}
+
+/** The notice's fixed title and text. Nothing of the pull request goes into it but its number and whether it was merged. */
+export function noticeText(original: number, state: PullState | undefined): { title: string; body: string } {
+	return {
+		title: `Pull request ${original} (text not brought back)`,
+		body: `This number belonged to a pull request${state === "merged" ? ", merged" : ""}. Its text was not brought back after a history cleanup.`
+	};
+}
+
 /**
  * Whether the walk is done (design #291 §4c, the walked definition): every number up to
  * the highest the chain must preserve is consumed, every moved-out node is transferred
- * back or rebuilt (pending or done), and no placeholder remains. Shared by the service's
+ * back or rebuilt (pending or done), no placeholder remains, and every notice is closed
+ * or gone. Shared by the service's
  * walk writes and the CLI's resume, which must reach walked the same way.
  */
 export function walkComplete(chain: ChainRecord): boolean {
-	const highestMovedOut = Math.max(0, ...Object.values(chain.movedOut).map((m) => m.originalNumber));
-	const bound = Math.max(chain.maxNumber, highestMovedOut) + chain.offset;
-	if (chain.nextNumber <= bound) return false;
-	if (chain.placeholders.length > 0) return false;
+	if (chain.nextNumber <= walkBound(chain)) return false;
+	if (chain.placeholders.length > 0 || openNotices(chain).length > 0) return false;
 	return Object.values(chain.movedOut).every((m) => m.resolution !== "in-holding");
 }
 
@@ -622,6 +870,8 @@ export function batchResultLines(args: {
 	/** scrub.batchGrantSeconds: the grant window the approved code buys. */
 	grantSeconds: number;
 	perItem: (index: number) => string;
+	/** Lines under a repo's own line. */
+	under?: (index: number) => string[];
 	/** Said once, after the repo lines. */
 	notes?: string[];
 }): string[] {
@@ -642,7 +892,7 @@ export function batchResultLines(args: {
 	];
 	if (args.step === "open") lines.push("point of no return: the first issue transfer out. Abort renumbers returned issues.");
 	if (args.step === "delete") lines.push("Each delete still runs only once that repo's scrub has reached moved-out with zero issues.");
-	args.items.forEach((item, i) => lines.push(`${i + 1}. ${item.name} (id ${item.id})${args.perItem(i)}`));
+	args.items.forEach((item, i) => lines.push(`${i + 1}. ${item.name} (id ${item.id})${args.perItem(i)}`, ...(args.under?.(i) ?? [])));
 	if (args.step === "delete") lines.push(ROOT_ONLY);
 	lines.push(...(args.notes ?? []));
 	lines.push(`END OF LIST (${n} repos)`);
@@ -763,8 +1013,9 @@ export function destructionSummary(set: DestructionSet, opts: { batch?: boolean 
 	for (const key of keysOf(set.secrets)) if (set.secrets[key] === null) unread.push(label(`secrets.${key}`));
 	const read = parts.length > 0 ? parts.join(", ") : "nothing counted";
 	const marked = unread.length > 0 ? ` Not yet read: ${unread.join(", ")}.` : "";
+	const tags = set.stops?.immutable ?? [];
 	const packages = set.linked ? ` ${packagesText(set.linked, opts)}` : "";
-	return `Lost if the repo is deleted: ${read}; ${flags}.${marked}${packages}`;
+	return `Lost if the repo is deleted: ${read}; ${flags}.${marked}${tags.length > 0 ? ` ${immutableTagsText(tags)}` : ""}${packages}`;
 }
 
 /** A name in quotes, with every control, line-separator and bidirectional character written as \uXXXX. */
@@ -813,14 +1064,70 @@ function waitingSentence(names: string[]): string {
 		: ` The new repo starts private. Environment(s) ${names.map(escapeText).join(", ")} get their protection back only once you make it public, and Actions stay off until then.`;
 }
 
+const NO_WAY_BACK = "no way back";
+
+/** What the repo being public costs `abort`: nothing for a private repo or none at the name, and `undefined`, not known,
+ * for a repo GitHub doesn't say is either. */
+function abortCost(identity: { private?: boolean; fork?: boolean } | undefined): string[] | undefined {
+	if (identity && identity.private === undefined) return undefined;
+	if (identity?.private !== false) return [];
+	return identity.fork ? [NO_WAY_BACK] : ["stars and watchers", "public forks", "by hand"];
+}
+
+/** What an approval's sentences are made of, as far as it was read: a part that wasn't is left out of the facts. */
+export type SaidInput = {
+	/** An open: the live repo, `undefined` when there is none at the name. `silent`: the text says nothing of `abort`. */
+	open?: { identity: { private?: boolean; fork?: boolean } | undefined; stands?: Stands | undefined; silent?: boolean };
+	delete?: {
+		npm: { attested: boolean; note?: string | undefined };
+		pulls: number[];
+		waits: string[] | undefined;
+		chain: ChainRecord | undefined;
+	};
+};
+
+/** The facts behind an approval's sentences, saved with it and worked out again when its code is about to count. */
+export function saidOf({ open, delete: del }: SaidInput): Partial<Said> {
+	const abort = open && !open.silent ? abortCost(open.identity) : undefined;
+	return {
+		...(abort ? { abort } : {}),
+		...(open?.stands ? { stands: open.stands } : {}),
+		...(del
+			? {
+					npm: [...(del.npm.attested ? ["attested"] : []), ...(del.npm.note ? [del.npm.note] : [])],
+					pulls: del.pulls,
+					...(del.waits ? { waits: del.waits } : {}),
+					locks: lockedAgain(del.chain)
+				}
+			: {})
+	};
+}
+
 /** What a public original means for `abort`, said only when GitHub says it is public. Every place that prints it has
  * the original: another repo at the name is refused before.
  */
 export function publicNote(identity: { private?: boolean; fork?: boolean } | undefined): string {
-	if (identity?.private !== false) return "";
-	return identity.fork
+	const cost = abortCost(identity) ?? [];
+	if (cost.length === 0) return "";
+	return cost.includes(NO_WAY_BACK)
 		? " This repo is a public fork, which can't be made private: once an issue is moved out, abort can't bring it back."
 		: " This repo is public: abort can bring issues back only after you make it private, which erases its stars and watchers and detaches its public forks.";
+}
+
+const BLOCKS = ["settled", "words", "lost", "byHand", "unknown"] as const;
+export type Blocks = Partial<Record<(typeof BLOCKS)[number], string[]>>;
+const BLOCK_CHARS = 40_000;
+
+/** The lines of each approval text's blocks, in their one order, each escaped. Past the limit for all of them
+ * together nothing is reserved: nothing is ever cut. */
+export function blockLines(blocks: Blocks[]): string[][] {
+	const lines = blocks.map((b) => BLOCKS.flatMap((name) => (b[name] ?? []).map(escapeText)));
+	const size = lines.flat().reduce((sum, line) => sum + line.length, 0);
+	if (size > BLOCK_CHARS)
+		throw new Error(
+			`The approval would need ${size.toLocaleString("en-US")} characters, and ${BLOCK_CHARS.toLocaleString("en-US")} is the most that stays readable. Nothing was reserved.`
+		);
+	return lines;
 }
 
 /** The reserve result (design #291 §3b, R1): the three first lines, then the detail. */
@@ -836,11 +1143,14 @@ export function reserveResult(input: {
 	/** scrub.batchGrantSeconds, for the batch grant window's honest rendering. */
 	grantSeconds?: number;
 	/** The environments of one repo, by its id, that will wait for the new repo to be public. */
-	waits?: (repoId: number) => string[];
+	waits?: (repoId: number) => string[] | undefined;
 	/** Each item's {@link recordedForDelete}, by index; a single delete's is the first. */
 	recorded?: string[][] | undefined;
+	/** Each item's further lines, by index; a single approval's are the first. */
+	blocks?: Blocks[] | undefined;
 }): { summary: string[]; detail: Record<string, unknown> } {
 	const { reservation, identity } = input;
+	const blocks = blockLines(input.blocks ?? []);
 	const detail: Record<string, unknown> = {
 		kind: reservation.kind,
 		reservation: { id: reservation.id, createdAt: reservation.createdAt, expiresAt: reservation.expiresAt },
@@ -866,7 +1176,7 @@ export function reserveResult(input: {
 					: "";
 			const lines = input.recorded?.[i] ?? [];
 			const waiting = reservation.step === "delete" ? waitingSentence(input.waits?.(item.id) ?? []) : "";
-			return ` — ${counts}${provenance}${waiting}${lines.length > 0 ? ` — recorded by root: ${lines.join("; ")}` : ""}`;
+			return ` — ${counts}${provenance}${pullsLine(item.pulls)}${waiting}${lines.length > 0 ? ` — recorded by root: ${lines.join("; ")}` : ""}`;
 		};
 		// One sentence for the whole list: the surer word only when every marked repo's flag said off.
 		const marked = items.flatMap((i) => i.destructionSet?.hidden?.discussions ?? []);
@@ -879,6 +1189,7 @@ export function reserveResult(input: {
 			expiresAt: reservation.expiresAt,
 			grantSeconds: input.grantSeconds ?? 0,
 			perItem,
+			under: (i) => blocks[i] ?? [],
 			notes: [
 				...(reservation.step === "delete" && marked.length > 0
 					? [discussionsLine(marked.every((m) => m === "off") ? "off" : "unknown")]
@@ -889,7 +1200,8 @@ export function reserveResult(input: {
 		detail.step = reservation.step;
 		detail.scrubId = reservation.scrubId;
 		// An npm_ack item's destruction set is an unread placeholder: it is not returned.
-		detail.items = reservation.step === "npm_ack" ? items.map(({ destructionSet: ___unread, ...rest }) => rest) : items;
+		const shown = items.map(({ said: ___said, ...rest }) => rest);
+		detail.items = reservation.step === "npm_ack" ? shown.map(({ destructionSet: ___unread, ...rest }) => rest) : shown;
 		return { summary, detail };
 	}
 	const kind = reservation.kind.toUpperCase();
@@ -906,8 +1218,14 @@ export function reserveResult(input: {
 		reservation.kind === "npm_ack"
 			? `npm packages acknowledged (${reservation.packages.length}): ${packageList(reservation.packages)}. `
 			: "";
+	// A further session of a repo still to be deleted isn't refused for stops it couldn't read.
+	const unchecked =
+		reservation.kind === "open" && reservation.continuation && reservation.destructionSet.gap && identity.id === reservation.repoId
+			? " Whether it is archived, its object format and its immutable releases couldn't be read now; the delete checks again."
+			: "";
 	const waiting = reservation.kind === "delete" ? waitingSentence(input.waits?.(identity.id) ?? []) : "";
-	const line2 = `${acked}${destructionSummary(reservation.destructionSet)}${openLine}${waiting}`;
+	const pulls = reservation.kind === "delete" ? pullsLine(reservation.pulls) : "";
+	const line2 = `${acked}${destructionSummary(reservation.destructionSet)}${unchecked}${openLine}${pulls}${waiting}`;
 	const line3 = `Give ONE code from the gh-broker SCRUB authenticator entry, only in reply to this call, before ${pacificStamp(reservation.expiresAt)}.`;
 	detail.repo = identity.fullName;
 	detail.repoId = identity.id;
@@ -935,12 +1253,21 @@ export function reserveResult(input: {
 		reservation.kind === "delete"
 			? [rootProvenance(reservation.npmProvenance, reservation.npm?.note), ROOT_ONLY, ...(off ? [discussionsLine(off)] : [])]
 			: [];
-	// A further session's text says where the scrub stands instead of what deleting the repo loses.
+	// A further session's text says where the scrub stands instead of what deleting the repo loses. What a delete it
+	// leads to has to accept, and what couldn't be looked at, are said all the same (#385).
+	const tags = reservation.destructionSet.stops?.immutable ?? [];
+	const stops = [
+		...(tags.length > 0 && identity.id === reservation.repoId ? [immutableTagsText(tags)] : []),
+		...(unchecked ? [unchecked.trim()] : [])
+	];
 	const summary = further
-		? [line1, further.matter, `${line3.slice(0, -1)}, and only after reading the lines below.`, ...further.rest]
+		? [line1, further.matter, `${line3.slice(0, -1)}, and only after reading the lines below.`, ...further.rest, ...stops]
 		: [line1, line2, line3];
 	// What root recorded comes last.
 	const first = input.recorded?.[0] ?? [];
 	const recorded = first.length > 0 ? [`Recorded by root in ${identity.fullName}:`, ...first] : [];
-	return { summary: [...summary, ...deletion, ...recorded], detail };
+	// Root's two delete lines go with what is lost, after what is settled and the words.
+	const own = blocks[0] ?? [];
+	const lead = (input.blocks?.[0]?.settled?.length ?? 0) + (input.blocks?.[0]?.words?.length ?? 0);
+	return { summary: [...summary, ...own.slice(0, lead), ...deletion, ...own.slice(lead), ...recorded], detail };
 }

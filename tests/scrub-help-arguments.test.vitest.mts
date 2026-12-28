@@ -82,7 +82,8 @@ const CASES: Record<string, Variant[]> = {
 		{
 			name: 'kind "delete"',
 			chain: "moved-out",
-			args: { kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: TOKEN }
+			args: { kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: TOKEN },
+			optional: { accept: ["release.tags"], pulls: { saved: 0 } }
 		},
 		{
 			name: 'kind "npm_ack"',
@@ -174,7 +175,7 @@ const CASES: Record<string, Variant[]> = {
 	comment_rebuild: [
 		{ name: "issue, comment, body, token", chain: "none", args: { issue_number: 1, comment: 5, body: "b", scrubToken: TOKEN } }
 	],
-	placeholder_create: [ONLY_TOKEN],
+	placeholder_create: [{ ...ONLY_TOKEN, optional: { kind: "pull" } }],
 	placeholder_delete: [{ name: "node and token", chain: "none", args: { node: "node-1", scrubToken: TOKEN } }],
 	holding_delete: [{ name: "node and token", chain: "none", args: { node: "node-1", scrubToken: TOKEN } }],
 	relink: [

@@ -50,12 +50,15 @@ import {
 	type PackageLook,
 	type PackagesReader
 } from "../core/verbs/scrub/destruction.ts";
-import { readSnapshot, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
+import { readSnapshot, issueRows, pullsIn, type PullState, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import type { LockReason } from "../core/verbs/scrub/lock-reason.ts";
+import { issueHistories, type IssueHistories } from "./history.ts";
+import { lockIn } from "./lock-read.ts";
 import { maxDiscussionNumber, maxIssueNumber } from "../core/verbs/scrub/max-number.ts";
 import { npmRegistryPath } from "../core/verbs/scrub/npm-path.ts";
-import type { DestructionSet } from "./types.ts";
+import type { IssueMarks } from "./marks.ts";
+import type { DestructionSet, IssueLock, ReadLock } from "./types.ts";
 import { errMessage, errStatus, isRecord, isRecordArray, secondOf } from "./narrow.ts";
 import { limited, limitedClient, OPERATION_LIMIT_MS } from "./request-limit.ts";
 
@@ -124,6 +127,8 @@ export interface ScrubGithub {
 	 * issues behind would destroy them), PRs excluded, and the lowest issue's number (a
 	 * transfer-out picks it). Throws on a failed or over-cap read. */
 	allIssues(fullName: string): Promise<{ count: number; lowest: number | undefined }>;
+	/** Every pull request's number and state. Throws rather than answer with part of the list. */
+	pullStates(fullName: string): Promise<Record<string, PullState>>;
 	/** Whether the repo has any PR, open or closed — 1 when it does, 0 when it does not
 	 * (the read stops at the first PR; design #291 §4c, PC's adoption: the emptiness is
 	 * zero issues AND PRs — the issues read deliberately skips PRs, which §5's zero-issue
@@ -132,7 +137,7 @@ export interface ScrubGithub {
 	/** An issue's node id, its repository's numeric database id and its creation time (the
 	 * adoption key). design #291 §4b: the broker reads the node and requires its repository
 	 * id = the old id. */
-	issueNode(fullName: string, issueNumber: number): Promise<{ nodeId: string; repoId: number; createdAt: string }>;
+	issueNode(fullName: string, issueNumber: number): Promise<{ nodeId: string; repoId: number; createdAt: string; lock?: ReadLock }>;
 	/** Transfer an issue to the holding repo (transfer-out always goes to holding) by the
 	 * issue's node id — the one the service already checked against the chain's old id —
 	 * via the GraphQL `transferIssue` mutation (there is no REST issue transfer); the
@@ -142,7 +147,11 @@ export interface ScrubGithub {
 	/** Where an issue node lives now: node(id) resolved, with the issue's number and its
 	 * repository's numeric database id. Undefined when the node does not resolve (GraphQL
 	 * errors or no data — the fallback search decides then). Network failures throw. */
-	issueNodeById(nodeId: string): Promise<{ nodeId: string; number: number; repoDatabaseId: number } | undefined>;
+	issueNodeById(nodeId: string): Promise<{ nodeId: string; number: number; repoDatabaseId: number; lock?: ReadLock } | undefined>;
+	/** The labels and milestone an issue carries, undefined when there is no such issue. Throws when they can't all be read. */
+	issueMarks(nodeId: string): Promise<IssueMarks | undefined>;
+	/** Each issue with its texts, the earlier ones too: title, text, comments and renames (#536). */
+	issueHistories(nodeIds: string[]): Promise<IssueHistories>;
 	/** An issue node with its place, its creation time and the source repository id of each transfer on its timeline
 	 * (null where GitHub hides it). Undefined as for `issueNodeById`; anything unsettled throws. */
 	issueOrigin(nodeId: string): Promise<IssueOrigin | undefined>;
@@ -174,7 +183,14 @@ export interface ScrubGithub {
 	holdingLabels(): Promise<unknown[]>;
 	holdingMilestones(): Promise<unknown[]>;
 	createHoldingLabel(label: { name: string; color?: string; description?: string }): Promise<void>;
-	createHoldingMilestone(milestone: { title: string; state?: "open" | "closed"; due_on?: string; description?: string }): Promise<void>;
+	/** With `change`, that milestone is given this title and due day instead: nothing is created. */
+	createHoldingMilestone(milestone: {
+		title: string;
+		state?: "open" | "closed";
+		due_on?: string;
+		description?: string;
+		change?: number;
+	}): Promise<void>;
 	/** The open, non-PR issue count on the holding repo. Throws on a failed request. */
 	holdingIssues(): Promise<number>;
 	holdingMarker(): Promise<{ sha: string; content: HoldingMarker } | undefined>;
@@ -518,6 +534,10 @@ export function scrubGithub(
 			const { owner, repo } = split(fullName);
 			return allIssuesOf(octokit(), owner, repo, signal());
 		},
+		pullStates: async (fullName) => {
+			const { owner, repo } = split(fullName);
+			return pullsIn((await issueRows(octokit(), owner, repo, signal())).rows);
+		},
 		pullCount: (fullName) => {
 			const { owner, repo } = split(fullName);
 			return pullCountOf(octokit(), owner, repo, signal());
@@ -528,6 +548,8 @@ export function scrubGithub(
 		},
 		transferIssueToHolding: (issueNodeId) => transferIssueOf(octokit(), issueNodeId, holding.owner, holding.repo, signal()),
 		issueNodeById: (nodeId) => issueNodeByIdOf(octokit(), nodeId, signal()),
+		issueMarks: (nodeId) => issueMarksOf(octokit(), nodeId, signal()),
+		issueHistories: (nodeIds) => issueHistories(octokit(), nodeIds, signal),
 		issueOrigin: (nodeId) => issueOriginOf(octokit(), nodeId, signal()),
 		issuesAt: (fullName, repoId, createdAt) => {
 			const { owner, repo } = split(fullName);
@@ -566,8 +588,19 @@ export function scrubGithub(
 				...label,
 				...withSignal(signal())
 			}).then(() => undefined),
-		createHoldingMilestone: (milestone) =>
-			req(octokit(), "POST /repos/{owner}/{repo}/milestones", {
+		createHoldingMilestone: async (milestone) => {
+			if (milestone.change !== undefined) {
+				await req(octokit(), "PATCH /repos/{owner}/{repo}/milestones/{milestone_number}", {
+					owner: holding.owner,
+					repo: holding.repo,
+					milestone_number: milestone.change,
+					title: milestone.title,
+					...(milestone.due_on ? { due_on: milestone.due_on } : {}),
+					...withSignal(signal())
+				});
+				return;
+			}
+			await req(octokit(), "POST /repos/{owner}/{repo}/milestones", {
 				owner: holding.owner,
 				repo: holding.repo,
 				title: milestone.title,
@@ -575,7 +608,8 @@ export function scrubGithub(
 				...(milestone.due_on ? { due_on: milestone.due_on } : {}),
 				...(milestone.description ? { description: milestone.description } : {}),
 				...withSignal(signal())
-			}).then(() => undefined),
+			});
+		},
 		holdingIssues: () => holdingIssueCount(octokit(), holding.owner, holding.repo, signal()),
 		holdingMarker: () => readHoldingMarker(octokit(), holding.owner, holding.repo, signal()),
 		writeHoldingMarker: (content, sha) => writeHoldingMarker(octokit(), holding.owner, holding.repo, content, sha, signal()),
@@ -1249,10 +1283,10 @@ async function issueNodeOf(
 	repo: string,
 	issueNumber: number,
 	signal: { signal: AbortSignal } | undefined
-): Promise<{ nodeId: string; repoId: number; createdAt: string }> {
+): Promise<{ nodeId: string; repoId: number; createdAt: string; lock?: IssueLock }> {
 	const envelope = await gql(
 		octokit,
-		`query($owner:String!$repo:String!$number:Int!){repository(owner:$owner name:$repo){databaseId issue(number:$number){id createdAt}}}`,
+		`query($owner:String!$repo:String!$number:Int!){repository(owner:$owner name:$repo){databaseId issue(number:$number){id createdAt locked activeLockReason}}}`,
 		{ owner, repo, number: issueNumber },
 		signal
 	);
@@ -1265,7 +1299,7 @@ async function issueNodeOf(
 	const nodeId = gqlString(issue, "id", "repository.issue");
 	const repoId = gqlNumber(repository, "databaseId", "repository");
 	const createdAt = gqlString(issue, "createdAt", "repository.issue");
-	return { nodeId, repoId, createdAt };
+	return { nodeId, repoId, createdAt, ...lockIn(issue) };
 }
 
 /** The issue transfer: the GraphQL `transferIssue` mutation (there is no REST issue
@@ -1358,7 +1392,9 @@ async function readIssueNode<T>(
 					`the node read gave an unsettled outcome (outcome unknown: ${nodeErrors.map((e) => String(e.message ?? e.type)).join("; ")})`
 				),
 				{
-					outcomeUnknown: true
+					outcomeUnknown: true,
+					// GraphQL answers a used-up limit with status 200; `abort` stops on it.
+					rateLimited: nodeErrors.some((e) => e.type === "RATE_LIMITED")
 				}
 			);
 		return undefined; // there is no such node
@@ -1399,7 +1435,38 @@ function originsOf(node: Record<string, unknown>): Array<number | null> {
 }
 
 const issueNodeByIdOf = (octokit: Octokit, nodeId: string, signal: { signal: AbortSignal } | undefined) =>
-	readIssueNode(octokit, `query($id:ID!){node(id:$id){... on Issue{id number repository{databaseId}}}}`, nodeId, placeOf, signal);
+	readIssueNode(
+		octokit,
+		`query($id:ID!){node(id:$id){... on Issue{id number repository{databaseId} locked activeLockReason}}}`,
+		nodeId,
+		(node) => ({ ...placeOf(node), ...lockIn(node) }),
+		signal
+	);
+
+function issueMarksOf(octokit: Octokit, nodeId: string, signal: { signal: AbortSignal } | undefined): Promise<IssueMarks | undefined> {
+	return readIssueNode(
+		octokit,
+		`query($id:ID!){node(id:$id){... on Issue{labels(first:100){totalCount nodes{name}} milestone{title dueOn}}}}`,
+		nodeId,
+		(node): IssueMarks => {
+			const list = gqlObject(gqlOptional(node, "labels"), "node.labels");
+			const labels = gqlArray(list, "nodes", "node.labels").map((label) =>
+				gqlString(gqlObject(label, "node.labels.nodes"), "name", "node.labels.nodes")
+			);
+			if (labels.length !== gqlNumber(list, "totalCount", "node.labels"))
+				throw new GraphqlReadError("an issue has more labels than were read");
+			const raw = gqlOptional(node, "milestone");
+			if (raw === null) return { labels, milestone: null };
+			const milestone = gqlObject(raw, "node.milestone");
+			const due = gqlOptional(milestone, "dueOn");
+			return {
+				labels,
+				milestone: { title: gqlString(milestone, "title", "node.milestone"), due_on: typeof due === "string" ? due : null }
+			};
+		},
+		signal
+	);
+}
 
 const issueOriginOf = (octokit: Octokit, nodeId: string, signal: { signal: AbortSignal } | undefined) =>
 	readIssueNode(

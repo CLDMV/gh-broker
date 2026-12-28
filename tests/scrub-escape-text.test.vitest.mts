@@ -107,7 +107,7 @@ describe("a manual.md entry is one line", () => {
 			]),
 			{
 				setSelectedActions: vi.fn(async () => {
-					throw Object.assign(new Error(FORGED), { status: 422 });
+					throw Object.assign(new Error(FORGED), { status: 422, response: { status: 422 } });
 				})
 			}
 		);

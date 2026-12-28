@@ -71,7 +71,8 @@ function root(over: Partial<ChainRecord>) {
 		rename: (from: string, to: string) => renameSync(from, to),
 		audit: () => {},
 		holdingRepoId: async () => 22,
-		issueNodeById: async () => undefined
+		issueNodeById: async () => undefined,
+		issuesAt: async () => []
 	};
 	const config = { otp: { statePath: join(h.dir, "otp.json") } } as never;
 	const retire = (...args: string[]) => scrubCommand("retire", [REPO, ...args], config, deps as never);

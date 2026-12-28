@@ -26,6 +26,8 @@ import { couldBeFrom, sourcePlace, theTransferred, type ListedIssue, type ScrubG
 import { errMessage } from "./narrow.ts";
 import {
 	issuesInHolding,
+	issueList,
+	landedDebts,
 	mayBeOf,
 	heldAt,
 	pendingAt,
@@ -401,6 +403,14 @@ export interface Looked<M> {
 	unasked?: boolean;
 }
 
+/** A caller's bounds on a look at many moves. */
+export interface LookLimit {
+	/** Asked before each move is read; no more are read once it says yes. */
+	full: () => boolean;
+	/** Why a lost group isn't looked up, said after its name; undefined when it is. */
+	unlooked: () => string | undefined;
+}
+
 /**
  * The one loop over several moves: each by its id first, in the order given, then those no read found, a move
  * back with the others of its second. It reads no further than the caller takes from it. `others` are moves
@@ -409,7 +419,8 @@ export interface Looked<M> {
 export async function* lookEach<M extends Omit<OpenMove, "at">>(
 	ctx: LookContext,
 	moves: readonly M[],
-	others: readonly M[] = []
+	others: readonly M[] = [],
+	limit?: LookLimit
 ): AsyncGenerator<Looked<M>> {
 	const found: Arrival[] = [];
 	const lost: M[] = [];
@@ -430,6 +441,7 @@ export async function* lookEach<M extends Omit<OpenMove, "at">>(
 		return seen;
 	};
 	for (const move of moves) {
+		if (limit?.full()) break;
 		const seen = await read(move);
 		if (seen) yield { moves: [move], seen };
 	}
@@ -459,7 +471,14 @@ export async function* lookEach<M extends Omit<OpenMove, "at">>(
 				lost: true
 			};
 		else if (unread !== undefined) yield { moves: group, seen: { is: "unreachable", error: unread }, lost: true, unasked: true };
-		else yield { moves: group, seen: await lookListed(ctx, createdAt, lostBack), lost: true };
+		else {
+			const unlooked = limit?.unlooked();
+			const seen: Seen =
+				unlooked === undefined
+					? await lookListed(ctx, createdAt, lostBack)
+					: { is: "unknown", apart: true, why: `${notFound(named)}${unlooked}` };
+			yield { moves: group, seen, lost: true };
+		}
 	}
 }
 
@@ -559,7 +578,7 @@ export interface MoveHost {
 
 /** What it takes to send a move on. */
 export interface MoveSender extends Pick<Sending, "sleep" | "refused" | "stops"> {
-	request: (move: OpenMove) => Request;
+	requestOf: (move: OpenMove) => Request;
 	again: (move: OpenMove) => Promise<boolean>;
 }
 
@@ -610,7 +629,7 @@ export async function settleMoves(
 	const outcome = await confirmMove({
 		open: true,
 		seen,
-		request: sender.request(move),
+		request: sender.requestOf(move),
 		look: () => lookAt(host.context(), move, openMoves(host.context().chain, now)),
 		again: () => sender.again(move),
 		sleep: sender.sleep,
@@ -761,12 +780,21 @@ export function recordArrival(chain: ChainRecord, arrival: Arrival, { at, end = 
 			...landedAs(only)
 		};
 	const ends = end && !Object.values(movedOut).some((m) => m.resolution === "in-holding");
-	const back = { ...without, movedOut, claim, retry };
+	const debts = landedDebts(
+		without,
+		entries.map(([, r]) => r.originalNumber),
+		arrival.nodes.map((n) => n.number)
+	);
+	const untold =
+		debts.untold.length === 0
+			? ""
+			: `. The broker had unlocked ${issueList(debts.untold)} and can't tell which number that is now: lock by hand`;
+	const back = { ...debts.chain, movedOut, claim, retry };
 	return {
 		chain: ends ? endChainAt(back, "aborted", at) : back,
 		line:
-			arrival.nodes.length === 1
+			(arrival.nodes.length === 1
 				? `issue ${was} returned as ${now} (references to ${was} break)`
-				: `issues back: ${was}, now among ${now}; which is which can't be told (references to ${was} break)`
+				: `issues back: ${was}, now among ${now}; which is which can't be told (references to ${was} break)`) + untold
 	};
 }

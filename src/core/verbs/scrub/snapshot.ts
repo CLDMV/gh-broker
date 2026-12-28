@@ -46,6 +46,33 @@ import {
 } from "./rest.ts";
 import { isLockReason, type LockReason } from "./lock-reason.ts";
 
+/** A pull request as the list of them holds it: its number's state, nothing of its text. */
+export type PullState = "open" | "closed" | "merged";
+
+/** A pull request's state from GitHub's `state` and `merged_at`. */
+export function pullState(state: unknown, mergedAt: unknown): PullState {
+	if (typeof mergedAt === "string") return "merged";
+	return state === "open" ? "open" : "closed";
+}
+
+/** The pull requests among the issues list's rows, by number. A row is one only when `pull_request` is an object. */
+export function pullsIn(rows: Array<Record<string, unknown>>): Record<string, PullState> {
+	const pulls: Record<string, PullState> = {};
+	for (const row of rows) if (isRecord(row.pull_request)) pulls[String(row.number)] = pullState(row.state, row.pull_request.merged_at);
+	return pulls;
+}
+
+/** Every issue of the repo, pull requests among them: the one list both are read from. */
+export function issueRows(octokit: Octokit, owner: string, repo: string, signal: { signal?: AbortSignal } | undefined) {
+	return listOf(
+		octokit,
+		"GET /repos/{owner}/{repo}/issues",
+		{ owner, repo, state: "all" },
+		{ id: (row) => (typeof row.number === "number" ? row.number : undefined), pages: Number.POSITIVE_INFINITY },
+		{ ...signal }
+	);
+}
+
 export interface SnapshotRead {
 	kinds: {
 		meta: unknown;
@@ -64,6 +91,8 @@ export interface SnapshotRead {
 	};
 	/** Per-issue lock and pin state, by number. */
 	issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: LockReason | null }>;
+	/** Every pull request by number. */
+	pulls?: Record<string, PullState>;
 	/** The org secrets and variables whose selected-repos list held the repo. */
 	orgSecretAccess: { actions: string[]; dependabot: string[]; variables: string[] };
 }
@@ -329,15 +358,7 @@ export async function readSnapshot(
 	// Per-issue lock and pin state, over every issue (state=all — they share the sequence).
 	// The walk is UNBOUNDED: a cap here would throw after the code is spent, making a large
 	// repo unscrubbable — the reserve is where a size refusal belongs, not here.
-	const issueList = opts.light
-		? { rows: [], ids: [] }
-		: await listOf(
-				octokit,
-				"GET /repos/{owner}/{repo}/issues",
-				{ owner, repo, state: "all" },
-				{ id: (row) => (typeof row.number === "number" ? row.number : undefined), pages: Number.POSITIVE_INFINITY },
-				opts
-			);
+	const issueList = opts.light ? { rows: [], ids: [] } : await issueRows(octokit, owner, repo, opts);
 	const pinned = new Set<number>();
 	// A failed pin query is a FAILED READ (an all-unpinned snapshot would silently lose the
 	// pins) — repositoryQuery's undefined propagates as a throw here.
@@ -495,6 +516,7 @@ export async function readSnapshot(
 			actions
 		},
 		issueState,
+		...(opts.light ? {} : { pulls: pullsIn(issueList.rows) }),
 		orgSecretAccess
 	};
 }

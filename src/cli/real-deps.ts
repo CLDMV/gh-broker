@@ -312,7 +312,7 @@ export function realDeps(): CliDeps {
 		issueAt: async (fullName, number) => (await scrubGithubForRoot()).issueAt(fullName, number),
 		holdingIssuesAt: async (repoId, createdAt) => (await scrubGithubForRoot()).issuesAt(holdingRepo(), repoId, createdAt),
 		ownerListHas: async (fullName, id, ownerType) =>
-			(await import("../scrub/service.ts")).walkTwice(await scrubGithubForRoot(), fullName.split("/")[0]!, id, ownerType),
+			(await import("../scrub/reads.ts")).walkTwice(await scrubGithubForRoot(), fullName.split("/")[0]!, id, ownerType),
 		actionsEnabled: async (fullName) => (await scrubGithubForRoot()).actionsEnabled(fullName),
 		storeSeed: (cfg, name, seed) => {
 			const secrets = cfg.secrets?.path || process.env.GH_BROKER_SECRETS || join(configDir(), "secrets.json");

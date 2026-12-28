@@ -59,6 +59,7 @@ const READ_SET = (over: Record<string, unknown> = {}) => ({
 	secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
 	deployKeys: 0,
 	stars: 2,
+	stops: { archived: false, format: "sha1", immutable: [] },
 	watchers: 2,
 	...over
 });
@@ -204,6 +205,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		),
 		issueNodeById: vi.fn(async () => undefined),
 		issueOrigin: vi.fn(async (nodeId: string) => ({ nodeId, number: 4, repoDatabaseId: 11, createdAt: "2026-11-01T10:00:00Z", from: [] })),
+		issueMarks: vi.fn(async () => ({ labels: [], milestone: null })),
 		findTransferredIssue: vi.fn(async () => undefined),
 		maxIssueNumber: vi.fn(async () => 7),
 		destructionSet: vi.fn(async () => READ_SET()),

@@ -389,7 +389,7 @@ describe("the actions over an open move", () => {
 			NEW_ID
 		);
 		await run("issue_transfer_back", { originalNumber: 4 });
-		expect(calls).toEqual(["look", "send"]);
+		expect(calls).toEqual(["look", "look", "send"]);
 	});
 
 	it("a move back that arrives under a new id is found by the next call, not taken for a foreign issue", async () => {

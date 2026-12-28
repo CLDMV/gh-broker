@@ -60,6 +60,7 @@ const READ_SET = () => ({
 	secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
 	deployKeys: 0,
 	stars: 2,
+	stops: { archived: false, format: "sha1", immutable: [] },
 	watchers: 2
 });
 
@@ -252,6 +253,7 @@ function harness(seed: ScrubState) {
 		pullCount: vi.fn(async () => 0),
 		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11, createdAt: iso(T0) })),
 		issueNodeById: vi.fn(async (node: string) => ({ nodeId: node, number: 1, repoDatabaseId: node.startsWith("ph-") ? 42 : 2 })),
+		issueMarks: vi.fn(async () => ({ labels: [], milestone: null })),
 		transferIssueToHolding: vi.fn(async () => ({ nodeId: "n", number: 1 })),
 		transferNode: vi.fn(async () => ({ number: 1, fullName: REPO })),
 		findTransferredIssue: vi.fn(async () => ({ nodeId: "node-3", number: 1 })),
@@ -858,10 +860,10 @@ const MOVED: Record<string, Moved> = {
 	settings_snapshot: "never",
 	holding_labels: "keeps",
 	issue_transfer_out: { from: "transferIssueToHolding#1" },
-	abort: { from: "identity#2" },
+	abort: { from: "issueNodeById#1" },
 	repo_create: "create",
 	settings_restore: { from: "labels#1" },
-	issue_transfer_back: { from: "identity#2" },
+	issue_transfer_back: { from: "issueNodeById#2" },
 	issue_rebuild: { from: "createIssue#1" },
 	comment_rebuild: "keeps",
 	placeholder_create: { from: "createIssue#1" },
