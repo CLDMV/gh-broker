@@ -303,7 +303,7 @@ describe("a further session and unknown packages (#390)", () => {
 		});
 		(h.github.identity as Mock).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
 		(h.github.destructionSet as Mock).mockResolvedValue(unread);
-		await h.call(reserveOpen);
+		await expect(h.call(reserveOpen)).resolves.toBeDefined();
 		expect(h.readState().reservation).not.toBeNull();
 	});
 
