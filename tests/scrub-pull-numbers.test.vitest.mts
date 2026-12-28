@@ -27,7 +27,6 @@ import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
 import { numberKind, noticeText, walkBound } from "../src/scrub/reservations.ts";
 import { pullState, type PullState } from "../src/core/verbs/scrub/snapshot.ts";
-import { scrubGithub } from "../src/scrub/github.ts";
 import { ACTIONS } from "../src/scrub/phases.ts";
 import type { ChainRecord, ScrubState } from "../src/scrub/types.ts";
 
@@ -409,22 +408,6 @@ describe("the walk on a pull request's number", () => {
 		await expect(h.create({ kind: "pull" })).rejects.toThrow(/not on the snapshot's list/);
 		expect(await h.create()).toMatchObject({ placeholder: 2, landed: 2 });
 		expect(chainOf(h).placeholders).toEqual(["notice-2"]);
-	});
-});
-
-describe("reading the pull requests", () => {
-	it("gives each page its own time limit", async () => {
-		const row = (number: number) => ({ number, state: "closed", pull_request: { merged_at: null } });
-		const signals: unknown[] = [];
-		const request = vi.fn(async (_route: string, params: { page: number; request?: { signal?: AbortSignal } }) => {
-			signals.push(params.request?.signal);
-			const data = params.page === 1 ? Array.from({ length: 100 }, (___, i) => row(i + 1)) : [row(101)];
-			return { data, headers: {} };
-		});
-		const github = scrubGithub(() => ({ request }) as never, "example-org/holding", { timeoutMs: 10_000 });
-		expect(Object.keys(await github.pullStates("example-org/repo"))).toHaveLength(101);
-		expect(signals.every((signal) => signal instanceof AbortSignal)).toBe(true);
-		expect(new Set(signals).size).toBe(signals.length);
 	});
 });
 

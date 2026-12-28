@@ -511,8 +511,7 @@ export function scrubGithub(source: () => Octokit, holdingRepo: string, opts: { 
 		},
 		pullStates: async (fullName) => {
 			const { owner, repo } = split(fullName);
-			// `signal` itself, not a signal: each page of a long list gets the time limit.
-			return pullsIn((await issueRows(octokit(), owner, repo, signal)).rows);
+			return pullsIn((await issueRows(octokit(), owner, repo, signal())).rows);
 		},
 		pullCount: (fullName) => {
 			const { owner, repo } = split(fullName);

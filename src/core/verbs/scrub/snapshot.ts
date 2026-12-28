@@ -42,11 +42,11 @@ import {
 	walkList,
 	withSignal,
 	type Endpoints,
-	type ListSpec,
-	type ReadSignal
+	type ListSpec
 } from "./rest.ts";
 import { isLockReason, type LockReason } from "./lock-reason.ts";
 
+/** A pull request as the list of them holds it: its number's state, nothing of its text. */
 export type PullState = "open" | "closed" | "merged";
 
 /** A pull request's state from GitHub's `state` and `merged_at`. */
@@ -63,13 +63,13 @@ export function pullsIn(rows: Array<Record<string, unknown>>): Record<string, Pu
 }
 
 /** Every issue of the repo, pull requests among them: the one list both are read from. */
-export function issueRows(octokit: Octokit, owner: string, repo: string, signal: ReadSignal) {
+export function issueRows(octokit: Octokit, owner: string, repo: string, signal: { signal?: AbortSignal } | undefined) {
 	return listOf(
 		octokit,
 		"GET /repos/{owner}/{repo}/issues",
 		{ owner, repo, state: "all" },
 		{ id: (row) => (typeof row.number === "number" ? row.number : undefined), pages: Number.POSITIVE_INFINITY },
-		signal
+		{ ...signal }
 	);
 }
 
@@ -111,7 +111,7 @@ async function listOf<R extends keyof Endpoints>(
 	route: R,
 	params: Endpoints[R]["parameters"],
 	list: ListSpec,
-	opts: ReadSignal
+	opts: { signal?: AbortSignal }
 ): Promise<{ rows: Array<Record<string, unknown>>; ids: string[] }> {
 	const read = await readList(octokit, route, params, list, opts);
 	if (!read.known) throw new Error(`${String(route)} ${read.why}`);
