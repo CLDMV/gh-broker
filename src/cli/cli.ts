@@ -73,6 +73,8 @@ Commands:
                              print the chain's settings snapshot, variable values and webhook URLs included
   scrub batch-revoke <grantId>
                              end one batch grant
+  scrub switch-done <repo> <name>
+                             tick off a setting that was put back by hand
   scrub status [<chain>]     where every agent's scrubs stand, and the next command of what is stuck (reads only)
   scrub hand-over <scrub id or repo> --agent <user> --key <sha256>
                              give a scrub to another agent user and another key (only the key's hash is passed)
@@ -93,6 +95,7 @@ const COMMANDS: Record<string, string[]> = {
 		"show-archive",
 		"show-snapshot",
 		"batch-revoke",
+		"switch-done",
 		"hand-over",
 		"status",
 		"renew"

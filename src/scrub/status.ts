@@ -23,6 +23,7 @@ import { standing } from "./search.ts";
 // The service imports this file too: every one of these is a function, used only when called.
 import { requireReadableKinds, restoreCompleteOf } from "./service.ts";
 import { givenUpForPrivate } from "./settle.ts";
+import { hiddenValues, putBack, putText } from "./switches.ts";
 import type { BatchGrantItem, ChainRecord, HaltRecord, ScrubState } from "./types.ts";
 
 /** A chain's report of what its search says, where it has a list. */
@@ -101,6 +102,11 @@ export function rootShown(chain: ChainRecord): { root?: { records: string[] } } 
 	return records.length > 0 ? { root: { records } } : {};
 }
 
+function putBackShown(statePath: string, scrubId: string, chain: ChainRecord): { putBack?: string[] } {
+	const lines = putBack(chain, hiddenValues(statePath, scrubId, chain));
+	return lines.length > 0 ? { putBack: putText(lines) } : {};
+}
+
 /** The pending reservation's user-facing part for one chain, or null. Never the connection id. */
 function pendingForChain(state: ScrubState, scrubId: string, chain: ChainRecord): Record<string, unknown> | null {
 	const r = state.reservation;
@@ -113,7 +119,7 @@ function pendingForChain(state: ScrubState, scrubId: string, chain: ChainRecord)
 }
 
 /** What `session_status` shows one agent (design #291 §3), and root's `scrub status` shows for each: no connection id anywhere. */
-export function sessionView(state: ScrubState, user: string, now: number) {
+export function sessionView(state: ScrubState, user: string, now: number, statePath: string) {
 	const chains = [];
 	for (const scrub of Object.values(state.scrubs)) {
 		for (const chain of scrub.chains) {
@@ -145,6 +151,7 @@ export function sessionView(state: ScrubState, user: string, now: number) {
 					? { workflow: chain.onboarding.workflow, runId: chain.onboarding.runId, bound: chain.onboarding.bound }
 					: null,
 				pendingReservation: pendingForChain(state, scrub.scrubId, chain),
+				...putBackShown(statePath, scrub.scrubId, chain),
 				...chainOutcomes(chain),
 				...searchShown(chain)
 			});

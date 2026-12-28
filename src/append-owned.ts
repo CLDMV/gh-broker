@@ -78,6 +78,11 @@ export function appendFileOwned(
 	}
 }
 
+/** A queued line as manual.md gets it, and as a log may have it. */
+export const manualText = ({ line, value }: { line: string; value?: string }): string => (value === undefined ? line : `${line} ${value}`);
+export const manualLogged = ({ line, value }: { line: string; value?: string }): string =>
+	value === undefined ? line : `${line} (value not logged)`;
+
 /** One entry of manual.md: the line, escaped so that it stays one line. */
 export function manualEntry(line: string): string {
 	return `- ${escapeText(line)}\n`;

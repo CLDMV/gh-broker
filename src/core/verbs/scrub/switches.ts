@@ -31,8 +31,9 @@ export interface Switch {
 	page: "settings" | "releases";
 	/** Where on that page. */
 	where: string;
-	/** Which repos have it, where not all do: asked unless the repo is known to be another. */
-	only?: ReadonlyArray<"public" | "organization" | "released">;
+	/** Which repos have it, where not all do: asked unless the repo is known to be another. Public-only ones are
+	 * marked in the inventory. */
+	only?: ReadonlyArray<"organization" | "released">;
 	/** Goes up when the question or a new repo's value changes, and the owner is asked again. */
 	version: number;
 }
@@ -58,14 +59,14 @@ export const SWITCHES: readonly Switch[] = [
 	one("pushes", "repo.push-limit", "General, Pushes",
 		'Under "Pushes", is there a limit on how many branches and tags one push may change? A new repo has none.'),
 	one("archive", "repo.archive-program", "Features",
-		'Is "Preserve this repository" switched off? A new public repo has it on.', { only: ["public"] }),
+		'Is "Preserve this repository" switched off? A new public repo has it on.'),
 	one("prebuilds", "repo.prebuilds", "menu: Codespaces",
 		'Under "Codespaces", is a prebuild set up? A new repo has none.'),
 	one("reviews", "repo.pull-approvers", "menu: Moderation options, Code review limits",
 		'Is "Limit to users explicitly granted read or higher access" on (under "Code review limits")? A new repo has it off (not there: no).'),
 	one("reports", "repo.reported-content", "menu: Moderation options, Reported content",
 		'Is "Reported content" set to anything other than "Prior contributors and collaborators"? A new repo has that one.',
-		{ only: ["public", "organization"] }),
+		{ only: ["organization"] }),
 	one("dependabot", "repo.dependabot-rules", "menu: Advanced Security, Dependabot rules",
 		'Under "Dependabot rules", does the repo have a rule of its own? A new repo has none.'),
 	one("submission", "repo.dependency-submission", "menu: Advanced Security, Dependency graph",
@@ -101,11 +102,6 @@ export interface AskedRepo {
 	ownerType?: "User" | "Organization";
 	releases?: number | null;
 }
-
-export const switchesFor = (repo: AskedRepo): Switch[] => {
-	const lacks = { public: repo.private === true, organization: repo.ownerType === "User", released: repo.releases === 0 };
-	return SWITCHES.filter((s) => !s.only?.some((kind) => lacks[kind]));
-};
 
 export const entriesOf = (names: readonly string[]): string[] => SWITCHES.filter((s) => names.includes(s.name)).map((s) => s.entry);
 

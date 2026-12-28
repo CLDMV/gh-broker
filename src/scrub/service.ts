@@ -157,14 +157,22 @@ import { answerStatus } from "../core/verbs/scrub/rest.ts";
 import { answersArg, entriesOf, switchFault, type Answers, type AskedRepo } from "../core/verbs/scrub/switches.ts";
 import {
 	keptChain,
+	hiddenValues,
 	keptOwners,
+	listedNames,
+	putBack,
+	putText,
 	resolveSwitches,
 	SWITCH_TITLE,
 	switchBlock,
 	switchClash,
 	switchLines,
 	switchNote,
-	toldNames
+	tickSwitch,
+	toldNames,
+	type About,
+	type ChainSwitches,
+	type SwitchAnswers
 } from "./switches.ts";
 import { batchList, comesBack, handLines, listBlocks, type Sources } from "./inventory.ts";
 import { actionsOnRefusal, unreadWhy, waived, waiveRefusal, waiveWords, type RepoPrivacy } from "./settle.ts";
@@ -1214,7 +1222,7 @@ export class ScrubService implements ScrubVerbs {
 			case "session_status": {
 				const marker = this.markers.status();
 				const state = this.mustRead();
-				const view = sessionView(state, caller.user, this.effectiveNow(state));
+				const view = sessionView(state, caller.user, this.effectiveNow(state), this.store.path);
 				const tokens = this.tokenEnds?.report(this.now()) ?? [];
 				return { result: { ...view, ...(marker ? { marker } : {}), ...(tokens.length > 0 ? { tokens } : {}) }, audit: { action } };
 			}
@@ -1268,6 +1276,8 @@ export class ScrubService implements ScrubVerbs {
 				return this.guarded(action, caller, () => this.issueEdit(rawArgs, caller));
 			case "issue_search":
 				return this.guarded(action, caller, () => this.issueSearch(rawArgs, caller));
+			case "switch_done":
+				return this.switchDone(rawArgs, caller);
 			case "lock_release":
 				return this.lockRelease(rawArgs);
 			case "settings_diff":
@@ -2102,6 +2112,12 @@ export class ScrubService implements ScrubVerbs {
 		return this.findChains(state, fullName, repoId).some((f) => f.scrubId === scrubId && f.chain.delete.confirmed !== null);
 	}
 
+	/** An approval marks a value that holds a word of the list, and shows it all the same. */
+	private withListed(scrubId: string, chain: ChainRecord | undefined, about: About): About {
+		const listed = chain && listedNames(this.store.path, scrubId, chain, about.answers.used);
+		return listed ? { ...about, listed } : about;
+	}
+
 	/** A destruction set with an unknown field is never reserved: the user's code acknowledges
 	 * what the broker read, and every later use of the code would be refused for it. */
 	private refuseUnknownDestruction(set: DestructionSet, prefix: string, context: { scrub: ScrubAudit }): void {
@@ -2146,6 +2162,7 @@ export class ScrubService implements ScrubVerbs {
 				scrub: { action: "reserve" }
 			});
 		const accepted = acceptsTags(rawArgs.accept);
+		const given = givenSwitches(rawArgs.switches, "");
 		const github = this.github;
 		const fullName = `${owner}/${repo}`;
 		this.checkInFlightAt(fullName, { action: "reserve", target: fullName });
@@ -2511,6 +2528,21 @@ export class ScrubService implements ScrubVerbs {
 				expiresAt: iso(createdAt + this.limits.reservationSeconds * 1000),
 				destructionSet: destruction
 			};
+			const [about] =
+				kind === "delete"
+					? resolveSwitches(
+							state.switches ?? {},
+							[
+								{
+									repo: identity.fullName,
+									given,
+									identity: { ...identity, releases: destruction.releases },
+									had: chain2.switches
+								}
+							],
+							this.effectiveNow(state)
+						)
+					: [];
 			const reservation: ScrubReservation =
 				kind === "delete"
 					? {
@@ -2520,13 +2552,17 @@ export class ScrubService implements ScrubVerbs {
 							npmProvenance: provenance,
 							...(npmNote !== undefined ? { npm: { note: npmNote } } : {}),
 							...(pulls ? { pulls } : {}),
+							...(about ? { switches: about.answers } : {}),
 							said: this.reserveDeleteSaid({ provenance, note: npmNote }, pulls?.open ?? [], chain2, "", context)
 						}
 					: { ...base, kind: "npm_ack", packages };
 			const refused = { scrub: { action: "reserve" as const, target: fullName } };
 			let list: { blocks: Blocks[]; comesBack?: unknown } | undefined;
-			if (kind === "delete") list = this.fitList(fullName, listSources(destruction, identity.private, chain2), "delete", chain2, refused);
-			else this.refuseTooLong([], [destruction], { batch: false }, refused);
+			if (about) {
+				const said = switchLines([this.withListed(scrub.scrubId, chain2, about)]);
+				const sources = { ...listSources(destruction, identity.private, chain2), asked: entriesOf(toldNames(about)) };
+				list = this.fitList(fullName, sources, "delete", chain2, refused, switchBlock(said.every, said.under[0]));
+			} else this.refuseTooLong([], [destruction], { batch: false }, refused);
 			if (kind === "delete") this.queueTable(scrub.scrubId, chain2, destruction);
 			// The Trusted Publisher check is human work (design §4c, Manual): the delete reserve is
 			// where provenance is first known, so the manual line is saved with the reservation —
@@ -2555,7 +2591,8 @@ export class ScrubService implements ScrubVerbs {
 			});
 			const audit: ScrubAudit = { ...context, session, target: `${fullName} (id ${identity.id})` };
 			const recorded = [recordedFor(kind, chain2)];
-			return { reservation, createdAt, identity, audit, provenance, kind, chainName: fullName, recorded, list };
+			const ask = about && switchNote([about]);
+			return { reservation, createdAt, identity, audit, provenance, kind, chainName: fullName, recorded, list, ask };
 		});
 		// Nothing more is saved, so the chain's entry is not kept for the wait.
 		for (const release of held.splice(0)) release();
@@ -2566,6 +2603,7 @@ export class ScrubService implements ScrubVerbs {
 				identity: claimed.identity,
 				waits: () => claimed.reservation.said?.waits,
 				recorded: claimed.recorded,
+				ask: claimed.ask,
 				...claimed.list
 			}),
 			audit: claimed.audit
@@ -2632,8 +2670,8 @@ export class ScrubService implements ScrubVerbs {
 			const owner = str(item.owner);
 			const repo = str(item.repo);
 			if (!owner || !repo) throw new ScrubRefusal(`items[${i}] needs non-empty "owner" and "repo"`, { scrub: { action: "reserve" } });
-			if (step !== "open" && item.switches !== undefined)
-				throw new ScrubRefusal(`items[${i}]: only an opening takes "switches"`, { scrub: { action: "reserve" } });
+			if (step === "npm_ack" && item.switches !== undefined)
+				throw new ScrubRefusal(`items[${i}]: only an opening or a delete takes "switches"`, { scrub: { action: "reserve" } });
 			const switches = givenSwitches(item.switches, `items[${i}]: `);
 			const entry: (typeof parsed)[number] = { owner, repo, accepted: acceptsTags(item.accept), pulls: item.pulls, switches };
 			if (step === "open") {
@@ -2707,7 +2745,7 @@ export class ScrubService implements ScrubVerbs {
 		// The per-item checks and reads. Any failure refuses the WHOLE batch.
 		const payloads: BatchItemPayload[] = [];
 		// An opening's repos with their answers, in the order of the payloads.
-		const opening: Array<{ repo: string; given: Answers; identity: AskedRepo & { ownerId?: number } }> = [];
+		const opening: Array<{ repo: string; given: Answers; identity: AskedRepo & { ownerId?: number }; had?: ChainSwitches }> = [];
 		// By repo id, for the list.
 		const isPrivate = new Map<number, boolean | undefined>();
 		const notes: string[] = [];
@@ -2936,7 +2974,7 @@ export class ScrubService implements ScrubVerbs {
 			}
 			isPrivate.set(identity.id, identity.private);
 			const releases = destruction?.releases ?? null;
-			if (step === "open") opening.push({ repo: identity.fullName, given: entry.switches, identity: { ...identity, releases } });
+			if (step !== "npm_ack") opening.push({ repo: identity.fullName, given: entry.switches, identity: { ...identity, releases } });
 			payloads.push({
 				...(step === "open" ? { said: saidOf({ open: { identity } }) } : {}),
 				id: identity.id,
@@ -3026,7 +3064,16 @@ export class ScrubService implements ScrubVerbs {
 					scrub: { action: "reserve" }
 				});
 			const chainOf = (p: BatchItemPayload) => this.findChains(state, p.name, p.id).find((f) => f.scrubId === scrubId)?.chain;
-			const about = resolveSwitches(state.switches ?? {}, opening, now);
+			// The chain of the item at this place: the opening's list and the payloads are in one order.
+			const chainAt = (i: number): ChainRecord | undefined => {
+				const p = payloads[i];
+				return p && chainOf(p);
+			};
+			const about = resolveSwitches(
+				state.switches ?? {},
+				opening.map((o, i) => (step === "delete" ? { ...o, had: chainAt(i)?.switches } : o)),
+				now
+			);
 			for (const [i, { answers }] of about.entries()) Object.assign(payloads[i] ?? {}, { switches: answers });
 			const items =
 				step !== "delete"
@@ -3059,7 +3106,7 @@ export class ScrubService implements ScrubVerbs {
 			};
 			const clash = switchClash(about);
 			if (clash) throw new ScrubRefusal(`${clash} Nothing was reserved.`, { scrub: { action: "reserve" } });
-			const said = step === "open" ? switchLines(about) : undefined;
+			const said = step === "npm_ack" ? undefined : switchLines(about.map((a, i) => this.withListed(scrubId, chainAt(i), a)));
 			const ask = switchNote(about);
 			let list: ReturnType<typeof batchList> | undefined;
 			let back: Record<string, unknown> | undefined;
@@ -4298,6 +4345,8 @@ export class ScrubService implements ScrubVerbs {
 		saw: string | null;
 		context: ScrubAudit;
 		otpAudit?: OtpAudit;
+		/** What the approval said about the settings: saved on the chain with `attempted`. */
+		switches?: SwitchAnswers;
 		/** A single delete: the reservation that has to still be its own. */
 		reservationId?: string;
 		/** A draw: the grant that has to be live. */
@@ -4439,6 +4488,8 @@ export class ScrubService implements ScrubVerbs {
 			try {
 				this.store.write({
 					...state,
+					// A batch's answers about an owner were saved at its approve.
+					...(single && a.switches ? { switches: keptOwners(state.switches ?? {}, [a.switches], attempted) } : {}),
 					scrubs: {
 						...state.scrubs,
 						[a.start.scrub.scrubId]: {
@@ -4448,6 +4499,7 @@ export class ScrubService implements ScrubVerbs {
 									? {
 											...c,
 											...(c.snapshot ? { snapshot: { ...c.snapshot, pulls: { ...c.snapshot.pulls, ...a.pulls } } } : {}),
+											...(a.switches ? { switches: keptChain(a.switches) } : {}),
 											delete: { attempted, confirmed: c.delete.confirmed, retries },
 											deleteSent: [...(c.deleteSent ?? []), attempted]
 										}
@@ -4618,6 +4670,7 @@ export class ScrubService implements ScrubVerbs {
 			context,
 			grantId: grant.grantId,
 			ownerType: chain.ownerType,
+			switches: item.switches,
 			approved: item.destructionSet
 		});
 	}
@@ -6688,8 +6741,10 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** Queues a line for manual.md: saved with the state write of the section it is called in, or at once. Never throws. */
-	private manualLine(scrubId: string, chainName: string, line: string, once = false): void {
-		this.store[once ? "queueOnce" : "queue"](`${scrubId} ${chainName}: ${line}`);
+	private manualLine(scrubId: string, chainName: string, line: string, once = false, value?: string): void {
+		const text = `${scrubId} ${chainName}: ${line}`;
+		if (once) this.store.queueOnce(text);
+		else this.store.queue(text, value);
 	}
 
 	/** The day an aborted chain's archive is deleted, queued for manual.md; undefined for a chain that is kept. */
@@ -8340,6 +8395,7 @@ export class ScrubService implements ScrubVerbs {
 				otpAudit,
 				reservationId: r.id,
 				ownerType: chain.ownerType,
+				switches: r.kind === "delete" ? r.switches : undefined,
 				approved: r.destructionSet
 			});
 		} finally {
@@ -8824,7 +8880,7 @@ export class ScrubService implements ScrubVerbs {
 			// two stage-one writes can share a millisecond, and the timestamp alone cannot
 			// tell them apart.
 			proofId = randomBytes(6).toString("hex");
-			this.writeChain(state, scope2.scrub.scrubId, {
+			const created: ChainRecord = {
 				...scope2.chain,
 				newId,
 				create: {
@@ -8834,7 +8890,10 @@ export class ScrubService implements ScrubVerbs {
 					attempts: scope2.chain.create.attempts
 				},
 				nextNumber: 1
-			});
+			};
+			const hidden = hiddenValues(this.store.path, scope2.scrub.scrubId, created);
+			for (const { line, value } of putBack(created, hidden)) this.manualLine(scope2.scrub.scrubId, created.oldName, line, false, value);
+			this.writeChain(state, scope2.scrub.scrubId, created);
 		});
 		// M3 (round 5): the budget is checked BEFORE any write — a retry whose session
 		// cannot cover the description restore refuses up front (nothing was written), and
@@ -10594,11 +10653,14 @@ export class ScrubService implements ScrubVerbs {
 			);
 		let archive: ReturnType<typeof archiveNotice>;
 		let line = "";
+		let toPutBack: string[] = [];
 		await this.savingAnswer("", (state) => {
 			const scope2 = this.resolveStartedScope(state, caller, action, scope, "Nothing was changed on GitHub by this call.");
 			// The sessions close with the chain (round-3 item 3): a finished chain frees its
 			// share of the cap.
-			const done = endChain(scope2.chain, "finished", state, this.now());
+			const closing = this.closingSwitches(scope.scrub.scrubId, scope2.chain);
+			toPutBack = closing.lines;
+			const done = endChain(closing.chain, "finished", state, this.now());
 			archive = archiveNotice(done);
 			line = finishedLine(scope2.chain);
 			this.manualLine(scope.scrub.scrubId, chain.oldName, `${line}${archive ? ` ${archive.text}` : ""}`);
@@ -10618,12 +10680,47 @@ export class ScrubService implements ScrubVerbs {
 				finished: chain.oldName,
 				phase: "finished",
 				settings: line,
+				...(toPutBack.length > 0 ? { putBack: toPutBack } : {}),
 				...(archive ? { archive: { until: archive.until } } : {}),
 				...rootShown(chain),
 				...(locks.relocked === undefined ? {} : { relocked: locks.relocked })
 			},
 			audit: { ...context, target: chain.oldName }
 		};
+	}
+
+	/** At finish: the chain with the listed names noted, while the list's file is still there, and the list to show. */
+	private closingSwitches(scrubId: string, chain: ChainRecord): { chain: ChainRecord; lines: string[] } {
+		const hidden = hiddenValues(this.store.path, scrubId, chain);
+		const listed = chain.switches && listedNames(this.store.path, scrubId, chain, chain.switches.used);
+		const noted = chain.switches && listed ? { ...chain, switches: { ...chain.switches, listed } } : chain;
+		return { chain: noted, lines: putText(putBack(noted, hidden)) };
+	}
+
+	/** `switch_done`: a tick on the agent's own chain of the repo, finished or not. It needs no code. */
+	private async switchDone(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
+		const action = "switch_done";
+		const repo = str(rawArgs.repo);
+		const name = str(rawArgs.name);
+		const token = str(rawArgs.scrubToken);
+		if (!repo || !name || !token) throw new ScrubRefusal(`scrub ${action} needs "repo", "name" and "scrubToken"`, { scrub: { action } });
+		const tokenHash = hashToken(token);
+		return this.store.run(() => {
+			const ticked = tickSwitch(this.mustRead(), {
+				repo,
+				name,
+				by: "agent",
+				at: iso(this.now()),
+				mine: (scrub, chain) => scrub.tokenHash === tokenHash && chain.agent === caller.user
+			});
+			if ("why" in ticked) throw new ScrubRefusal(ticked.why, { scrub: { action } });
+			const { chain, scrubId } = ticked;
+			const context: ScrubAudit = { action, scrubId, chain: chain.oldName, target: chain.oldName };
+			this.checkInFlight(chain.oldId, context);
+			this.manualLine(scrubId, chain.oldName, `the setting "${name}" was ticked off by the agent`);
+			this.store.write(ticked.state);
+			return { result: { text: ticked.said }, audit: context };
+		});
 	}
 
 	/**

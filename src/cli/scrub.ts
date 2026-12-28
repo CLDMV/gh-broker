@@ -26,7 +26,7 @@ import type { ConfigLayer } from "./config-merge.ts";
 import { randomBytes } from "node:crypto";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { fileSignature, StateBusy, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
-import { appendManualLine, manualEntry } from "../append-owned.ts";
+import { appendManualLine, manualEntry, manualText } from "../append-owned.ts";
 import { cleanHaltText, escapeText, scrubWords, sentence } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
 import { existsSync, readdirSync } from "node:fs";
@@ -85,6 +85,7 @@ import { effectiveNow, markerHashOf, phaseStep, type ArchiveIdentity } from "../
 import { heldBy } from "../scrub/lock-check.ts";
 import { handOver, lastTime } from "../scrub/hand-over.ts";
 import { sessionView } from "../scrub/status.ts";
+import { tickSwitch } from "../scrub/switches.ts";
 import { registeredAgents, versionWarning, type Group } from "./agents.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
@@ -190,6 +191,13 @@ const COMMAND_FORMS: Record<
 		switches: [],
 		usage: "show-snapshot <chain>",
 		summary: "Print the chain's settings snapshot, variable values and webhook URLs included."
+	},
+	"switch-done": {
+		words: 2,
+		values: [],
+		switches: [],
+		usage: "switch-done <repo> <name>",
+		summary: "Tick off a setting that was put back by hand."
 	},
 	"batch-revoke": { words: 1, values: [], switches: [], usage: "batch-revoke <grantId>", summary: "End one batch grant." },
 	status: {
@@ -1402,6 +1410,23 @@ async function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 	return 0;
 }
 
+/** `sudo gh-broker scrub switch-done <repo> <name>`: ROOT ticks off a setting that was put back by hand. */
+function switchDone(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+	const [repo, name] = parseArgs("switch-done", rest).words;
+	if (!repo || !name) throw new Error("usage: sudo gh-broker scrub switch-done <repo> <name>");
+	const path = scrubStatePath(config);
+	const seen = fileSignature(path);
+	const reading = d.readStore(path);
+	if (reading.status !== "ok") throw unreadable(path, reading);
+	const ticked = tickSwitch(reading.state, { repo, name, by: "root", at: new Date(d.now()).toISOString(), mine: () => true });
+	if ("why" in ticked) throw new Error(ticked.why);
+	const { chain, scrubId } = ticked;
+	saveWithLine(d, config, path, ticked.state, seen, `${scrubId} ${chain.oldName}: the setting "${name}" was ticked off BY ROOT`);
+	d.audit({ ts: new Date(d.now()).toISOString(), decision: "scrub-switch-done", by: "root", detail: `${chain.oldName}: ${name}` });
+	d.log(ticked.said);
+	return 0;
+}
+
 /** `sudo gh-broker scrub waive <chain> <kind> <item> --reason <text>`: ROOT waives a restore item or an org secret
  * grant (`waiveRefusal` says which). The waive is recorded on the chain and listed in manual.md, with what stays
  * undone for an access item. */
@@ -1505,15 +1530,12 @@ function flushManual(d: ScrubDeps, path: string): void {
 	const queued = reading.state.manual ?? [];
 	if (queued.length === 0) return;
 	try {
-		appendManualLine(
-			path,
-			queued.map((e) => e.line)
-		);
+		appendManualLine(path, queued.map(manualText));
 	} catch (err) {
 		d.error(
 			`warning: the change was saved but its line could not be added to ${file} (${err instanceof Error ? err.message : String(err)}). The broker adds it later, or add it by hand:`
 		);
-		for (const e of queued) d.error(manualEntry(e.line).trimEnd());
+		for (const e of queued) d.error(manualEntry(manualText(e)).trimEnd());
 		return;
 	}
 	const ids = new Set(queued.map((e) => e.id));
@@ -1609,6 +1631,7 @@ export async function scrubCommand(command: string, rest: string[], config: Conf
 	if (command === "import") return importStore(config, rest, d);
 	if (command === "resume") return resume(rest, config, d);
 	if (command === "batch-revoke") return batchRevoke(rest, config, d);
+	if (command === "switch-done") return switchDone(rest, config, d);
 	if (command === "resolve") return resolve(rest, config, d);
 	if (command === "show-archive") return showArchive(rest, config, d);
 	if (command === "show-snapshot") return showSnapshot(rest, config, d);
@@ -1617,7 +1640,7 @@ export async function scrubCommand(command: string, rest: string[], config: Conf
 	if (command === "hand-over") return await handOverCommand(rest, config, d);
 	if (command === "status") return status(rest, config, d);
 	throw new Error(
-		`unknown scrub command "${command}" (expected "reset", "import", "resume", "resolve", "show-archive", "show-snapshot", "lock-clear", "retire", "waive", "batch-revoke", "hand-over" or "status")`
+		`unknown scrub command "${command}" (expected "reset", "import", "resume", "resolve", "show-archive", "show-snapshot", "lock-clear", "retire", "waive", "batch-revoke", "switch-done", "hand-over" or "status")`
 	);
 }
 
@@ -2089,7 +2112,7 @@ function status(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	let shown = 0;
 	for (const agent of agents) {
 		// The view lists an agent's chains in the state's order.
-		const view = sessionView(state, agent, now);
+		const view = sessionView(state, agent, now, path);
 		const records = chains.filter((c) => c.agent === agent);
 		const own = view.chains.flatMap((entry, i) => (wanted(entry.repo) ? [{ entry, chain: records[i] }] : []));
 		const grants = view.grants.filter((g) => !named || g.items.some((i) => wanted(i.name)));

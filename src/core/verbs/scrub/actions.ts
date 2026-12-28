@@ -157,7 +157,7 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 			),
 			switches: optional(
 				answersArg(
-					`kind "open", not a continuation (a batch takes it per item): the owner's answers about the settings GitHub shows no program. Before you reserve an opening, send the owner the question below in the chat, with OWNER/REPO filled in. Pass the names: "unused" for no (in no repo of this owner), "here" for not here, "unsure" for not sure, and "used" with the value in the owner's own words. Don't answer for the owner and don't guess. What the owner already said is kept; leave it out.\n${askText(["OWNER/REPO"], SWITCHES)}`
+					`kinds "open" (not a continuation) and "delete" (a batch takes it per item): the owner's answers about the settings GitHub shows no program. Before you reserve an opening, send the owner the question below in the chat, with OWNER/REPO filled in. Pass the names: "unused" for no (in no repo of this owner), "here" for not here, "unsure" for not sure, and "used" with the value in the owner's own words. Don't answer for the owner and don't guess. What the owner already said is kept; leave it out.\n${askText(["OWNER/REPO"], SWITCHES)}`
 				)
 			),
 			pulls: optional(
@@ -179,7 +179,7 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 						owner: repoOwner("the repo owner"),
 						repo: repoName("the repo name"),
 						accept: optional(losses('as "accept" above')),
-						switches: optional(answersArg('step "open": as "switches" above, for this repo')),
+						switches: optional(answersArg('steps "open" and "delete": as "switches" above, for this repo')),
 						budgets: optional(budgetsOf('step "open": one non-negative integer per budget name, their sum ≤ maxOps', () => SCRUB_BUDGETS)),
 						pulls: optional(
 							mapOf(wholeNumber(undefined, { min: 0 }), 'step "delete": { saved: n } when the repo has pull requests', { keys: ["saved"] })
@@ -200,7 +200,7 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 			by: "kind",
 			cases: {
 				open: { takes: ["owner", "repo", "scrubId", "budgets"], may: ["continuation", "accept", "switches"] },
-				delete: { takes: ["owner", "repo"], may: ["accept", "pulls"] },
+				delete: { takes: ["owner", "repo"], may: ["accept", "pulls", "switches"] },
 				npm_ack: { takes: ["owner", "repo", "packages"] },
 				batch: {
 					takes: ["scrubId", "step", "items"],
@@ -214,7 +214,7 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 						by: "step",
 						cases: {
 							open: { takes: [], may: ["budgets", "accept", "switches"] },
-							delete: { takes: [], may: ["accept", "pulls"] },
+							delete: { takes: [], may: ["accept", "pulls", "switches"] },
 							npm_ack: { takes: ["packages"] }
 						}
 					}
@@ -541,6 +541,17 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 		description:
 			"Close the chain: refused unless every moved-out node is transferred back or rebuilt, no placeholder remains, every restore item is applied or waived, secret_access has run, and the onboarding run concluded success.",
 		args: { scrubToken }
+	},
+	{
+		action: "switch_done",
+		budget: null,
+		description:
+			'Tick off a setting of the new repo that was put back by hand. Call it only after the owner said in the chat that it is done; the broker can\'t check it. "name" is the one in brackets in the put-back list. No code.',
+		args: {
+			repo: text('the repo, as "owner/name"'),
+			name: text("the setting's name, as in brackets in the put-back list"),
+			scrubToken
+		}
 	},
 	{
 		action: "lock_release",

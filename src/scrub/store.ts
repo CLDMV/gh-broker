@@ -32,7 +32,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
-import { appendManualLine, manualEntry } from "../append-owned.ts";
+import { appendManualLine, manualEntry, manualLogged, manualText } from "../append-owned.ts";
 import { statSignature, warnOnce, writeFileAtomic } from "../write-all.ts";
 import { isThere, listIfThere } from "../cli/exists.ts";
 import {
@@ -508,8 +508,8 @@ export class ScrubStore {
 	 * write saves them on its own, and one that throws drops them. Outside a section it is saved
 	 * at once. Never throws.
 	 */
-	queue(line: string): void {
-		const entry = { id: randomBytes(8).toString("hex"), line };
+	queue(line: string, value?: string): void {
+		const entry = { id: randomBytes(8).toString("hex"), line, ...(value === undefined ? {} : { value }) };
 		const section = this.section.getStore();
 		if (section) section.lines.push(entry);
 		else this.save([entry]);
@@ -518,7 +518,7 @@ export class ScrubStore {
 	/** {@link queue}, unless the line is already waiting or in manual.md: for a line a repeated call would write again. */
 	queueOnce(line: string): void {
 		const queued = [...this.entries, ...this.waiting, ...(this.section.getStore()?.lines ?? [])];
-		if (queued.some((e) => e.line === line)) return;
+		if (queued.some((e) => manualText(e) === line)) return;
 		try {
 			if (readFileSync(join(dirname(this.path), "manual.md"), "utf8").includes(manualEntry(line))) return;
 		} catch (err) {
@@ -549,7 +549,7 @@ export class ScrubStore {
 	}
 
 	private logLines(why: string, lines: ManualEntry[]): void {
-		for (const e of lines) console.error(`gh-broker: the manual entry could not be written, ${why}: ${e.line}`);
+		for (const e of lines) console.error(`gh-broker: the manual entry could not be written, ${why}: ${manualLogged(e)}`);
 	}
 
 	/**
@@ -564,10 +564,7 @@ export class ScrubStore {
 			const todo = [...this.entries, ...this.waiting].filter((e) => !this.appended.has(e.id));
 			if (todo.length > 0 && this.now() >= this.retryAt) {
 				try {
-					appendManualLine(
-						this.path,
-						todo.map((e) => e.line)
-					);
+					appendManualLine(this.path, todo.map(manualText));
 					for (const e of this.entries) if (todo.includes(e)) this.appended.add(e.id);
 					this.waiting = this.waiting.filter((e) => !todo.includes(e));
 					this.appendWait = 0;

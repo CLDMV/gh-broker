@@ -627,6 +627,8 @@ export type ScrubReservation = ReservationCommon &
 				npm?: { note: string };
 				pulls?: PullsWord;
 				destructionSet: DestructionSet;
+				/** What the chain held, with what this reserve was told; saved with the send. */
+				switches?: SwitchAnswers;
 		  }
 		| { kind: "npm_ack"; packages: string[]; destructionSet: DestructionSet }
 		| {
@@ -680,6 +682,8 @@ export interface ScrubState {
 export interface ManualEntry {
 	id: string;
 	line: string;
+	/** What the file gets after the line and no log does. */
+	value?: string;
 }
 
 export function emptyScrubState(now = Date.now()): ScrubState {
@@ -1036,9 +1040,17 @@ function readFields<T>(value: Record<string, unknown>, fields: Fields<T>, names?
 	return { read };
 }
 
-const isUsed = (v: unknown): boolean => isObject(v) && Object.values(v).every((used) => isObject(used) && typeof used.value === "string");
+const isTick = (v: unknown): boolean => isObject(v) && isIso(v.at) && (v.by === "agent" || v.by === "root");
+const isUsed = (v: unknown): boolean =>
+	isObject(v) &&
+	Object.values(v).every((used) => isObject(used) && typeof used.value === "string" && (used.done === undefined || isTick(used.done)));
 const isChainSwitches = (v: unknown): v is ChainSwitches =>
-	isObject(v) && isUsed(v.used) && isTexts(v.here) && isTexts(v.unsure) && isStringMap(v.unused);
+	isObject(v) &&
+	isUsed(v.used) &&
+	isTexts(v.here) &&
+	isTexts(v.unsure) &&
+	isStringMap(v.unused) &&
+	(v.listed === undefined || isTexts(v.listed));
 const isSwitchAnswers = (v: unknown): v is SwitchAnswers =>
 	isObject(v) && isChainSwitches(v) && isTexts(v.said) && (v.owner === undefined || isCount(v.owner));
 const isOwnerSwitches = (v: unknown): v is OwnerSwitches =>
@@ -1111,7 +1123,7 @@ const COMMON_FIELDS: Fields<Optional<ReservationCommon>> = { spentAt: when(isIso
 type OwnFields<K extends ReservationKind> = Fields<Optional<Omit<Extract<ScrubReservation, { kind: K }>, keyof ReservationCommon>>>;
 const KIND_FIELDS: { [K in ReservationKind]: OwnFields<K> } = {
 	open: { switches: APPROVAL_FIELDS.switches },
-	delete: { npm: APPROVAL_FIELDS.npm, pulls: APPROVAL_FIELDS.pulls },
+	delete: { npm: APPROVAL_FIELDS.npm, pulls: APPROVAL_FIELDS.pulls, switches: APPROVAL_FIELDS.switches },
 	npm_ack: {},
 	batch: {}
 };
@@ -1665,7 +1677,8 @@ export function parseScrubState(raw: unknown, place: Place = {}): ScrubState | u
 		for (const [i, entry] of raw.manual.entries()) {
 			if (!isObject(entry) || typeof entry.id !== "string" || entry.id === "" || typeof entry.line !== "string")
 				return refuse(place, `manual[${i}]`);
-			manual.push({ id: entry.id, line: entry.line });
+			if (entry.value !== undefined && typeof entry.value !== "string") return refuse(place, `manual[${i}]`);
+			manual.push({ id: entry.id, line: entry.line, ...(entry.value === undefined ? {} : { value: entry.value }) });
 		}
 	}
 	if (raw.switches !== undefined && !isOwnerSwitches(raw.switches)) return refuse(place, "switches");
