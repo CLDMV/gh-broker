@@ -24,10 +24,18 @@ const FAILED_MOST = 2;
 
 type Moved = ChainRecord["movedOut"][string];
 
+/** Whether a record's issue came back as a new one, not by a move. */
+export const isRebuilt = (record: Moved): boolean => record.resolution === "rebuilt" || record.resolution === "rebuilt-pending";
+
 /** GitHub's id of the issue a move back or a rebuild made, where it is on record. */
 export function landedNodeOf(chain: ChainRecord, record: Moved): string | undefined {
-	const rebuilt = record.resolution === "rebuilt" || record.resolution === "rebuilt-pending";
-	return (rebuilt ? chain.rebuilt[String(record.originalNumber)] : record.landedNode) || undefined;
+	return (isRebuilt(record) ? chain.rebuilt[String(record.originalNumber)] : record.landedNode) || undefined;
+}
+
+/** An issue by its original number, with the one it landed on where that is another. */
+export function issueName(chain: ChainRecord, original: number): string {
+	const landed = Object.values(chain.movedOut).find((record) => record.originalNumber === original)?.landedNumber;
+	return landed === undefined || landed === original ? `#${original}` : `#${original} (now #${landed})`;
 }
 
 const placeOf = (chain: ChainRecord, key: string, record: Moved): Target => {
@@ -95,7 +103,7 @@ export function entryAfter(
 	read: IssueHistory,
 	{ list, repo, now }: ReadWith
 ): SearchEntry {
-	const mark: SearchMark = { list: list.id, at: new Date(now).toISOString(), in: target.in, node: target.node };
+	const mark = { list: list.id, at: new Date(now).toISOString(), in: target.in, node: target.node };
 	const unreadable = (why: string): SearchEntry => ({ ...was, unreadable: { ...mark, why } });
 	if (read.is === "try again") {
 		// Where GitHub answered nothing at all, no issue is to blame.
@@ -196,8 +204,8 @@ export function standing(chain: ChainRecord) {
 }
 
 /** The `manual.md` lines for the issues that are back and need a look. */
-export const backLines = ({ hits, unreadable }: NonNullable<ReturnType<typeof standing>>): string[] =>
+export const backLines = (chain: ChainRecord, { hits, unreadable }: NonNullable<ReturnType<typeof standing>>): string[] =>
 	[
-		...hits.map((hit) => `Issue #${hit.issue} is back and holds a listed word in: ${hit.in.join(", ")}.`),
-		...unreadable.map((issue) => `Issue #${issue.issue} is back and couldn't be read whole (${issue.why}).`)
+		...hits.map((hit) => `Issue ${issueName(chain, hit.issue)} is back and holds a listed word in: ${hit.in.join(", ")}.`),
+		...unreadable.map((issue) => `Issue ${issueName(chain, issue.issue)} is back and couldn't be read whole (${issue.why}).`)
 	].map((line) => `${line} Look at it before you make the repo public.`);

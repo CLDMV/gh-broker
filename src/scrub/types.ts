@@ -303,13 +303,14 @@ export type ChainWords = WordsRef & { approved: string | null; print: string | n
 /** Where an issue was when it was searched: the old repo, holding or the recreated one. */
 export type SearchIn = "old" | "holding" | "new";
 /** What a search result is valid for: the list, and the place and node the issue had. */
-export type SearchMark = { list: string; at: string; in: SearchIn; node: string };
+/** No `node` where a lookup by number gave no issue that is ours. */
+export type SearchMark = { list: string; at: string; in: SearchIn; node?: string };
 export type SearchCounts = { comments: number; versions: number; renames: number };
 
 /** What `issue_search` saved for one original number (#536). Words are positions in the list. */
 export interface SearchEntry {
 	/** The last whole read. */
-	result?: SearchMark & { words: number[]; kinds: string[]; counts: SearchCounts };
+	result?: SearchMark & { node: string; words: number[]; kinds: string[]; counts: SearchCounts };
 	/** A later read that couldn't read it all. */
 	unreadable?: SearchMark & { why: string };
 	/** Calls in a row that failed on this issue alone, at this node. */
@@ -947,11 +948,12 @@ const isSearchMark = (v: unknown): v is SearchMark & Record<string, unknown> =>
 	typeof v.list === "string" &&
 	isIso(v.at) &&
 	(v.in === "old" || v.in === "holding" || v.in === "new") &&
-	typeof v.node === "string";
+	(v.node === undefined || typeof v.node === "string");
 const isSearchEntry = (v: unknown): v is SearchEntry =>
 	isObject(v) &&
 	(v.result === undefined ||
 		(isSearchMark(v.result) &&
+			typeof v.result.node === "string" &&
 			Array.isArray(v.result.words) &&
 			v.result.words.every(isCount) &&
 			Array.isArray(v.result.kinds) &&
