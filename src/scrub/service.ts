@@ -179,6 +179,7 @@ import {
 } from "./approval.ts";
 import { shownByList, ownerList, readNow, whenUnread, whereIs, type Stage } from "./reads.ts";
 import { differences, hookForm, labelForm, otherRules, sameKind } from "./compare.ts";
+import { settingOf, snapshotRows, type Write } from "../core/verbs/scrub/settings.ts";
 import { isLimit403, whyUnread } from "../core/verbs/scrub/rest.ts";
 import { cleanHaltText, escapeText, scrubWords, sentence, UPSTREAM_LIMIT } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
@@ -430,17 +431,6 @@ function recordMappingFailure(failed: RestoreFailure[], item: string): void {
 	failed.push({ item, status: 0, kind: "mapping" });
 }
 
-/** The rows one snapshot kind holds. A kind or an inner list that is absent is empty. One that
- * is present but is not a list of objects, or has a row without its name (`nameKey`), makes the
- * snapshot unreadable: it throws, so a malformed kind can never be counted as an empty one and
- * the restore reported complete over it. */
-export function snapshotRows(kind: string, value: unknown, nameKey?: string): Array<Record<string, unknown>> {
-	if (value === undefined) return [];
-	if (!isRecordArray(value) || (nameKey !== undefined && !value.every((row) => typeof row[nameKey] === "string" && row[nameKey] !== "")))
-		throw new Error(`the snapshot's ${kind} cannot be read — nothing is counted as restored`);
-	return value;
-}
-
 /** A block that holds an inner list (`{ variables: [...] }`): absent is empty, a present value
  * that is not an object is unreadable. */
 function snapshotBlock(kind: string, value: unknown): Record<string, unknown> {
@@ -452,6 +442,8 @@ function snapshotBlock(kind: string, value: unknown): Record<string, unknown> {
 /** The item names one snapshot kind holds — what "applied or waived" is counted over.
  * Values never leave here; only names. Throws when the kind is present but unreadable. */
 export function restoreItemsOf(kind: string, value: unknown): string[] {
+	const setting = settingOf(kind);
+	if (setting) return setting.items(value);
 	if (kind === "meta") {
 		const m = isRecord(value) ? value : {};
 		return ["description", "homepage", "is_template", "web_commit_signoff_required"].filter((k) => m[k] !== undefined);
@@ -482,8 +474,6 @@ export function restoreItemsOf(kind: string, value: unknown): string[] {
 				return id && host ? `${id}@${host}` : "";
 			})
 			.filter(Boolean);
-	if (kind === "collaborators") return names(snapshotRows(kind, value, "login"), "login");
-	if (kind === "teams") return names(snapshotRows(kind, value, "slug"), "slug");
 	if (kind === "labels") return names(snapshotRows(kind, value, "name"), "name");
 	if (kind === "milestones") return names(snapshotRows(kind, value, "title"), "title");
 	if (kind === "default_branch") return typeof value === "string" && value ? [value] : [];
@@ -1072,29 +1062,6 @@ export function advance(chain: ChainRecord): ChainRecord {
 	} else if (chain.phase === "restored" && actionsSettled(chain)) phase = "actions-on";
 	return phase === chain.phase ? chain : { ...chain, phase };
 }
-
-/** The permission ladder GitHub's collaborator and team-repo endpoints accept
- * (https://docs.github.com/en/rest/collaborators/collaborators#add-a-repository-collaborator):
- * the snapshot's role_name/permission maps onto it, never defaulted. */
-/** The docs' permission ladder for the collaborators PUT
- * (https://docs.github.com/en/rest/collaborators/collaborators#add-a-repository-collaborator):
- * the GET's role_name ("read"/"triage"/"write"/"maintain"/"admin") maps onto the PUT's
- * permission ("pull"/"triage"/"push"/"maintain"/"admin"); a custom repository role name
- * passes through as the permission itself. */
-const LADDER: ReadonlyMap<string, string> = new Map(
-	(
-		[
-			["pull", "pull"],
-			["read", "pull"],
-			["triage", "triage"],
-			["triage_plus", "triage_plus"],
-			["push", "push"],
-			["write", "push"],
-			["maintain", "maintain"],
-			["admin", "admin"]
-		] as const
-	).map(([role, permission]) => [role, permission])
-);
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.length > 0 ? v : undefined);
 /** Where `offset` of a text is, counted from 1. */
@@ -9599,6 +9566,8 @@ export class ScrubService implements ScrubVerbs {
 		};
 		// Every item's write is paced (design #291 §3): the restore is a burst of writes
 		// against the org, one op at a time.
+		const setting = settingOf(kind);
+		if (setting) return this.writeSetting(setting.write({ fullName: chain.oldName }, asRecord(kinds)?.[kind]), applied, recordFailure);
 		if (kind === "labels") return this.restoreLabels(chain, applied, failed, context, reads);
 		if (kind === "milestones") return this.restoreMilestones(chain, applied, failed, reads);
 		if (kind === "default_branch") {
@@ -9917,60 +9886,24 @@ export class ScrubService implements ScrubVerbs {
 			}
 			return;
 		}
-		if (kind === "collaborators") {
-			for (const c of snapshotRows("collaborators", kinds.collaborators)) {
-				const login = String(c.login ?? "");
-				if (!login) continue;
-				// The docs' permission ladder for the collaborators PUT
-				// (https://docs.github.com/en/rest/collaborators/collaborators#add-a-repository-collaborator):
-				// the GET's role_name ("read"/"triage"/"write"/"maintain"/"admin") maps onto the
-				// PUT's permission ("pull"/"triage"/"push"/"maintain"/"admin"), and a custom
-				// repository role name passes through as the permission itself. An EMPTY
-				// role_name is a RECORDED failure (retryable), never silently defaulted.
-				const role = String(c.role_name ?? "");
-				const permission = LADDER.get(role) ?? (role || undefined);
-				if (!permission) {
-					recordFailure(login, { status: 0, message: "missing role_name" });
-					continue;
-				}
-				await this.pacer.acquire();
-				try {
-					await this.gh.addCollaborator(chain.oldName, login, permission);
-					applied.push(login);
-				} catch (err) {
-					recordFailure(login, err);
-				}
-			}
-			return;
-		}
-		if (kind === "teams") {
-			const owner = chain.oldName.split("/")[0];
-			const repoName = chain.oldName.split("/")[1];
-			if (!owner || !repoName) {
-				recordFailure("teams", new Error("the chain's name is not owner/repo"));
-				return;
-			}
-			for (const t of snapshotRows("teams", kinds.teams)) {
-				const slug = String(t.slug ?? "");
-				if (!slug) continue;
-				// The docs' team permission ladder (pull/triage/push/maintain/admin); the
-				// snapshot's permission maps onto it, never defaulted.
-				const permission = LADDER.get(String(t.permission ?? t.role_name ?? ""));
-				if (!permission) {
-					recordFailure(slug, { status: 0, message: `unknown permission "${String(t.permission ?? t.role_name ?? "")}"` });
-					continue;
-				}
-				await this.pacer.acquire();
-				try {
-					await this.gh.addTeam(owner, slug, owner, repoName, permission);
-					applied.push(slug);
-				} catch (err) {
-					recordFailure(slug, err);
-				}
-			}
-			return;
-		}
 		throw new ScrubRefusal(`settings_restore kind "${kind}" is not one this broker applies`, { scrub: context });
+	}
+
+	/** The one loop that writes a table entry's items: a slot before each write, and each failure with its item. */
+	private async writeSetting(writes: Write[], applied: string[], recordFailure: (item: string, err: unknown) => void): Promise<void> {
+		for (const write of writes) {
+			if ("refused" in write) {
+				recordFailure(write.item, { status: 0, message: write.refused });
+				continue;
+			}
+			await this.pacer.acquire();
+			try {
+				await write.send(this.gh);
+				applied.push(write.item);
+			} catch (err) {
+				recordFailure(write.item, err);
+			}
+		}
 	}
 
 	/** settings_restore `actions` (design §4c): turn Actions back on with the snapshot's
@@ -10576,7 +10509,11 @@ export class ScrubService implements ScrubVerbs {
 		const found = differences(
 			snapshotKinds,
 			liveKinds,
-			Object.keys(snapshotKinds).map((kind) => ({ name: kind, of: (side: Record<string, unknown>) => side[kind], same: sameKind }))
+			Object.keys(snapshotKinds).map((kind) => ({
+				name: kind,
+				of: (side: Record<string, unknown>) => side[kind],
+				same: settingOf(kind)?.same ?? sameKind
+			}))
 		);
 		const differing = new Set([...found.changed, ...found.unread.map((row) => row.name)]);
 		for (const kind of Object.keys(snapshotKinds)) diff[kind] = differing.has(kind) ? "mismatch" : "match";
