@@ -106,6 +106,7 @@ describe("a saved list (#536)", () => {
 		const t = setup();
 		t.send(LIST);
 		const before = t.chain().words;
+		expect(before).toBeDefined();
 		t.send([...LIST].reverse());
 		expect(t.chain().words).toEqual(before);
 	});
@@ -297,6 +298,7 @@ describe("the list in force (#536)", () => {
 		const t = sent();
 		t.approve();
 		const approved = t.chain().words.id;
+		expect(approved).toBeDefined();
 		expect(inForce(t)).toBe(approved);
 		t.change(DELETE_SENT);
 		t.send([...LIST, "other-name"]);
