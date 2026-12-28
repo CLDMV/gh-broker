@@ -27,9 +27,18 @@ import { randomBytes } from "node:crypto";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { fileSignature, StateBusy, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
 import { appendManualLine, manualEntry } from "../append-owned.ts";
-import { cleanHaltText, escapeText } from "../escape-text.ts";
+import { cleanHaltText, escapeText, sentence } from "../escape-text.ts";
 import { readdirSync } from "node:fs";
-import { archiveFileName, asideFiles, asidePath, clockHint, lockedState, type LockRefusal, type ScrubFileReading } from "../scrub/store.ts";
+import {
+	archiveFileName,
+	archiveNotice,
+	asideFiles,
+	asidePath,
+	clockHint,
+	lockedState,
+	type LockRefusal,
+	type ScrubFileReading
+} from "../scrub/store.ts";
 import { requireLock } from "../lock.ts";
 import { aheadLines, type OtpDeps } from "./otp-cli.ts";
 
@@ -102,7 +111,7 @@ const COMMAND_FORMS: Record<string, { words: number; values: string[]; switches:
 		values: [],
 		switches: [],
 		usage: "show-snapshot <chain>",
-		summary: "Print the chain's settings snapshot (kinds only, no values)."
+		summary: "Print the chain's settings snapshot, variable values and webhook URLs included."
 	},
 	"batch-revoke": { words: 1, values: [], switches: [], usage: "batch-revoke <grantId>", summary: "End one batch grant." }
 };
@@ -585,19 +594,16 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
 	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
 	const { scrub, chain } = live[0]!;
-	const chains = scrub.chains.map((c) =>
-		c === chain
-			? {
-					...chain,
-					// The chain's open sessions close with it (round-3 item 3): a retired chain
-					// frees its share of the cap, like abort and finish do.
-					sessions: closeOpenSessions(chain, new Date(d.now()).toISOString()),
-					phase: "aborted" as const,
-					abortedAt: new Date(d.now()).toISOString(),
-					claim: null
-				}
-			: c
-	); // by identity
+	const retired = {
+		...chain,
+		// The chain's open sessions close with it (round-3 item 3): a retired chain
+		// frees its share of the cap, like abort and finish do.
+		sessions: closeOpenSessions(chain, new Date(d.now()).toISOString()),
+		phase: "aborted" as const,
+		abortedAt: new Date(d.now()).toISOString(),
+		claim: null
+	};
+	const chains = scrub.chains.map((c) => (c === chain ? retired : c)); // by identity
 	saveWithLine(
 		d,
 		config,
@@ -607,6 +613,8 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 		`${chain.oldName}: the chain was retired by root — phase aborted, the holding issues stay for a later cycle`
 	);
 	d.log(`retired ${chainName}: phase aborted. The holding issues stay; a later cycle starts with a fresh open.`);
+	const archive = archiveNotice(retired);
+	if (archive) d.log(archive.text);
 	return 0;
 }
 
@@ -844,11 +852,11 @@ function writeReplaced(d: ScrubDeps, path: string, state: ScrubState, { aside, e
 			d.rename(aside, path);
 		} catch (back) {
 			throw new Error(
-				`${errMessage(err)}. The previous state is at ${aside}: sudo gh-broker scrub import ${aside} (moving it back failed: ${errMessage(back)})`,
+				`${sentence(errMessage(err))} The previous state is at ${aside}: sudo gh-broker scrub import ${aside} (moving it back failed: ${errMessage(back)})`,
 				{ cause: back }
 			);
 		}
-		throw new Error(`${errMessage(err)}. The previous state file is back in place.`, { cause: err });
+		throw new Error(`${sentence(errMessage(err))} The previous state file is back in place.`, { cause: err });
 	}
 }
 
