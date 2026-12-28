@@ -30,6 +30,7 @@ const ARGS = { session: "sess-1", scrubToken: "tok-1" };
 const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
 const REPO = "example-org/repo";
 const PKG = "@example/pkg";
+const DELETED = { delete: { attempted: iso(T0), confirmed: iso(T0) }, create: { attempted: iso(T0), confirmed: iso(T0) }, newId: 42 };
 type H = ReturnType<typeof harness>;
 type Kind = "open" | "further" | "delete" | "npm_ack";
 
@@ -92,6 +93,13 @@ async function single(
 	return { h, consume, said: () => h.readState().reservation!.said };
 }
 
+/** The call is refused with `words` and nothing was checked; the reservation stays, as it couldn't be compared. */
+async function keeps(h: H, consume: () => Promise<unknown>, words: string) {
+	await expect(consume()).rejects.toThrow(words);
+	expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+	expect(h.readState().reservation).not.toBeNull();
+}
+
 /** The call is refused with `words`, nothing was checked and the reservation is gone. */
 async function voids(h: H, consume: () => Promise<unknown>, words: string) {
 	await expect(consume()).rejects.toThrow(words);
@@ -152,7 +160,10 @@ describe("covered or not", () => {
 	it("compares the facts that were saved, and says which one can't be worked out", () => {
 		const approved = { kind: "delete" as const, facts: { said: { waits: [] } } };
 		expect(unsaid(approved, { waits: [], locks: [4] })).toBeUndefined();
-		expect(unsaid(approved, {})).toContain("The snapshot's environments can't be read, so the approval can't be compared.");
+		expect(unsaid(approved, {})).toMatchObject({
+			keeps: true,
+			text: expect.stringContaining("The snapshot's environments can't be read, so the approval can't be compared.")
+		});
 	});
 });
 
@@ -247,10 +258,35 @@ describe("a further session", () => {
 		for (const a of made) for (const b of made) if (a.text !== b.text) expect(a.stands, a.text + b.text).not.toBe(b.stands);
 	});
 
+	it.each<[string, Record<string, unknown>, Record<string, unknown>, string, string]>([
+		["the covered delete once", {}, { covered: { delete: iso(T0 + 86_400_000) } }, "delete the original", "repo_delete"],
+		[
+			"comments that are named with their issues",
+			{ phase: "created", ...DELETED },
+			{ liveId: 42 },
+			"comment_rebuild",
+			"delete the original"
+		]
+	])("counts %s", (_name, over, input, there, absent) => {
+		const { stands } = furtherSessionText({
+			chain: chainFixture(over),
+			budgets: { transfersOut: 9, rebuilds: 9, rebuildComments: 9 },
+			liveId: 11,
+			unproven: false,
+			covered: {},
+			dispatch: [],
+			skippable: [],
+			waived: false,
+			note: "",
+			...input
+		} as never);
+		expect(stands.can).toContain(there);
+		expect(stands.can).not.toContain(absent);
+	});
+
 	// The same within each later phase. Named exception: a setting that failed is skipped in "failed" words, else in "fails" words.
 	it.each(["created", "walked", "restored", "actions-on"])("has other facts wherever its text differs, in %s", (phase) => {
-		const deleted = { delete: { attempted: iso(T0), confirmed: iso(T0) }, create: { attempted: iso(T0), confirmed: iso(T0) }, newId: 42 };
-		const chain = (over: Record<string, unknown>) => chainFixture({ phase, ...deleted, ...over }) as unknown as ChainRecord;
+		const chain = (over: Record<string, unknown>) => chainFixture({ phase, ...DELETED, ...over }) as unknown as ChainRecord;
 		const budgets = { transfersBack: 9, settings: 9, holdingDeletes: 9, placeholderDeletes: 9, dispatches: 9 };
 		const variants: Array<[Record<string, unknown>, Record<string, unknown>]> = [
 			[{}, {}],
@@ -384,10 +420,10 @@ describe("a delete", () => {
 		await voids(h, consume, "The approval didn't say that these environments wait: production.");
 	});
 
-	it("is void when the environments could be read at the reserve and can't be now", async () => {
+	it("is kept when the environments could be read at the reserve and can't be now", async () => {
 		const { h, consume } = await single("delete", () => {}, { snapshot: snapshotWith([]) });
 		edit(h, (s) => (chainOf(s).snapshot.kinds.environments = { unreadable: true }));
-		await voids(h, consume, "The snapshot's environments can't be read, so the approval can't be compared.");
+		await keeps(h, consume, "The snapshot's environments can't be read, so the approval can't be compared.");
 	});
 
 	const withEnvironments = (environments: unknown) => {
@@ -451,10 +487,13 @@ describe("a delete", () => {
 
 	it("that has landed is confirmed whatever npm answers now", async () => {
 		const { h, consume } = await single("delete", () => {}, { delete: { attempted: iso(T0), confirmed: null } });
-		identities(h, { [REPO]: undefined });
+		// There at the first look, gone at the crash check's.
+		vi.mocked(h.github.identity)
+			.mockResolvedValueOnce({ id: 11, fullName: REPO, private: true } as never)
+			.mockResolvedValue(undefined);
 		vi.mocked(h.github.ownerRepoList).mockResolvedValue([]);
 		npm(h, true);
-		await consume();
+		await expect(consume()).rejects.toThrow("the crash recovery confirmed it");
 		expect(chainOf(h.readState()).delete.confirmed).not.toBeNull();
 	});
 });
@@ -602,18 +641,18 @@ describe("a repo GitHub doesn't call public or private", () => {
 	const silent = { [REPO]: { id: 11, fullName: REPO } };
 	const words = "GitHub doesn't say now whether the repo is public, so the approval can't be compared.";
 
-	it("voids an open whose approval said which it is", async () => {
+	it("keeps an open whose approval said which it is", async () => {
 		const { h, consume } = await single("open");
 		identities(h, silent);
-		await voids(h, consume, words);
+		await keeps(h, consume, words);
 	});
 
-	it("drops the draw of an open whose approval said which it is", async () => {
+	it("leaves the item of an open draw ready when its approval said which it is", async () => {
 		const { h, approve, draw } = await batch("open");
 		await approve();
 		identities(h, silent);
 		await expect(draw("repo")).rejects.toThrow(words);
-		expect(h.readState().grants[0]!.items.find((i) => i.name === REPO)!.status).toBe("dropped");
+		expect(h.readState().grants[0]!.items.find((i) => i.name === REPO)!.status).toBe("ready");
 	});
 
 	it("saves nothing about abort when it wasn't known at the reserve", async () => {

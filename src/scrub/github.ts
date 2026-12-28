@@ -64,6 +64,9 @@ import { limited, limitedClient, OPERATION_LIMIT_MS } from "./request-limit.ts";
 
 export { parseTimeout } from "./request-limit.ts";
 
+/** What was asked for can't be named from what GitHub answers, and asking again won't change that. */
+export class SearchCantTell extends GraphqlReadError {}
+
 /**
  * The error a GraphQL helper throws when the mutation/query has no usable data: the parsed
  * errors ride along, so the refund check can match on the structured shape (design #291 §3,
@@ -557,6 +560,11 @@ export function scrubGithub(
 		},
 		transferNode: (nodeId, oldRepoId) => transferNodeBack(octokit(), nodeId, oldRepoId, signal()),
 		findTransferredIssue: async (repoId, createdAt, leftOut = new Set()) => {
+			try {
+				secondOf(createdAt, "the recorded creation time");
+			} catch (err) {
+				throw new SearchCantTell(errMessage(err));
+			}
 			const listed = await issuesAtOf(octokit(), holding.owner, holding.repo, undefined, createdAt, signal());
 			const found = theTransferred(listed, repoId, leftOut);
 			return found && { nodeId: found.nodeId, number: found.number };
@@ -1427,7 +1435,7 @@ const placeOf = (node: Record<string, unknown>) => ({
 function originsOf(node: Record<string, unknown>): Array<number | null> {
 	const timeline = gqlObject(gqlOptional(node, "timelineItems"), "node.timelineItems");
 	const events = gqlArray(timeline, "nodes", "node.timelineItems");
-	if (events.length >= 100) throw new GraphqlReadError("an issue's list of transfers is full, so there may be more");
+	if (events.length >= 100) throw new SearchCantTell("an issue's list of transfers is full, so there may be more");
 	return events.map((event) => {
 		const id = recordOf(recordOf(event)?.fromRepository)?.databaseId;
 		return typeof id === "number" ? id : null;
@@ -1528,7 +1536,7 @@ async function issuesAtOf(
 		cursor = endCursor;
 	}
 	throw Object.assign(
-		new Error(`${owner}/${repo} has more than ${ADOPTION_PAGES * 100} issues as new as that second: the search hit its page cap`),
+		new SearchCantTell(`${owner}/${repo} has more than ${ADOPTION_PAGES * 100} issues as new as that second: the search hit its page cap`),
 		{ pageCap: true }
 	);
 }
@@ -1564,7 +1572,7 @@ export function theTransferred(listed: ListedIssue[], repoId: number, leftOut: R
 	const fit = couldBeFrom(listed, repoId, leftOut);
 	const [first] = fit;
 	if (first && (fit.length > 1 || !first.from.includes(repoId)))
-		throw new Error(`which issue came from repo id ${repoId} is ambiguous: ${fit.map((i) => i.nodeId).join(", ")}`);
+		throw new SearchCantTell(`which issue came from repo id ${repoId} is ambiguous: ${fit.map((i) => i.nodeId).join(", ")}`);
 	return first;
 }
 

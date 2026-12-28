@@ -105,13 +105,29 @@ async function drawing(step: "open" | "delete", approved: never) {
 	return { h, draw: () => h.call({ ...DRAW, grantId }) };
 }
 
+describe("unread packages keep a single approval, as unread stops do (#390)", () => {
+	it.each<Place>(["repo_delete", "session_open", "npm_ack", "batch_approve"])("%s, and the same code then passes", async (place) => {
+		const { h, consume } = await use(place, set([pkg(1)]));
+		lastLook(h, listed([pkg(1)]));
+		const id = reservationId(h);
+		read(h).mockResolvedValueOnce(unreadSet());
+		await expect(consume()).rejects.toThrow(
+			"packages is unknown, so the set cannot be compared. The reservation is still pending and nothing was spent; give the code again."
+		);
+		expect(reservationId(h)).toBe(id);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+		await consume();
+		expect(h.readState().reservation).toBeNull();
+	});
+});
+
 describe.each(["open", "delete"] as const)("a draw of %s: the order of the checks (#390)", (step) => {
 	it("48: unread packages leave the item ready and halt nothing, and the same draw then passes", async () => {
 		const { h, draw } = await drawing(step, set([pkg(1)]));
 		const before = kept(h);
 		read(h).mockResolvedValueOnce(unreadSet());
 		await expect(draw()).rejects.toThrow(
-			"the packages could not be read (got no answer reading the packages). Nothing was drawn; the item stays ready, so draw it again."
+			"got no answer reading the packages — packages is unknown, so the set cannot be compared. Nothing was drawn; the item stays ready, so draw it again."
 		);
 		expect(kept(h)).toBe(before);
 		expect(h.github.repoDelete).not.toHaveBeenCalled();
