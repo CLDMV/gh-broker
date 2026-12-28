@@ -516,11 +516,14 @@ function webhookHost(hook: Record<string, unknown>): string {
 	}
 }
 
-/** The ids of the webhooks a snapshot holds without an address. */
-function unaddressedHooks(snapshot: ChainSnapshot): string[] {
+/** The webhooks a snapshot holds without a usable address; `missing`: there is no URL at all. */
+function unaddressedHooks(snapshot: ChainSnapshot): Array<{ id: string; missing: boolean }> {
 	return snapshotRows("webhooks", snapshot.kinds.webhooks)
 		.filter((hook) => webhookHost(hook) === "")
-		.map((hook) => String(hook.id));
+		.map((hook) => {
+			const url = asRecord(hook.config)?.url;
+			return { id: String(hook.id), missing: url === undefined || url === null || url === "" };
+		});
 }
 
 /** The names in the saved settings, by kind; `undefined` without a snapshot. A kind the snapshot lacks has no key, nor
@@ -533,7 +536,7 @@ export function savedNames(snapshot: ChainSnapshot | null): Record<string, strin
 	const { webhooks, environments } = snapshot.kinds;
 	if (webhooks !== undefined) {
 		saved["webhooks.secret"] = restoreItemsOf("webhooks", snapshotRows("webhooks", webhooks).filter(hasSecret));
-		saved["webhooks.unaddressed"] = unaddressedHooks(snapshot);
+		saved["webhooks.unaddressed"] = unaddressedHooks(snapshot).map((hook) => hook.id);
 	}
 	if (environments !== undefined) {
 		const parts = notSetBack(environments).flatMap((e) => e.parts);
@@ -6589,8 +6592,7 @@ export class ScrubService implements ScrubVerbs {
 		if (hooks > 0)
 			lines.push(`the snapshot holds ${hooks} webhook(s) — they are recreated inactive; turn each on by hand when its secret is back`);
 		if (npmProvenance) lines.push("the repo has npm provenance — check the npm Trusted Publisher registration by hand");
-		const urlless = this.urllessWebhooksLine(snapshot);
-		if (urlless) lines.push(urlless);
+		lines.push(...this.urllessWebhooksLines(snapshot));
 		const waiting = waitingEnvironments({ snapshot });
 		if (waiting.length > 0) lines.push(waitingLine({ ...chain, snapshot }, waiting));
 		return lines;
@@ -6636,12 +6638,18 @@ export class ScrubService implements ScrubVerbs {
 		return `the snapshot at ${fullName} was taken by an older version and can miss settings — run abort until the issues are back (they get new numbers), then open the scrub again. settings_snapshot does not repair it. Nothing was reserved.`;
 	}
 
-	/** The ids of the webhooks the snapshot holds without a URL: GitHub's schema allows one, it
-	 * cannot be created again, and the restore skips it. Ids only, never a URL. */
-	private urllessWebhooksLine(snapshot: ChainSnapshot): string | undefined {
-		const ids = unaddressedHooks(snapshot);
-		if (ids.length === 0) return undefined;
-		return `webhook(s) ${ids.join(", ")} have no URL in the snapshot and are not recreated — check them by hand`;
+	/** The webhooks the restore skips: without a URL (GitHub's schema allows one), or with an address that can't be
+	 * read. Ids only, never a URL. */
+	private urllessWebhooksLines(snapshot: ChainSnapshot): string[] {
+		const hooks = unaddressedHooks(snapshot);
+		const line = (missing: boolean, what: string): string[] => {
+			const ids = hooks.filter((hook) => hook.missing === missing).map((hook) => hook.id);
+			return ids.length > 0 ? [`webhook(s) ${ids.join(", ")} ${what} — check them by hand`] : [];
+		};
+		return [
+			...line(true, "have no URL in the snapshot and are not recreated"),
+			...line(false, "have an address in the snapshot that can't be read, and are not recreated")
+		];
 	}
 
 	/**
