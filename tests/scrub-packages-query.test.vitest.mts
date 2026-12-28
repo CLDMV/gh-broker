@@ -13,8 +13,9 @@
  */
 
 /**
- * The destruction read's GraphQL part: pull requests and discussions. Packages are not
- * taken from it, whatever it answers: without a packages reader they are unknown (null).
+ * The destruction read's packages connection: it names its nodes, so it carries `first`,
+ * walks `pageInfo`, and compares the names with `totalCount`. Names that don't add up to
+ * the total, or that can't be read, leave the packages unknown (null), never unchanged.
  */
 
 import { describe, it, expect, vi } from "vitest";
@@ -65,7 +66,7 @@ const answer = (packages: unknown) => ({
 
 const read = (graph: GraphAnswer) => readDestructionSet(octokit(graph), "example-org", "example-repo", 11, {});
 
-describe("the GraphQL part of the destruction read", () => {
+describe("the packages connection in the destruction read", () => {
 	it("reads pull requests and discussions, and takes no packages from GraphQL", async () => {
 		const set = await read(() => answer(page(2, [])));
 		expect(set.packages).toBeNull();

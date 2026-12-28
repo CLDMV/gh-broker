@@ -339,6 +339,7 @@ export class FakeGitHub {
 	// ---- The HTTP layer -------------------------------------------------------------------
 
 	private async serve(req: IncomingMessage, res: ServerResponse): Promise<void> {
+		res.setHeader("x-oauth-scopes", "read:packages");
 		const chunks: Buffer[] = [];
 		for await (const chunk of req) chunks.push(chunk as Buffer);
 		const bodyRaw = Buffer.concat(chunks).toString("utf8");
@@ -361,7 +362,7 @@ export class FakeGitHub {
 			if (process.env.GH_BROKER_FAKE_TRACE === "1") console.error(`fake: ${method} ${url.pathname} -> ${out.status ?? 200}`);
 			this.responses.push(`${method} ${url.pathname} -> ${out.status ?? 200}`.slice(0, 120));
 			if (this.responses.length > 400) this.responses.splice(0, this.responses.length - 400);
-			res.writeHead(out.status ?? 200, { "content-type": "application/json", ...out.headers });
+			res.writeHead(out.status ?? 200, { "content-type": "application/json" });
 			res.end(out.status === 204 ? "" : JSON.stringify(out.body ?? {}));
 		} catch (err) {
 			if (process.env.GH_BROKER_FAKE_TRACE === "1") console.error(`fake: ${method} ${url.pathname} -> 500 ${(err as Error).message}`);
@@ -442,12 +443,7 @@ export class FakeGitHub {
 
 	// ---- The REST/GraphQL handlers ---------------------------------------------------------
 
-	private route(
-		method: string,
-		pathname: string,
-		bodyRaw: string,
-		query: URLSearchParams
-	): { status?: number; body?: unknown; headers?: Record<string, string> } {
+	private route(method: string, pathname: string, bodyRaw: string, query: URLSearchParams): { status?: number; body?: unknown } {
 		this.lastMiss = "";
 		const body = bodyRaw ? (JSON.parse(bodyRaw) as Record<string, unknown>) : {};
 		// Write requests record the WHOLE body (round-5 M4's L11 bullet): the nonce-scan
@@ -463,28 +459,31 @@ export class FakeGitHub {
 		const notFound = { status: 404, body: { message: "Not Found" } };
 
 		// ---- The credential's own identity ------------------------------------------------
-		if (p[0] === "user" && p.length === 1 && method === "GET")
-			return { body: { login: "scrub-bot" }, headers: { "x-oauth-scopes": "read:packages" } };
+		if (p[0] === "user" && p.length === 1 && method === "GET") return { body: { login: "scrub-bot" } };
 		if (p[0] === "orgs" && p[2] === "memberships" && p.length === 4 && method === "GET")
 			return { body: { role: "admin", state: "active", user: { login: seg(3) } } };
-		if ((p[0] === "orgs" || p[0] === "users") && p[2] === "packages" && p.length === 3 && method === "GET") {
-			const type = query.get("package_type");
+		if ((p[0] === "orgs" || p[0] === "users") && p[2] === "packages" && method === "GET" && (p.length === 3 || p.length === 5)) {
 			const rows = [...this.repos.values()]
-				.filter((r) => type === "container" && r.owner.toLowerCase() === seg(1).toLowerCase())
+				.filter((r) => r.owner.toLowerCase() === seg(1).toLowerCase())
 				.flatMap((r) =>
 					Array.from({ length: r.packages }, (_, i) => ({
 						id: r.id * 1000 + i,
 						name: `${r.name}-${i}`,
 						package_type: "container",
 						visibility: "private",
-						version_count: 1,
-						html_url: `https://github.com/orgs/${r.owner}/packages/container/package/${r.name}-${i}`,
 						repository: { id: r.id }
 					}))
 				);
+			if (p.length === 5) {
+				const one = rows.find((row) => row.package_type === seg(3) && row.name === seg(4));
+				return one ? { body: one } : notFound;
+			}
 			const page = Number(query.get("page") ?? "1");
-			return { body: rows.slice((page - 1) * 100, page * 100), headers: { "x-oauth-scopes": "read:packages" } };
+			return { body: rows.filter((row) => row.package_type === query.get("package_type")).slice((page - 1) * 100, page * 100) };
 		}
+		// Pull request 2b.
+		if (p[0] === "rate_limit" && method === "GET")
+			return { body: { resources: { core: { limit: 5000, remaining: 5000, used: 0, reset: Math.floor(Date.now() / 1000) + 3600 } } } };
 
 		// ---- The owner repo lists (round-DC): the delete confirmation's coverage proof ----
 		// The org owner's list: GET /orgs/{org}/repos?type=all, paginated. The repos whose
@@ -1292,7 +1291,8 @@ export class FakeGitHub {
 						data: {
 							repository: {
 								pullRequests: { totalCount: repo.pullRequests },
-								discussions: { totalCount: repo.discussions }
+								discussions: { totalCount: repo.discussions },
+								packages: { totalCount: repo.packages }
 							}
 						}
 					}

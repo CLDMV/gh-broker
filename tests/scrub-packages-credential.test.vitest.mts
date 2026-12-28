@@ -13,7 +13,7 @@
  *
  */
 
-/** config.scrub.packages.credential: the token of its own for reading packages (#390). */
+/** config.scrub.packages.credential: the token of its own for reading packages (#390). Nothing reads it yet. */
 
 import { describe, it, expect, afterAll } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
