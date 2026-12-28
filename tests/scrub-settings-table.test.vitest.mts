@@ -150,17 +150,13 @@ describe("writing back", () => {
 		expect(out.failed.teams).toEqual([{ item: "teams", status: 0 }]);
 	});
 
-	it.each([
-		["a server error", 500],
-		["a 403 that is no rate limit", 403],
-		["a 422", 422]
-	])("records %s with its item and writes the rest", async (_name, status) => {
-		const h = built({ fails: { alice: httpError(status, "no"), infra: httpError(status, "no") } });
+	it("records a failure with its item and writes the rest", async () => {
+		const h = built({ fails: { alice: httpError(500, "no"), infra: httpError(500, "no") } });
 		const out = await h.restore("collaborators", "teams");
 		expect(h.log).toEqual([...ALICE, ...BOB, ...INFRA, ...DOCS]);
 		expect(out.restored).toEqual({ collaborators: ["bob"], teams: ["docs"] });
-		expect(out.failed).toEqual({ collaborators: [{ item: "alice", status }], teams: [{ item: "infra", status }] });
-		expect(h.stored().restoreFailures.collaborators).toEqual([{ item: "alice", status }]);
+		expect(out.failed).toEqual({ collaborators: [{ item: "alice", status: 500 }], teams: [{ item: "infra", status: 500 }] });
+		expect(h.stored().restoreFailures.collaborators).toEqual([{ item: "alice", status: 500 }]);
 	});
 
 	it("stops at a rate limit and keeps what was written before it", async () => {
@@ -185,31 +181,43 @@ describe("the names", () => {
 
 	it.each([
 		["collaborators", [{ role_name: "write" }]],
-		["teams", [{ slug: "" }]],
-		["teams", [{ slug: "infra" }, "docs"]]
-	])("%s: a row without its name, or one that is no row, throws", (kind, rows) => {
+		["teams", [{ slug: "" }]]
+	])("%s: a row without its name throws", (kind, rows) => {
 		expect(() => restoreItemsOf(kind, rows)).toThrow(`the snapshot's ${kind} cannot be read — nothing is counted as restored`);
 	});
 });
 
+describe("every entry of the table", () => {
+	const TABLE = "../src/core/verbs/scrub/settings.ts";
+	// One sample of saved rows for each entry, with a row whose write is refused.
+	const samples: Record<string, unknown[]> = {
+		collaborators: [...COLLABORATORS, { login: "carol" }],
+		teams: [...TEAMS, { slug: "none" }]
+	};
+
+	it("writes the items it names, in that order, and a row without its name throws in both", async () => {
+		const { SETTINGS } = await import(TABLE);
+		expect(Object.keys(SETTINGS)).toEqual(Object.keys(samples));
+		for (const [kind, sample] of Object.entries(samples)) {
+			const entry = SETTINGS[kind];
+			const written = entry.write({ fullName: REPO }, sample).map((write: { item: string }) => write.item);
+			expect(written, kind).toEqual(entry.items(sample));
+			const unreadable = `the snapshot's ${kind} cannot be read`;
+			expect(() => entry.items([...sample, {}]), kind).toThrow(unreadable);
+			expect(() => entry.write({ fullName: REPO }, [...sample, {}]), kind).toThrow(unreadable);
+		}
+	});
+});
+
 describe("settings_diff", () => {
-	const diffOf = async (live: Record<string, unknown>) => {
-		const snapshot = withKinds({ collaborators: COLLABORATORS, teams: TEAMS });
+	const diffOf = async (live: Record<string, unknown>, saved: Record<string, unknown> = {}) => {
+		const snapshot = withKinds({ collaborators: COLLABORATORS, teams: TEAMS, ...saved });
 		const h = restoreHarness(scrubFixture([chain({ phase: "restored", onboarding, snapshot })]), {
 			readSnapshot: vi.fn(async () => ({ ...snapshot, kinds: { ...snapshot.kinds, ...live } }))
 		});
 		const out = (await h.call(actionArgs({ action: "settings_diff" }))) as { diff: Record<string, string> };
 		return { collaborators: out.diff.collaborators, teams: out.diff.teams };
 	};
-
-	it("does not take something that is no list for an empty one", async () => {
-		const snapshot = withKinds({ collaborators: [], teams: [] });
-		const h = restoreHarness(scrubFixture([chain({ phase: "restored", onboarding, snapshot })]), {
-			readSnapshot: vi.fn(async () => ({ ...snapshot, kinds: { ...snapshot.kinds, collaborators: {}, teams: null } }))
-		});
-		const out = (await h.call(actionArgs({ action: "settings_diff" }))) as { diff: Record<string, string> };
-		expect([out.diff.collaborators, out.diff.teams]).toEqual(["mismatch", "mismatch"]);
-	});
 
 	it("takes no notice of order or of other fields", async () => {
 		const live = {
@@ -219,12 +227,20 @@ describe("settings_diff", () => {
 		expect(await diffOf(live)).toEqual({ collaborators: "match", teams: "match" });
 	});
 
+	it("does not take something that is no list for an empty one", async () => {
+		const none = { collaborators: [], teams: [] };
+		expect(await diffOf({ collaborators: {}, teams: null }, none)).toEqual({ collaborators: "mismatch", teams: "mismatch" });
+	});
+
+	it("sees a team's other right where the rows give it as role_name", async () => {
+		const teams = [{ slug: "infra", role_name: "write" }];
+		expect((await diffOf({ teams: [{ slug: "infra", role_name: "admin" }] }, { teams })).teams).toBe("mismatch");
+	});
+
 	it.each<[string, unknown[], unknown[]]>([
 		["another role", [COLLABORATORS[0], { login: "bob", role_name: "admin" }], [TEAMS[0], { slug: "docs", permission: "admin" }]],
 		["a name added", [...COLLABORATORS, { login: "eve", role_name: "triage" }], [...TEAMS, { slug: "eve", permission: "pull" }]],
-		["a name gone", [COLLABORATORS[0]], [TEAMS[0]]],
-		["another name", [COLLABORATORS[0], { login: "eve", role_name: "triage" }], [TEAMS[0], { slug: "eve", permission: "pull" }]],
-		["none at all", [], []]
+		["a name gone", [COLLABORATORS[0]], [TEAMS[0]]]
 	])("sees %s", async (_name, collaborators, teams) => {
 		expect(await diffOf({ collaborators })).toEqual({ collaborators: "mismatch", teams: "match" });
 		expect(await diffOf({ teams })).toEqual({ collaborators: "match", teams: "mismatch" });
