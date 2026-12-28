@@ -9,6 +9,8 @@ const found = (word: string, text: string): boolean => wordsIn(list(word), [{ ki
 describe("a spelling that is found", () => {
 	it.each([
 		["capitals", "example-org", "Example-ORG"],
+		["capitals inside markdown", "example", "Ex**AM**ple"],
+		["a sign after it that reads as a number", "10.0.0.5", "10.0.0.5㋀"],
 		["a %xx piece", "db1.example.com", "db1%2Eexample%2ecom"],
 		["a %xx piece of two bytes", "müller", "m%C3%BCller"],
 		["a numeric entity", "example-org", "example&#45;org"],
