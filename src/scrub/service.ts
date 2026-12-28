@@ -5629,6 +5629,14 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/**
+	 * The failure of a move that was never sent and doesn't read as GitHub's own refusal, which
+	 * {@link neverSent} ends. One that does read so ends as a refusal of the request.
+	 */
+	private heldUnsent(outcome: Outcome): { error: unknown } | undefined {
+		return outcome.is === "unsent" && !this.isRefundable(outcome.error) ? { error: outcome.error } : undefined;
+	}
+
+	/**
 	 * The end of a move whose request never went out. `undo` takes back what the call recorded for it and gives the
 	 * op back, or says why not; a halted chain gets nothing back until root settles it.
 	 */
@@ -6549,9 +6557,9 @@ export class ScrubService implements ScrubVerbs {
 			...this.moveRules(caller, action, scope)
 		});
 		const entry = () => ({ nodeId: node.nodeId, previous: request.previous() });
-		// A refusal from before the request that reads as GitHub's own is one.
-		if (outcome.is === "unsent" && !this.isRefundable(outcome.error))
-			throw await this.neverSent(scope, `the transfer of #${before.lowest}`, outcome.error, context, async (halted) => {
+		const unsent = this.heldUnsent(outcome);
+		if (unsent)
+			throw await this.neverSent(scope, `the transfer of #${before.lowest}`, unsent.error, context, async (halted) => {
 				const words = await this.undoTransferRecord(scope, move.key, scope.session, halted ? undefined : "transfersOut", entry());
 				return halted ? `${STAYS_COUNTED}${words}` : words;
 			});
@@ -6848,9 +6856,9 @@ export class ScrubService implements ScrubVerbs {
 		});
 		if (outcome.is !== "answered" && outcome.is !== "seen") {
 			const err = "error" in outcome ? outcome.error : undefined;
-			// A refusal from before the request that reads as GitHub's own is one.
-			if (outcome.is === "unsent" && !this.isRefundable(err))
-				throw await this.neverSent(scope, `the transfer back of #${transfer.originalNumber}`, outcome.error, context, async (halted) => {
+			const unsent = this.heldUnsent(outcome);
+			if (unsent)
+				throw await this.neverSent(scope, `the transfer back of #${transfer.originalNumber}`, unsent.error, context, async (halted) => {
 					// A request that never went out leaves the order of the issues as it was.
 					const marked = await this.unmarkTransfer(scope, move.nodeId, request.previous(), { retry: retryBefore });
 					const refund = halted ? STAYS_COUNTED : await this.refundBudget(scope, scope.session, "abortTransfers");
@@ -10114,8 +10122,9 @@ export class ScrubService implements ScrubVerbs {
 			look,
 			...this.moveRules(caller, action, scope)
 		});
-		if (outcome.is === "unsent" && !this.isRefundable(outcome.error))
-			throw await this.neverSent(scope, `the transfer back of #${original}`, outcome.error, context, async (halted, replaced) => {
+		const unsent = this.heldUnsent(outcome);
+		if (unsent)
+			throw await this.neverSent(scope, `the transfer back of #${original}`, unsent.error, context, async (halted, replaced) => {
 				const unmarked = await this.unmarkTransfer(scope, sourceNodeId, request.previous());
 				// A chain that was replaced has lost the claim already.
 				const claim = replaced ? "" : await this.releaseClaim(scope, caller, action);
