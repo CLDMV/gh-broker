@@ -231,7 +231,7 @@ function isSignature(bytes: Buffer): boolean {
 
 /**
  * The text with the base64 lines of every armored signature replaced by the bytes they stand for, where the names of a
- * certificate are plain. Lines that are no signature from end to end stay as they are: decoding them would hide them.
+ * certificate are plain. Lines that aren't a signature from end to end stay, and what they decode to is read as well.
  */
 function unarmored(text: string): string {
 	const out: string[] = [];
@@ -240,12 +240,15 @@ function unarmored(text: string): string {
 		if (!block?.length) return;
 		const letters = block.map((line) => line.trim()).join("");
 		const bytes = Buffer.from(letters, "base64");
-		out.push(...(bytes.toString("base64") === letters && isSignature(bytes) ? readings(bytes) : block));
+		const whole = bytes.toString("base64") === letters && isSignature(bytes);
+		out.push(...(whole ? [] : block), ...readings(bytes));
 		block = [];
 	};
 	for (const line of text.split("\n")) {
-		if (block && /^ *[A-Za-z0-9+/]+={0,2}$/.test(line)) {
+		if (block && /^ *[A-Za-z0-9+/]+={0,2}\r?$/.test(line)) {
 			block.push(line);
+			// Padding ends what was encoded.
+			if (line.trimEnd().endsWith("=")) flush();
 			continue;
 		}
 		flush();

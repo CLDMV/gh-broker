@@ -54,7 +54,7 @@ const ANSWER_MS = 60_000;
 const NOT_THERE = /(?:remote|ERROR): Repository not found/;
 const SENT = {
 	before: "\nNothing was sent.",
-	sending: "\nThe report was sent, but no answer came, so it isn't known whether it was saved. Run the command again.",
+	sending: "\nThe report was sent, but no usable answer came, so it isn't known whether it was saved. Run the command again.",
 	answered: ""
 };
 
@@ -186,7 +186,7 @@ export async function searchCommand(argv: string[], out: Out): Promise<number> {
 	let stage: keyof typeof SENT = "before";
 	const remove = (): void => {
 		stop.abort();
-		if (folder !== undefined) rmSync(folder, { recursive: true, force: true });
+		if (folder !== undefined) rmSync(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 	};
 	// An error nothing catches runs no `finally`.
 	process.once("exit", remove);
@@ -199,7 +199,7 @@ export async function searchCommand(argv: string[], out: Out): Promise<number> {
 			throw new Error(
 				asked.text.includes("not one of this broker's scrub actions")
 					? "This broker has no search_words yet. Update the broker."
-					: printable(undefined, asked.text)
+					: asked.text
 			);
 		list = wordsOf(asked.text);
 		if (list.words.length === 0) {
@@ -214,10 +214,11 @@ export async function searchCommand(argv: string[], out: Out): Promise<number> {
 		const sent = await session.scrub({ action: "search_report", scrubToken, repo, report });
 		stage = "answered";
 		const reply = parsed(sent.text);
-		const said = printable(list, typeof reply === "string" ? reply : sent.text);
+		const said = typeof reply === "string" ? reply : sent.text;
 		if (sent.refused) throw new Error(`the broker didn't take the report: ${said}`);
 		out.log(summary(found.repo, found.wiki));
-		out.log(said);
+		// An error is cleaned where it is printed; this answer is printed here.
+		out.log(printable(list, said));
 		code = 0;
 	} catch (err) {
 		// What git and this file say is masked already, or holds nothing from elsewhere.
@@ -271,7 +272,7 @@ async function search(
 const counts = ({ counted, unread, places }: Searched): string =>
 	`${counted.commits} commits, ${counted.refs} refs and ${counted.files} file versions, of which ` +
 	`${unread.binary} binary and ${unread.large} over 20 MiB weren't read and ${unread.lfs} are LFS pointers. ` +
-	`${unread.commits} commits and ${unread.tags} tags over 20 MiB weren't read. ` +
+	`${unread.commits} commits and ${unread.tags} tags over 20 MiB weren't read, nor the file names in a tree such a tag points at. ` +
 	`${unread.encoding} texts in an unknown encoding may hide a word. Found in ${places} places.`;
 
 const NO_WIKI = { unsure: "GitHub shows none, but a switched-off one looks the same.", unread: "it couldn't be read." };
