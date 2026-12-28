@@ -391,8 +391,8 @@ describe("the refusals that name root's command name the owner's way too", () =>
 		[
 			"actions over environments that wait",
 			actionsOn,
-			{ ...publicRepo(), phase: "restored" as const },
-			"settings_restore actions is refused"
+			{ ...publicRepo(), phase: "restored" as const, restoreKinds: { environments: ["prod"] } },
+			"settings_restore actions is refused while the repo is private"
 		],
 		["actions over environments not applied", actionsOn, { phase: "restored" as const }, "settings_restore actions is refused"]
 	])("%s", async (_what, send, over, refusedFor) => {
