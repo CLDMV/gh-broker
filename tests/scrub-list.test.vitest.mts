@@ -100,7 +100,7 @@ const ready = (chain: Record<string, unknown> = {}, over: Record<string, unknown
 const summaryOf = async (h: H, args: Record<string, unknown>): Promise<string[]> => ((await h.call(args)) as { summary: string[] }).summary;
 /** The list and what follows it. */
 const listOf = (summary: string[]): string[] => {
-	const from = summary.findIndex((line) => line.startsWith("The list.") || line.startsWith("For every repo above:"));
+	const from = summary.findIndex((line) => line.startsWith("The list.") || line.startsWith("For the repos above"));
 	expect(from, summary.join("\n")).toBeGreaterThan(-1);
 	return summary.slice(from);
 };
@@ -114,19 +114,20 @@ const label = (h: H, name: string) => edit(h, (chain) => chain.snapshot.kinds.la
 
 // The delete of `ready()`: what is to be done first is a line each, by entry.
 const DO_FIRST =
-	"repo.private-fork code.old-clones code.lfs code.commit-comments issues.attachments discussions.all wiki.pages releases.notes releases.files actions.artifacts security.dismissed-alerts pages.domain people.codespaces";
+	"repo.private-fork code.old-clones code.lfs code.commit-comments issues.attachments discussions.all wiki.pages releases.notes releases.files actions.artifacts security.dismissed-alerts security.advisories security.advisory-comments security.advisory-fork pages.domain people.codespaces";
 
 const ids = (list: string): string[] => list.split(" ");
 const entry = (id: string) => INVENTORY.find((e) => e.id === id)!;
 const FOUND: Record<string, string[] | number> = {
 	"repo.private-fork": ["example-user/repo", "example-user-2/repo"],
+	"security.advisories": ["GHSA-aaaa-bbbb-cccc"],
+	"security.advisory-comments": ["GHSA-aaaa-bbbb-cccc"],
+	"security.advisory-fork": ["GHSA-aaaa-bbbb-cccc"],
 	"discussions.all": 4,
 	"releases.notes": 2,
 	"releases.files": 5,
 	"actions.artifacts": 6
 };
-/** The heading a line stands below. */
-const sectionOf = (list: string[], line: string): string => list.slice(0, list.indexOf(line)).findLast((above) => !above.startsWith("- "))!;
 const lines = (list: string): string[] =>
 	ids(list).flatMap((id) => lineText({ entry: entry(id), found: FOUND[id] }, REPO).map((line) => `- ${line}`));
 
@@ -134,9 +135,13 @@ describe("the list in a delete's approval", () => {
 	it("1: is exactly this, from its first line to END OF LIST", async () => {
 		const list = listOf(await summaryOf(ready(), DELETE));
 		expect(list).toEqual([
-			"The list. DO FIRST: 14. LOST: 31. BY HAND: 77. GITHUB DOESN'T SAY: 13. What couldn't be looked at is listed too, whether the repo has it or not.",
+			"The list. What couldn't be looked at is listed too, whether the repo has it or not.",
 			"DO FIRST, before you give the code. Afterwards it is too late",
 			...lines(DO_FIRST),
+			"- An issue that has to be written again loses these, and this version doesn't save them. Note them down before the delete; they can be set again afterwards: Type of an issue; Parent of an issue that is written again",
+			'- A move may drop or change these, and this version doesn\'t save them yet. Note them down before the issues are moved: Order of sub-issues; "Relates to"; Status of an issue',
+			"- This version saves only how many there are and doesn't restore them. Note down title, key and whether it may write, and add them again by hand: Deploy key (1) — https://github.com/example-org/repo/settings/keys",
+			"- This version doesn't read these. Look before you give the code, and note down what is there: Topics; Who may open pull requests and issues; Whether pull requests are on; Whether forking is allowed; Sponsor button; Automatic link; Open invitation; Variable for agents; Pinned environments; Ruleset; Branch protection; Rights of the workflow token; Access from other repos; Workflows from forks in a private repo; How long logs are kept; Actions policy; Name format in cloud sign-in tokens; Cache limits; Workflow that was switched off; Own search pattern; Code scanning setup; AI scan; Code quality setup; Immutable releases; Dependabot runner choice; Copilot review settings",
 			"LOST, and why",
 			"- GitHub writes or sets these itself and takes no old ones: Creation date; Internal id; Traffic statistics; Release dates (2); Release authors (2); Download counts (5); Record of webhook deliveries; Record of who bypassed a rule; Workflow runs",
 			"- GitHub sets it only when a repo is made from that one, and that would bring its content along: Link to the repo it was forked or generated from",
@@ -150,13 +155,12 @@ describe("the list in a delete's approval", () => {
 			"- The new issue is in your name and dated today. The old author and date stand there only as text, if they were written into it: Author, dates, reactions, edit history and timeline of an issue that is written again",
 			"- No call creates or sets these: Polls (4)",
 			"BY HAND, and why",
-			"- This version doesn't read these. Look before you give the code, and note down what is there: Topics, Who may open pull requests and issues, Whether pull requests are on, Whether forking is allowed, Sponsor button, Automatic link, Open invitation, Variable for agents, Pinned environments, Ruleset, Branch protection, Rights of the workflow token, Access from other repos, Workflows from forks in a private repo, How long logs are kept, Actions policy, Name format in cloud sign-in tokens, Cache limits, Workflow that was switched off, Own search pattern, Code scanning setup, AI scan, Code quality setup, Immutable releases, Dependabot runner choice, Copilot review settings",
 			"- The new repo is private. If the old one was public or internal, change it after looking at the result: Visibility — https://github.com/example-org/repo/settings",
 			"- These can only be set on the website: Social preview picture https://github.com/example-org/repo/settings; Listing on the Marketplace (2)",
 			"- The agent does these, and nothing checks that it did. Look afterwards: Branches, tags and commits; Labels, milestone and closed state of an issue that is written again; Pinned issues",
 			"- A move keeps it. An older text with the removed thing can still show there: Edit history of moved issues",
 			"- No call creates or sets these: Own discussion categories (4); Pinned discussions (4); Copilot coding agent settings",
-			"- What the delete does to each is in the approval of the delete: Packages",
+			"- GitHub may delete them with the repo or leave them without a link to it. The approval names each one after 'Packages found': Packages",
 			"- GitHub's call takes only an account name, not an address: Invitation sent to an e-mail address — https://github.com/example-org/repo/settings/access",
 			"- GitHub shows only `********`. The webhook stays switched off until it is entered and you switch it on: Secret of a webhook (1@example.com) — https://github.com/example-org/repo/settings/hooks",
 			"- GitHub doesn't say whether this repo is one of them: An App limited to chosen repos",
@@ -167,10 +171,7 @@ describe("the list in a delete's approval", () => {
 			"- GitHub's call makes a new branch and can't link one that exists: A branch linked to an issue",
 			"- The link needs the old pull request, which is gone: A pull request linked to an issue",
 			'- An issue that has to be written again loses these, and this version doesn\'t set them there yet: Assignees of a rebuilt issue; "Blocked by" of an issue that is written again; Issue fields of an issue that is written again; Pinned comment; Place of an issue on a board; Close reason; Hidden comment',
-			"- An issue that has to be written again loses these, and this version doesn't save them. Note them down before the delete; they can be set again afterwards: Type of an issue; Parent of an issue that is written again",
-			'- A move may drop or change these, and this version doesn\'t save them yet: Order of sub-issues; "Relates to"; Status of an issue',
 			"- The board stays, but this version doesn't link it to the new repo yet: Board linked to the repo",
-			"- This version saves only how many there are: deploy keys are not restored yet. Add them again by hand: Deploy key (1) — https://github.com/example-org/repo/settings/keys",
 			"- Scrub switches them off for the move, and this version doesn't switch them on again yet: Dependabot alerts; Dependabot security updates — https://github.com/example-org/repo/settings/security_analysis",
 			"- This version sets it while the new repo is still private, where GitHub offers it only with a paid product. Check it once the repo is public: Secret scanning, push protection, Advanced Security and Code Security — https://github.com/example-org/repo/settings/security_analysis",
 			"- This version doesn't switch Pages on yet. Do it once the repo is public: Pages — https://github.com/example-org/repo/settings/pages",
@@ -180,15 +181,16 @@ describe("the list in a delete's approval", () => {
 			"- GitHub doesn't document whether a move keeps it. It can contain the removed thing: An artifact attached to an issue",
 			"- This version doesn't know it, so it can't say what it is or bring it back: Field (example_setting)",
 			"COMES BACK",
-			"- Label: bug, docs",
+			"- Label: bug; docs",
 			"- Milestone: v1",
 			"- Collaborator: octo-example",
 			"- Team: core",
 			"- Webhook: 1@example.com",
 			"- Variable of the repo: REGION",
 			"- Environment: prod",
-			"- Name and owner, Description, homepage, template switch and sign-off switch, Which features are on, Merge settings and default merge messages, Default branch, Issues: 1, Issue numbers, Labels and milestone of a moved issue, Locked issues, Reactions on moved issues, Variables of environments, Organization secrets and variables for Actions and Dependabot shared with the repo, Actions on or off, and allowed actions",
-			"CHECKED, AND THERE IS NONE: Custom property, Interaction limit (public repos only), Limit on open pull requests (public repos only), Public forks (public repos only), Tags of immutable releases, Numbers of pull requests, Texts, comments and reviews of pull requests, Edit history of pull requests, Reactions on pull requests, Timeline of pull requests, Webhook without a usable address, Part of an environment's protection, App's rule on an environment, \"Administrators may bypass\" off, Approval for forks (public repos only), Private vulnerability reports (public repos only), Security advisory (public repos only), Internal comments of an advisory (public repos only), Private fork of an advisory (public repos only), Archived mark, SHA-256 format",
+			"- Name and owner; Description, homepage, template switch and sign-off switch; Which features are on; Merge settings and default merge messages; Default branch; Issues: 1; Issue numbers; Labels and milestone of a moved issue; Locked issues; Reactions on moved issues; Variables of environments; Organization secrets and variables for Actions and Dependabot shared with the repo; Actions on or off, and allowed actions",
+			"CHECKED, AND THERE IS NONE: Custom property; Tags of immutable releases; Numbers of pull requests; Texts, comments and reviews of pull requests; Edit history of pull requests; Reactions on pull requests; Timeline of pull requests; Webhook without a usable address; Part of an environment's protection; App's rule on an environment; \"Administrators may bypass\" off; Archived mark; SHA-256 format",
+			"ONLY IN PUBLIC REPOS, so not here: Interaction limit; Limit on open pull requests; Public forks; Approval for forks; Private vulnerability reports",
 			"END OF LIST"
 		]);
 	});
@@ -197,15 +199,6 @@ describe("the list in a delete's approval", () => {
 		const list = listOf(await summaryOf(ready(), DELETE));
 		const text = list.join("\n");
 		for (const { id, label: name } of INVENTORY) expect(text, id).toContain(name);
-		const start = list.indexOf("LOST, and why");
-		const grouped = list.slice(start);
-		for (const e of INVENTORY) {
-			if (!("reason" in e) || e.result === "first") continue;
-			const found = grouped.filter((line) => line.startsWith(`- ${e.reason.replace(/\.$/, "")}: `));
-			expect(found.length, e.id).toBe(new Set(found.map((line) => sectionOf(list, line))).size);
-			// What there is none of stands under CHECKED, without its reason.
-			if (found.length === 0) expect(list.at(-2), e.id).toContain(e.label);
-		}
 	});
 
 	it("3: a first open has the list without saved names, and says why", async () => {
@@ -231,8 +224,8 @@ describe("the list in a delete's approval", () => {
 		);
 		const many = await summaryOf(ready(), batch("delete"));
 		const repo = many.findIndex((line) => line.startsWith(`1. ${REPO} (id 11)`));
-		const common = many.findIndex((line) => line.startsWith("For every repo above:"));
-		expect(many.slice(repo + 1, common)).toContain("- Secret of the repo: NPM_TOKEN, DEPLOY_KEY");
+		const common = many.findIndex((line) => line.startsWith("For the repos above"));
+		expect(many.slice(repo + 1, common)).toContain("- Secret of the repo: NPM_TOKEN; DEPLOY_KEY");
 		// Below a repo's line stand names only: its counts are in the line itself.
 		expect(many.slice(repo + 1, common).filter((line) => /: \d+$/.test(line))).toEqual([]);
 		const once = many.slice(common).filter((line) => line.startsWith(reason));
@@ -319,7 +312,7 @@ describe("names and size", () => {
 	it("8: a batch puts each repo's names below its own line, and ends as before", async () => {
 		const summary = await summaryOf(three(), batch("delete", ["repo", "clean", "third"]));
 		const starts = summary.flatMap((line, i) => (/^\d\. /.test(line) ? [i] : []));
-		const common = summary.findIndex((line) => line.startsWith("For every repo above:"));
+		const common = summary.findIndex((line) => line.startsWith("For the repos above"));
 		const blocks = [summary.slice(starts[0], starts[1]), summary.slice(starts[1], starts[2]), summary.slice(starts[2], common)];
 		["first-label", "second-label", "third-label"].forEach((name, i) => {
 			expect(summary.filter((line) => line.includes(name))).toEqual([`- Label: ${name}`]);
@@ -343,18 +336,42 @@ describe("names and size", () => {
 		const summary = await summaryOf(h, batch("open", repos));
 		const common = listOf(summary).filter((line) => !line.startsWith("END OF") && !line.startsWith("Not ruled out"));
 		expect(common.join("\n").length).toBeLessThan(16_000);
-		expect(summary.filter((line) => line === "- Secret of the repo: NPM_TOKEN, DEPLOY_KEY")).toHaveLength(25);
+		expect(summary.filter((line) => line === "- Secret of the repo: NPM_TOKEN; DEPLOY_KEY")).toHaveLength(25);
 	});
 
-	it("10: names that make the text too long are refused, and nothing is reserved", async () => {
-		const h = ready({ snapshot: snapshot({ labels: named("A".repeat(30_000)) }) });
-		await expect(h.call(DELETE)).rejects.toThrow(/40,000 is the most that stays readable\. Nothing was reserved\.$/);
+	const long = (prefix: string): string[] => Array.from({ length: 1000 }, (_, i) => `${prefix}-${i}-`.padEnd(50, "x"));
+	const manyLabels = () => snapshot({ labels: named(...long("label")) });
+
+	it("M4: too many names to come back are counted, the names are in the detail, and a new one still ends it", async () => {
+		const h = ready({ snapshot: manyLabels() });
+		const result = (await h.call(DELETE)) as { summary: string[]; detail: { comesBack: Record<string, string[]> } };
+		expect(result.summary).toContain("- Label: 1000, by name in the detail");
+		expect(result.detail.comesBack.Label).toEqual(long("label"));
+		expect(result.summary.join("\n")).toContain("Secret of the repo (NPM_TOKEN, DEPLOY_KEY)");
+		label(h, "feature");
+		const use = h.call({ action: "repo_delete", reservationId: h.readState().reservation!.id, ...CODE });
+		await expect(use).rejects.toThrow("these saved settings: Label feature.");
+	});
+
+	it("M4: a batch counts them below each repo", async () => {
+		const h = ready({ snapshot: manyLabels() });
+		const result = (await h.call(batch("delete"))) as { summary: string[]; detail: { comesBack: Record<string, any> } };
+		expect(result.summary).toContain("- Label: 1000, by name in the detail");
+		expect(result.detail.comesBack[REPO].Label).toHaveLength(1000);
+	});
+
+	it("M4: names that are never counted refuse it, and the refusal names a way on", async () => {
+		const identities_ = { securityAdvisories: [], secrets: { ...SECRETS, repo: long("SECRET") } };
+		const h = ready({}, { ...FULL, identities: identities_ });
+		await expect(h.call(DELETE)).rejects.toThrow(
+			/40,000 is the most that stays readable\. Nothing was reserved\. Remove entries, take settings_snapshot again and reserve again, or run abort\.$/
+		);
 		expect(h.readState().reservation).toBeNull();
 	});
 });
 
 describe("saved settings that grew end the approval", () => {
-	const reason = "The approval didn't say these saved settings: labels:feature.";
+	const reason = "The approval didn't say these saved settings: Label feature.";
 	const single = async () => {
 		const h = ready();
 		await h.call(DELETE);
@@ -405,7 +422,7 @@ describe("saved settings that grew end the approval", () => {
 		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.halt).toBeNull();
 	});
 
-	it("13: more stars, runs, artifacts and a new field don't end it", async () => {
+	it("13: more stars, runs and a new field don't end it", async () => {
 		const { h, use } = await single();
 		reads(h, { ...FULL, stars: 90, actionsArtifacts: 6, watchers: 9, seen: { fields: ["example_setting", "another"] } });
 		await use();
@@ -451,7 +468,7 @@ describe("saved settings that grew end the approval", () => {
 });
 
 describe("manual.md leaves out what there is none of", () => {
-	const KEYS = "deploy keys are not restored yet";
+	const KEYS = "Deploy key: 1 — This version saves only how many there are";
 	const manual = (h: H): string => readFileSync(join(dirname(h.statePath), "manual.md"), "utf8");
 
 	it.each([
@@ -467,4 +484,151 @@ describe("manual.md leaves out what there is none of", () => {
 		await h.store.flush();
 		expect(manual(h)).toContain(KEYS);
 	});
+});
+
+const between = (list: string[], from: string, to: string): string[] => {
+	const start = list.findIndex((line) => line.startsWith(from));
+	const end = list.findIndex((line) => line.startsWith(to));
+	expect(start, from).toBeGreaterThan(-1);
+	expect(end, to).toBeGreaterThan(start);
+	return list.slice(start, end);
+};
+const one = (list: string[], start: string): string => {
+	const found = list.filter((line) => line.startsWith(start));
+	expect(found, start).toHaveLength(1);
+	return found[0]!;
+};
+
+describe("what there is none of, and what isn't looked at", () => {
+	const ADVISORIES = ["Security advisory", "Internal comments of an advisory", "Private fork of an advisory"];
+
+	it("M1: a private repo's advisory stands to be done first, not among what there is none of", async () => {
+		const list = listOf(await summaryOf(ready(), DELETE));
+		const todo = between(list, "DO FIRST", "LOST, and why").join("\n");
+		for (const name of ADVISORIES) expect(todo).toContain(`- ${name} GHSA-aaaa-bbbb-cccc — `);
+		expect(one(list, "CHECKED, AND THERE IS NONE: ")).not.toContain("advisory");
+	});
+
+	it("M1: a private repo's advisories read and empty are checked; unread they are to be done first", async () => {
+		const empty = { ...FULL, securityAdvisories: 0, identities: { securityAdvisories: [], secrets: SECRETS } };
+		const none = listOf(await summaryOf(ready({}, empty), DELETE));
+		expect(one(none, "CHECKED, AND THERE IS NONE: ")).toContain("Security advisory; ");
+		const unread = listOf(await summaryOf(ready({}, { ...FULL, identities: { secrets: SECRETS } }), DELETE));
+		expect(between(unread, "DO FIRST", "LOST, and why").join("\n")).toContain("- Security advisory — ");
+	});
+
+	it("M1: what only the other visibility has is not called checked", async () => {
+		const list = listOf(await summaryOf(ready(), DELETE));
+		expect(one(list, "ONLY IN PUBLIC REPOS, so not here: ")).toContain("Interaction limit; ");
+		expect(one(list, "CHECKED, AND THERE IS NONE: ")).not.toContain("Interaction limit");
+		const h = ready();
+		identities(h, false);
+		const open = listOf(await summaryOf(h, DELETE));
+		expect(one(open, "ONLY IN PRIVATE REPOS, so not here: ")).toContain("Private fork");
+	});
+
+	it("M2: the delete's approval sends nobody to the approval of the delete", async () => {
+		const summary = await summaryOf(ready(), DELETE);
+		expect(summary.join("\n")).toContain("The approval names each one after 'Packages found': Packages");
+		expect(summary.join("\n")).not.toContain("approval of the delete");
+	});
+});
+
+describe("what has to be done before the code stands first", () => {
+	const MARKED = [
+		"This version doesn't read these. Look before you give the code",
+		"Type of an issue",
+		"Note them down before the issues are moved",
+		"Note down title, key and whether it may write"
+	];
+	const check = (list: string[]): void => {
+		const todo = between(list, "DO FIRST", "LOST, and why");
+		const hand = between(list, "BY HAND, and why", "GITHUB DOESN'T SAY").join("\n");
+		for (const text of MARKED) {
+			expect(
+				list.filter((line) => line.includes(text)),
+				text
+			).toHaveLength(1);
+			expect(todo.join("\n")).toContain(text);
+		}
+		expect(todo.at(-1)).toContain("This version doesn't read these.");
+		expect(hand).not.toMatch(/before you give the code|before the delete/i);
+	};
+
+	it.each([
+		["delete", DELETE],
+		["open", FIRST_OPEN],
+		["batch delete", batch("delete")]
+	])("M3: in a %s", async (what, args) => {
+		const h = what === "open" ? harness({ chains: [] }) : ready();
+		identities(h);
+		reads(h);
+		check(listOf(await summaryOf(h, args)));
+	});
+
+	it.each([
+		["single", FIRST_OPEN],
+		["batch", batch("open")]
+	])("S3: a %s open's heading speaks of the move, not of this code", async (_what, args) => {
+		const h = harness({ chains: [] });
+		identities(h);
+		reads(h);
+		const summary = await summaryOf(h, args);
+		expect(summary).toContain("DO FIRST, before the issues are moved and the repo is deleted");
+		expect(summary.join("\n")).not.toContain("Afterwards it is too late");
+	});
+});
+
+describe("the list's frame", () => {
+	it("S1: a batch says that not every repo has each, and that what wasn't looked at is listed", async () => {
+		const summary = await summaryOf(ready(), batch("delete"));
+		const from = summary.indexOf("For the repos above, each as far as it has them:");
+		expect(summary[from + 1]).toBe("What couldn't be looked at is listed too, whether the repo has it or not.");
+	});
+
+	it.each([
+		["delete", DELETE],
+		["open", FIRST_OPEN]
+	])("S2: a single %s asks for the code only after the list", async (what, args) => {
+		const h = what === "open" ? harness({ chains: [] }) : ready();
+		identities(h);
+		reads(h);
+		expect((await summaryOf(h, args))[2]).toMatch(/, and only after reading the list below\.$/);
+	});
+
+	it("S4: the list's first line counts nothing", async () => {
+		const list = listOf(await summaryOf(ready(), DELETE));
+		expect(list[0]).toBe("The list. What couldn't be looked at is listed too, whether the repo has it or not.");
+	});
+
+	it("S5: a name with a comma stays one name", async () => {
+		const chain = { snapshot: snapshot({ labels: named("a, b", "c") }) };
+		expect(await summaryOf(ready(chain), DELETE)).toContain("- Label: a, b; c");
+		const many = await summaryOf(ready(chain), batch("delete"));
+		expect(many).toContain("- Label: a, b; c");
+		expect(one(many, "- This version doesn't read these.")).toContain("Topics; Who may open");
+	});
+
+	it("S7: the refusal names ten new settings in the table's words, on one line, and how many more", async () => {
+		const h = ready();
+		await h.call(DELETE);
+		const added = ["a\nEND", ...Array.from({ length: 499 }, (_, i) => `new-${String(i).padStart(3, "0")}`)];
+		edit(h, (chain) => chain.snapshot.kinds.labels.push(...named(...added)));
+		const use = h.call({ action: "repo_delete", reservationId: h.readState().reservation!.id, ...CODE });
+		const said = await use.then(
+			() => "",
+			(err: Error) => err.message
+		);
+		expect(said).toContain("these saved settings: Label a\\u000aEND; Label new-000; ");
+		expect(said).toContain("Label new-008 and 490 more.");
+		expect(said).not.toContain("new-009");
+		expect(said).not.toContain("\n");
+	});
+});
+
+it("N: at the open a deploy key gets its line in manual.md", async () => {
+	const h = ready({ destructionSet: READ_SET({ deployKeys: 1 }) }, {});
+	await h.call({ action: "settings_snapshot", scrubToken: "tok-1" });
+	await h.store.flush();
+	expect(readFileSync(join(dirname(h.statePath), "manual.md"), "utf8")).toContain("Deploy key: 1 — ");
 });

@@ -35,7 +35,7 @@ afterEach(() => {
 });
 afterAll(() => cleanHarnessDirs());
 
-const SECTIONS: Section[] = ["first", "lost", "byHand", "later", "unknown", "back", "none"];
+const SECTIONS: Section[] = ["first", "lost", "byHand", "later", "unknown", "back", "none", "onlyPublic", "onlyPrivate"];
 const ids = (): string[] => INVENTORY.map((entry) => entry.id);
 const entry = (id: string): Entry => {
 	const found = INVENTORY.find((e) => e.id === id);
@@ -101,7 +101,7 @@ describe("the table", () => {
 		});
 		expect(entry("packages.linked")).toMatchObject({
 			result: "hand",
-			reason: "What the delete does to each is in the approval of the delete."
+			reason: "GitHub may delete them with the repo or leave them without a link to it. The approval names each one after 'Packages found'."
 		});
 	});
 
@@ -204,10 +204,10 @@ describe("which section an entry stands in", () => {
 			const found = SECTIONS.flatMap((section) => sorted(sources)[section].map((l) => l.entry.id));
 			expect(found.sort()).toEqual(ids().sort());
 		}
-		expect(standing({ private: true }, "repo.public-forks")).toMatchObject({ section: "none", label: "Public forks (public repos only)" });
+		expect(standing({ private: true }, "repo.public-forks")).toMatchObject({ section: "onlyPublic", label: "Public forks" });
 		expect(standing({ private: false }, "repo.private-fork")).toMatchObject({
-			section: "none",
-			label: "Private fork (private repos only)"
+			section: "onlyPrivate",
+			label: "Private fork"
 		});
 		expect(standing({ private: false }, "repo.public-forks")).toMatchObject({ section: "lost", label: "Public forks" });
 		expect(standing({}, "repo.private-fork").section).toBe("first");
@@ -221,7 +221,8 @@ describe("which section an entry stands in", () => {
 
 	it("5: a line per name, one for a count, one without either, with its page", () => {
 		const keys = entry("people.deploy-keys");
-		const reason = "This version saves only how many there are: deploy keys are not restored yet. Add them again by hand.";
+		const reason =
+			"This version saves only how many there are and doesn't restore them. Note down title, key and whether it may write, and add them again by hand.";
 		expect(lineText({ entry: keys, found: 2 })).toEqual([`Deploy key: 2 — ${reason} (settings/keys)`]);
 		expect(lineText({ entry: keys, found: undefined }, "example-org/repo")).toEqual([
 			`Deploy key — ${reason} https://github.com/example-org/repo/settings/keys`
