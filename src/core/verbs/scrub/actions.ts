@@ -99,6 +99,9 @@ const inputTexts = (description: string): Arg<Record<string, string>> => ({
 	}
 });
 
+/** The kinds of halt. */
+export const HALT_KINDS = ["foreign", "gone", "shift", "squat", "batch-refused", "batch-identity"] as const;
+
 /** The snapshot's kinds. */
 const RESTORE_KINDS = [
 	"labels",
@@ -149,6 +152,16 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 				)
 			),
 			continuation: optional(flag('kind "open": true when this opens a continuation session of an existing chain; a batch refuses it')),
+			settle: optional(
+				objectOf({
+					halts: optional(
+						listOf(oneOf(HALT_KINDS), "every halt the chain holds, by kind, as a set", {
+							empty: true
+						})
+					),
+					lost: optional(flag("true when the recreated repo is gone too: with a halt other than squat"))
+				})
+			),
 			accept: optional(
 				losses(
 					'kinds "open" (not a continuation, which needs none) and "delete": losses the call takes on, shown in the approval. "release.tags": the tags of immutable releases can never be used again under the repo name. A batch names it per item.'
@@ -192,12 +205,13 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 		choose: {
 			by: "kind",
 			cases: {
-				open: { takes: ["owner", "repo", "scrubId", "budgets"], may: ["continuation", "accept"] },
+				open: { takes: ["owner", "repo", "scrubId", "budgets"], may: ["continuation", "accept", "settle"] },
 				delete: { takes: ["owner", "repo"], may: ["accept", "pulls"] },
 				npm_ack: { takes: ["owner", "repo", "packages"] },
 				batch: {
 					takes: ["scrubId", "step", "items"],
 					refuses: {
+						settle: 'reserve: "settle" comes with a continuation open, not with the batch kind',
 						continuation: "reserve: a continuation open is a §3b reservation, not a batch — reserve it without the batch kind",
 						accept: 'reserve: "accept" belongs on each item in "items"'
 					},

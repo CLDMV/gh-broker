@@ -58,6 +58,7 @@ import {
 } from "./store.ts";
 import type { ScrubRepoIds } from "./setup.ts";
 import {
+	isHaltKind,
 	effectiveNow,
 	type BatchGrantItem,
 	type BatchStep,
@@ -94,7 +95,16 @@ import { MARKER_TICK_MS, MarkerKeeper, markerSignature } from "./marker.ts";
 import type { SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import { givenUp, SearchCantTell, type ScrubGithub } from "./github.ts";
 import { Pacer } from "./pacer.ts";
-import { ACTIONS, dispatchLater, dispatchRefusal, isOnboardingEntry, phaseRefusal, resumeCommand, type ActionName } from "./phases.ts";
+import {
+	ACTIONS,
+	dispatchLater,
+	dispatchRefusal,
+	isOnboardingEntry,
+	phaseRefusal,
+	resumeCommand,
+	haltsOf,
+	type ActionName
+} from "./phases.ts";
 import {
 	endChain,
 	liveShares,
@@ -153,7 +163,21 @@ import { archiveHolds } from "./store.ts";
 import { furtherSessionText } from "./session-text.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
 import { batchList, comesBack, handLines, listBlocks, type Sources } from "./inventory.ts";
-import { actionsOnRefusal, byPerson, unreadWhy, waivableByPerson, waived, waiveRefusal, waiveWords, type RepoPrivacy } from "./settle.ts";
+import {
+	actionsOnRefusal,
+	byPerson,
+	lookForSettle,
+	settled,
+	stillAsked,
+	unreadWhy,
+	waivableByPerson,
+	waived,
+	waiveRefusal,
+	waiveWords,
+	type RepoPrivacy,
+	type Settle,
+	type SettleSeen
+} from "./settle.ts";
 
 export { restartedRecreate } from "./settle.ts";
 import { errMessage, errStatus, isRecord, isRecordArray, iso, secondOf } from "./narrow.ts";
@@ -172,6 +196,8 @@ import {
 	approvedChange,
 	approvedItem,
 	approvedOf,
+	settleChanged,
+	unsaid,
 	repoFact,
 	stillApproved,
 	setRefusal,
@@ -197,6 +223,7 @@ import {
 	withoutOwnDelete
 } from "./unanswered.ts";
 import {
+	lookById,
 	backRepoId,
 	confirmMove,
 	lookAt,
@@ -332,6 +359,8 @@ interface OpenSection1 {
 		chains: ChainRecord[];
 	};
 	chain: ChainRecord;
+	/** What the halts stood on, for a reservation that settles them. */
+	seen: SettleSeen | undefined;
 	/** The chain had no sessions yet: this open takes the snapshot. */
 	firstOpen: boolean;
 	acquired: boolean;
@@ -353,9 +382,20 @@ interface OpenOutcome {
  * fall-through. */
 const NODE_ID_TOOLS = new Set(["minimize_comment", "resolve_review_thread", "reply_review_thread"]);
 
+/** The start of a further session's line about where the scrub stands, where its code settles something first. */
+const firstSettles = (things: Record<string, string>): string => {
+	const count = Object.keys(things).length - 1;
+	return `First it settles ${count} ${count === 1 ? "thing" : "things"}, listed below. `;
+};
+
+/** A scrub record that was there a moment ago. */
+const refuseVanished = (context: ScrubAudit): never => {
+	throw new ScrubRefusal("the scrub's record vanished while the checks ran — refusing fail closed", { scrub: context });
+};
+
 /** What a call that just halted a chain says: why, and root's way out. */
 const haltedWords = (why: string, name: string, kind: HaltRecord["kind"]): string =>
-	`${sentence(why)} The chain is halted; the recovery is root's "${resumeCommand(name, kind)}"`;
+	`${sentence(why)} The chain is halted; the recovery is root's "${resumeCommand(name, kind)}". Or reserve a further session with settle: { halts: ["${kind}"] }. The code for it is the approval.`;
 
 /** What a save that failed says of a move back GitHub answered. */
 const transferredBack = (original: number, landed: number | string): string => `issue #${original} was transferred back as #${landed}`;
@@ -1655,6 +1695,7 @@ export class ScrubService implements ScrubVerbs {
 				{ scrub: { action: "reserve" } }
 			);
 		const continuation = rawArgs.continuation === true;
+		const settle = rawArgs.settle === undefined ? undefined : this.parseSettle(rawArgs.settle, continuation);
 		const accepted = acceptsTags(rawArgs.accept);
 		const budgets = this.parseBudgets(rawArgs.budgets);
 		const sum = Object.values(budgets).reduce((a, b) => a + b, 0);
@@ -1765,6 +1806,7 @@ export class ScrubService implements ScrubVerbs {
 			});
 		}
 		const tokenHash = hashToken(token);
+		const seen = settle && (await this.lookToSettle({ scrubId, fullName, identity, tokenHash, user: caller.user }, settle));
 
 		const claimed = await this.store.run(() => {
 			let state = this.mustRead();
@@ -1783,6 +1825,7 @@ export class ScrubService implements ScrubVerbs {
 			// after the delete) — by the recorded name alone.
 			const found = identity ? this.findChains(state, fullName, identity.id) : this.findChains(state, fullName, -1);
 			let chain: ChainRecord | undefined;
+			let settling: { things: Record<string, string>; lines: string[] } | undefined;
 			if (continuation) {
 				const mine = found.filter((f) => f.scrubId === scrubId);
 				const mineEntry = mine[0];
@@ -1807,10 +1850,20 @@ export class ScrubService implements ScrubVerbs {
 					});
 				// PC (design #291 §4c): a halted chain reserves nothing — any kind, continuations
 				// included; the recovery is root's resume, never a new reservation.
-				if (stopOf("halted", "open reserve")(chain))
+				if (!settle && stopOf("halted", "open reserve")(chain))
 					throw new ScrubRefusal(`the chain is halted: ${this.haltReason(chain)} — nothing was reserved.`, {
 						scrub: { action: "reserve", scrubId, chain: chain.oldName, target: fullName }
 					});
+				if (settle && seen) {
+					const context = { scrub: { action: "reserve", scrubId, chain: chain.oldName, target: fullName } };
+					this.checkInFlightAt(fullName, context.scrub);
+					const found = settled(chain, settle, seen, now, "Nothing was reserved.");
+					if ("refused" in found) throw new ScrubRefusal(found.refused, context);
+					this.refuseTooLong([{ settled: found.lines }], [], { batch: false }, context);
+					// Everything below is worked out from the settled chain: the session does what that chain allows.
+					chain = found.chain;
+					settling = found;
+				}
 				if (!this.liveIsChains(chain, identity))
 					throw new ScrubRefusal(
 						`the repo at ${fullName} (id ${identity?.id}) is neither the chain's old id (${chain.oldId}) nor its new id. Nothing was reserved.`,
@@ -1905,9 +1958,10 @@ export class ScrubService implements ScrubVerbs {
 				budgets,
 				sessionLengthSeconds: length,
 				continuation,
+				...(settle ? { settle } : {}),
 				globalShare: share,
 				destructionSet: destruction,
-				said: saidOf({ open: { identity, stands: further?.stands, silent: further?.silent ?? false } })
+				said: saidOf({ open: { identity, stands: further?.stands, silent: further?.silent ?? false, settle: settling?.things } })
 			};
 			// A further session's text says where the scrub stands: it has no list and names no packages.
 			const list =
@@ -1924,7 +1978,7 @@ export class ScrubService implements ScrubVerbs {
 				session,
 				target: `${fullName}${identity ? ` (id ${identity.id})` : ""}`
 			};
-			return { reservation, createdAt, identity, chain, audit, further, list };
+			return { reservation, createdAt, identity, chain, audit, further, list, settling };
 		});
 
 		// The mutex is released: the wait runs outside it, so other sessions' ops never stall.
@@ -1939,13 +1993,95 @@ export class ScrubService implements ScrubVerbs {
 				chainPhase: claimed.chain?.phase,
 				recorded: [recordedFor("open", claimed.chain)],
 				...claimed.list,
+				...(claimed.settling ? { blocks: [{ settled: claimed.settling.lines }] } : {}),
 				further:
 					claimed.further && claimed.chain
-						? { ...claimed.further, oldId: claimed.chain.oldId, phase: advance(claimed.chain).phase }
+						? {
+								...claimed.further,
+								matter: `${claimed.settling ? firstSettles(claimed.settling.things) : ""}${claimed.further.matter}`,
+								oldId: claimed.chain.oldId,
+								phase: advance(claimed.chain).phase
+							}
 						: undefined
 			}),
 			audit: claimed.audit
 		};
+	}
+
+	private parseSettle(raw: unknown, continuation: boolean): Settle {
+		const value = asRecord(raw);
+		const halts = value?.halts === undefined ? [] : Array.isArray(value.halts) ? value.halts : [undefined];
+		const kinds = halts.filter(isHaltKind);
+		const lost = value?.lost === true;
+		const why =
+			kinds.length !== halts.length || Object.keys(value ?? {}).some((key) => key !== "halts" && key !== "lost")
+				? 'takes "halts", a list of halt kinds, and "lost"'
+				: !continuation
+					? "comes only with a continuation"
+					: kinds.length === 0
+						? "needs at least one halt"
+						: new Set(kinds).size !== kinds.length
+							? "names a halt twice"
+							: lost && kinds.includes("squat")
+								? 'takes no "lost" with a squat halt, which starts over by itself'
+								: undefined;
+		if (why) throw new ScrubRefusal(`scrub reserve: "settle" ${why}. Nothing was reserved.`, { scrub: { action: "reserve" } });
+		return { halts: kinds, ...(lost ? { lost: true } : {}) };
+	}
+
+	/**
+	 * The reads of a reserve with `settle`, for the caller's own chain only; the section after them refuses anyone
+	 * else's. Open moves and an unconfirmed delete are looked up first, and what has happened is recorded.
+	 */
+	private async lookToSettle(
+		at: { scrubId: string; fullName: string; identity: RepoIdentity | undefined; tokenHash: string; user: string },
+		settle: Settle
+	): Promise<SettleSeen | undefined> {
+		const state = this.mustRead();
+		const scrub = state.scrubs[at.scrubId];
+		const mine = this.findChains(state, at.fullName, at.identity?.id ?? -1).find((f) => f.scrubId === at.scrubId);
+		if (!scrub || scrub.tokenHash !== at.tokenHash || mine?.chain.agent !== at.user) return undefined;
+		const context: ScrubAudit = { action: "reserve", scrubId: at.scrubId, chain: mine.chain.oldName, target: at.fullName };
+		const scope = { scrub, chain: mine.chain };
+		const release = this.enterInFlight(mine.chain.oldId, "reserve", at.fullName, context);
+		try {
+			// A shift halt records its own move, which stays open until the halt is settled.
+			const own = new Set(haltsOf(mine.chain).flatMap((h) => (h.kind === "shift" && h.nodeId ? [h.nodeId] : [])));
+			await this.look("reserve", scope, context, (move) => !own.has(move.nodeId), true);
+			if (awaitsConfirm(mine.chain) && !at.identity) await this.confirmUnanswered(scope);
+			const chain = this.startedChain(this.mustRead(), scope)?.chain ?? mine.chain;
+			return await this.readOrRefuse("what the halts stand on", { scrub: context }, () => this.seeToSettle(scrub, chain, settle));
+		} finally {
+			release();
+		}
+	}
+
+	/** A delete that never got an answer, whose repo the name and the owner's list both show gone, is recorded. */
+	private async confirmUnanswered({ scrub, chain }: { scrub: ScrubRecord; chain: ChainRecord }): Promise<void> {
+		const [owner = ""] = chain.oldName.split("/");
+		const where = await whereIs(this.gh, { owner, id: chain.oldId, name: chain.oldName, ownerType: chain.ownerType }, { name: "free" });
+		if (where.is !== "gone") return;
+		await this.store.run(() => {
+			const state = this.mustRead();
+			const now = this.startedChain(state, { scrub, chain })?.chain;
+			if (now && awaitsConfirm(now)) this.writeChain(state, scrub.scrubId, confirmDelete(now, this.now(), false));
+		});
+	}
+
+	/** What settling the chain's halts is judged by, read from GitHub. */
+	private seeToSettle(scrub: ScrubRecord, chain: ChainRecord, settle: Settle): Promise<SettleSeen> {
+		const gh = this.gh;
+		return lookForSettle(chain, settle, {
+			identity: (fullName) => gh.identity(fullName),
+			ownerListHas: async (fullName, id, ownerType) => {
+				const [owner = ""] = fullName.split("/");
+				return ownerList(gh, { owner, id, ownerType });
+			},
+			holdingRepoId: async () => this.holdingIdFor("settle's look"),
+			issueNodeById: (id) => gh.issueNodeById(id),
+			lookById: (move) => lookById(this.lookContext({ scrub, chain }, "reserve", undefined, chain), move),
+			issueAt: (fullName, number) => gh.issueAt(fullName, number)
+		});
 	}
 
 	/** A read the reserve needs: when it throws (a failed request, or an answer the reader
@@ -4697,6 +4833,16 @@ export class ScrubService implements ScrubVerbs {
 					`the live repo at ${fullName} is id ${identity.id}, not the reserved id ${openReservation.repoId} — the name changed hands since the reserve`
 				);
 		}
+		// What the halts stand on, read again: a failed read keeps the approval.
+		const settle = openReservation.settle;
+		const seen =
+			settle && started
+				? await this.approvalRead(
+						context,
+						() => this.seeToSettle(pre.state.scrubs[openReservation.scrubId] ?? refuseVanished(context), started, settle),
+						(err) => `what the halts stand on could not be read (${err})`
+					)
+				: undefined;
 		// The holding reads only when the lock is not already held: a continuation whose
 		// scrub holds the lock doesn't depend on them.
 		const lockHeld = pre.state.scrubs[openReservation.scrubId]?.holdingLock != null;
@@ -4744,7 +4890,8 @@ export class ScrubService implements ScrubVerbs {
 					marker,
 					maxNumber,
 					run,
-					startNonce
+					startNonce,
+					seen
 				)
 			);
 			release = section1.release;
@@ -4803,11 +4950,14 @@ export class ScrubService implements ScrubVerbs {
 		marker: { sha: string; content: HoldingMarker } | undefined,
 		maxNumber: number | undefined,
 		running: { cancelled: boolean },
-		startNonce: string | undefined
+		startNonce: string | undefined,
+		seen: SettleSeen | undefined
 	): Promise<OpenSection1> {
 		return this.store.run(() => {
 			// What the checks work out, for the write after the code.
 			let chain: ChainRecord | undefined;
+			let judged: ChainRecord | undefined;
+			let things: Record<string, string> | undefined;
 			let record:
 				| {
 						scrubId: string;
@@ -4859,7 +5009,7 @@ export class ScrubService implements ScrubVerbs {
 					// PC (design #291 §4c): no code is ever spent against a halted chain.
 					const foundNow = identity ? this.findChains(state, fullName, identity.id) : this.findChains(state, fullName, -1);
 					const haltNow = (r2.continuation ? foundNow.find((f) => f.scrubId === r2.scrubId)?.chain : foundNow[0]?.chain) ?? undefined;
-					if (haltNow && stopOf("halted", "session_open lock")(haltNow))
+					if (haltNow && !(r2.continuation && r2.settle) && stopOf("halted", "session_open lock")(haltNow))
 						refuseHere(`the chain is halted: ${this.haltReason(haltNow)} — nothing was spent`);
 
 					// The chain (design #291 §3/§4): a continuation resolves its own chain; a first
@@ -4888,7 +5038,17 @@ export class ScrubService implements ScrubVerbs {
 						if (startNonce !== undefined && foundChain.nonce !== startNonce)
 							refuseHere(`the chain this call started on at ${fullName} was replaced while the repo was read — nothing was opened`);
 						if (foundChain.agent !== caller.user) refuseHere(`the chain belongs to agent ${foundChain.agent}`);
-						if (identity && !this.liveIsChains(foundChain, identity))
+						// What the session starts on: the chain as the code would settle it. Nothing of that is saved here.
+						judged = foundChain;
+						things = undefined;
+						if (r2.settle) {
+							if (!seen) return refuseHere("what the halts stand on was not read");
+							const found = settled(foundChain, stillAsked(r2.settle, foundChain), seen, now, "Nothing was settled.");
+							if ("refused" in found) return refuseHere(settleChanged([found.refused]));
+							judged = found.chain;
+							things = found.things;
+						}
+						if (identity && !this.liveIsChains(judged, identity))
 							refuseHere(`the live repo (id ${identity.id}) is neither the chain's old id (${foundChain.oldId}) nor its new id`);
 						const scrubRecord = state.scrubs[r2.scrubId];
 						if (!scrubRecord) refuseHere("the scrub's record vanished while the checks ran — refusing fail closed");
@@ -4969,9 +5129,17 @@ export class ScrubService implements ScrubVerbs {
 					// Asked last: what the approval's sentences said, worked out again from what holds now.
 					const further =
 						r2.continuation && chain
-							? this.furtherFor(state, chain, { scrubId: r2.scrubId, budgets: r2.budgets, identity, now: this.effectiveNow(state) })
+							? this.furtherFor(state, judged ?? chain, {
+									scrubId: r2.scrubId,
+									budgets: r2.budgets,
+									identity,
+									now: this.effectiveNow(state)
+								})
 							: undefined;
-					const notSaid = stopOf("unsaid", "session_open lock")(approvedOf(r2), saidOf({ open: { identity, stands: further?.stands } }));
+					const notSaid = stopOf("unsaid", "session_open lock")(
+						approvedOf(r2),
+						saidOf({ open: { identity, stands: further?.stands, settle: things } })
+					);
 					if (notSaid && !notSaid.keeps) refuseHere(notSaid.text);
 					// After the code a kept refusal isn't true any more: it voids.
 					const unfinished = this.toVoid(r2, setWhy ?? notSaid, context);
@@ -5011,6 +5179,7 @@ export class ScrubService implements ScrubVerbs {
 			return {
 				release,
 				record,
+				seen,
 				chain: opening,
 				firstOpen: opening.phase === "open" && opening.snapshot === null,
 				acquired,
@@ -5137,13 +5306,14 @@ export class ScrubService implements ScrubVerbs {
 		state: ScrubState,
 		action: string,
 		sent: StartScope,
-		done = "what this call did on GitHub is not recorded in it"
+		done = "what this call did on GitHub is not recorded in it",
+		halted = false
 	): { scrub: ScrubRecord; chain: ChainRecord } {
 		const context: ScrubAudit = { action, scrubId: sent.scrub.scrubId, chain: sent.chain.oldName, target: sent.chain.oldName };
 		const found = this.startedChain(state, sent);
 		if (!found)
 			throw new ScrubRefusal(`the chain this call started on at ${sent.chain.oldName} is no longer open — ${done}`, { scrub: context });
-		if (isHalted(found.chain))
+		if (!halted && isHalted(found.chain))
 			throw new ScrubRefusal(`the chain is halted: ${this.haltReason(found.chain)} — ${done}`, {
 				scrub: context
 			});
@@ -5676,10 +5846,10 @@ export class ScrubService implements ScrubVerbs {
 		action: string,
 		context: ScrubAudit,
 		arrivals: readonly Arrival[],
-		{ end = false, did = "" } = {}
+		{ end = false, did = "", halted = false } = {}
 	): Promise<ChainPhase> {
 		const { phase, halt } = await this.savingAnswer(did, (state) => {
-			const scope2 = this.resolveSentScope(state, action, scope);
+			const scope2 = this.resolveSentScope(state, action, scope, undefined, halted);
 			const taken = recordedNodes(state);
 			const lost = arrivals.flatMap((a) => (a.searched ? a.nodes : [])).find((n) => n.nodeId !== undefined && taken.has(n.nodeId));
 			if (lost)
@@ -5712,22 +5882,31 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** What `settleMoves` reads and writes for a call. */
-	private moveHost(scope: StartScope, action: string, context: ScrubAudit): MoveHost {
+	private moveHost(scope: StartScope, action: string, context: ScrubAudit, halted = false): MoveHost {
 		return {
 			recorded: () => this.startedChain(this.mustRead(), scope)?.chain,
-			context: (unsent) => this.lookContext(scope, action, unsent ? "nothing was spent or sent" : undefined),
+			context: (unsent) => {
+				const chain = halted ? this.startedChain(this.mustRead(), scope)?.chain : undefined;
+				return this.lookContext(scope, action, unsent ? "nothing was spent or sent" : undefined, chain);
+			},
 			save: async (arrivals, sent) => {
 				const landed = arrivals.flatMap((a) => a.nodes.map((n) => `#${n.number}`)).join(", ");
 				const where = sent?.to === "holding" ? "to holding" : `back as ${landed}`;
 				const did = sent ? `issue #${sent.record.originalNumber} was transferred ${where}` : "";
-				await this.saveArrivals(scope, action, context, arrivals, { did });
+				await this.saveArrivals(scope, action, context, arrivals, { did, halted });
 			}
 		};
 	}
 
 	/** Look up the open moves of `about` and record what has arrived, without sending anything. */
-	private look(action: string, scope: StartScope, context: ScrubAudit, about: (move: OpenMove) => boolean = () => true): Promise<Settled> {
-		return settleMoves(this.moveHost(scope, action, context), about, undefined, this.now());
+	private look(
+		action: string,
+		scope: StartScope,
+		context: ScrubAudit,
+		about: (move: OpenMove) => boolean = () => true,
+		halted = false
+	): Promise<Settled> {
+		return settleMoves(this.moveHost(scope, action, context, halted), about, undefined, this.now());
 	}
 
 	/** The same, and at most one issue that is still where it was is moved on. */
@@ -6543,7 +6722,20 @@ export class ScrubService implements ScrubVerbs {
 			// being live here — otherwise a crashed session and its continuation would both
 			// hold the whole cap and the earlier session's length math would starve it.
 			const recorded = snapshot ? this.recordSnapshot(section1.record.scrubId, chain, snapshot, now, SNAPSHOT_FORMAT) : undefined;
-			const changed = approvedChange(openR2, chain, {
+			// Settled on the chain as it is now, and compared once more: the settled chain, the session and the code's use
+			// are one save, and until it the halts stand.
+			let judged = chain;
+			const manual: string[] = [];
+			if (openR2.settle && section1.seen) {
+				const found = settled(chain, stillAsked(openR2.settle, chain), section1.seen, now, "Nothing was settled.");
+				const changes =
+					"refused" in found ? settleChanged([found.refused]) : unsaid(approvedOf(openR2), { ...openR2.said, settle: found.things })?.text;
+				if (changes !== undefined || "refused" in found)
+					this.voidHere(state, changes ?? "What was approved has changed", context, section1.otpAudit);
+				judged = found.chain;
+				manual.push(...found.manual);
+			}
+			const changed = approvedChange(openR2, judged, {
 				now,
 				live: (session) => sessionIsLive(chain, session, state, now),
 				...(recorded ? { recorded } : {})
@@ -6568,6 +6760,8 @@ export class ScrubService implements ScrubVerbs {
 						}
 					}
 				});
+				for (const line of manual)
+					this.manualLine(section1.record.scrubId, opened.oldName, `${line} (settled by the owner in reservation ${openR2.id})`);
 				// The crash point: the write landed — the session row, the snapshot and the
 				// phase are on disk; the session is live and nothing else has happened yet.
 				await crashPoint("session");

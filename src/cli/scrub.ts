@@ -89,12 +89,11 @@ import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
 import { actionsSwitch, advance, settingsLeft, switchLeft, unsettledAccess } from "../scrub/service.ts";
 import {
-	heldRefusal,
+	liftLine,
+	lookAt,
 	requireOffOwnerList,
-	restartRefusal,
 	staysUndone,
 	waived,
-	haltsTaken,
 	liftHalts,
 	type HaltDetail,
 	type LiftRefusal,
@@ -121,8 +120,7 @@ import {
 	unconfirmedLine,
 	withTransfer,
 	withoutTransfer,
-	type LookContext,
-	type OpenMove
+	type LookContext
 } from "../scrub/moves.ts";
 
 /** What each scrub command takes: how many words, which flags take a value, which are switches. */
@@ -336,14 +334,6 @@ function saveChain(config: ConfigLayer, d: ScrubDeps, read: ChainRead, after: Ch
 	saveWithLine(d, config, read.path, withChain(read, after), read.seen, line);
 }
 
-/** Why the repo isn't started over when an issue on its way into it is not found, and the ways to go on. */
-function lostMoveWays(chain: ChainRecord, { nodeId, record }: OpenMove): string {
-	const name = shellQuote(chain.oldName);
-	const lost = `if it was deleted, run "sudo gh-broker scrub resolve ${name} ${shellQuote(nodeId)} --gone --reason <text>" and then this again`;
-	const elsewhere = "if it is in another repo, move it into the holding repo on GitHub and then run this again";
-	return `issue #${record.originalNumber} was being moved into the recreated repo, which is gone, and it is not found in the holding repo: ${lost}; ${elsewhere}; otherwise, retire the chain: sudo gh-broker scrub retire ${name}`;
-}
-
 /**
  * `sudo gh-broker scrub resume <chain> --accept-shift | --after-squat` (design #291 §4c,
  * Halt and resume): the only recovery after the delete. --accept-shift applies the halt's
@@ -367,43 +357,29 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 	const { chain } = read;
 	const halts = haltsOf(chain);
 	const way: ResumeWay = acceptShift ? "--accept-shift" : afterSquat ? "--after-squat" : "--after-batch";
-	const mine = haltsTaken(chain, way);
-	// Read only where the answer decides something: a squatter halt, or a recreated repo that may be gone.
-	let there = afterSquat && (mine.length > 0 || chain.newId !== null) ? await d.identity(chain.oldName) : undefined;
-	// Why a recreated repo that is gone isn't started over; a squatter halt is still cleared then.
-	let why = afterSquat ? restartRefusal(chain) : undefined;
-	// Moves into a recreated repo that is gone can't arrive any more.
-	let gone: OpenMove[] = [];
-	let startOver = false;
-	if (afterSquat && chain.newId !== null && !there && why === undefined) {
-		await requireOffOwnerList(chain, chain.newId, "nothing is started over", d);
-		why = await heldRefusal(chain, {
-			holdingRepoId: () => readFor("read the holding repo", () => d.holdingRepoId()),
-			issueNodeById: (id) => readFor(`read node ${id}`, () => d.issueNodeById(id))
-		});
-		// An issue on its way into it has to be in the holding repo still.
-		gone = openMoves(chain, Number.POSITIVE_INFINITY).filter((m) => m.to === "back");
-		if (gone.length > 0) {
-			const holding = await holdingForLook(d);
-			const context = lookContext(
-				d,
-				() => read.state,
-				read.scrub.scrubId,
-				() => chain,
-				holding
+	let holding: Promise<HoldingId> | undefined;
+	const seenThere = await lookAt(chain, way, {
+		identity: (fullName) => d.identity(fullName),
+		ownerListHas: (fullName, id, ownerType) => d.ownerListHas(fullName, id, ownerType),
+		holdingRepoId: () => readFor("read the holding repo", () => d.holdingRepoId()),
+		issueNodeById: (id) => readFor(`read node ${id}`, () => d.issueNodeById(id)),
+		lookById: async (move) => {
+			const known = await (holding ??= holdingForLook(d));
+			return lookById(
+				lookContext(
+					d,
+					() => read.state,
+					read.scrub.scrubId,
+					() => chain,
+					known
+				),
+				move
 			);
-			for (const move of gone) {
-				const seen = await lookById(context, move);
-				if (seen.is !== "there") why = lostMoveWays(chain, move);
-			}
 		}
-		there = await d.identity(chain.oldName); // last before the save: the name is still free
-		startOver = !there && why === undefined;
-	}
-	const stays = afterSquat && chain.newId !== null && !there ? why : undefined;
-	// For `batch-identity` the repo is read again, and only then.
-	const still = mine.some((h) => h.kind === "batch-identity") && afterBatch ? await d.identity(chain.oldName) : undefined;
-	const lift = liftHalts(chain, way, { there, startOver, gone, still });
+	});
+	const { there, still, why } = seenThere;
+	const stays = way === "--after-squat" && chain.newId !== null && !there ? why : undefined;
+	const lift = liftHalts(chain, way, seenThere);
 	if ("refused" in lift) {
 		const other =
 			halts.length === 0 && there ? ` — ${there.fullName} (id ${there.id}) answers at the name, so nothing is started over` : "";
@@ -428,25 +404,18 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		throw new Error(sentence(lift));
 	}
 	const { chain: updated, lifted, remaining } = lift;
-	let line: string | undefined;
+	const line = liftLine(chain, lift);
 	let said: string;
 	if (lift.took === "batch") {
 		const kinds = lifted.map((h) => h.kind).join(", ");
-		line = `${chain.oldName}: the batch halt(s) lifted (${kinds}); ${remaining.length} halt(s) remain`;
 		said = `resumed ${chainName}: removed ${kinds}${remaining.length > 0 ? `; ${remaining.length} halt(s) remain (the chain stays halted)` : "; the chain is unhalted"}.`;
 	} else if (lift.took === "restart") {
-		line = `${chain.oldName}: the recreated repo (id ${chain.newId}) is gone; the chain is back in deleted, with what was recorded about restoring it, its secrets and its onboarding dropped`;
 		said = `resumed ${chainName}: the recreated repo (id ${chain.newId}) is gone, so the chain is back in deleted and repo_create starts a new one.`;
 	} else if (lift.took === "squat") {
 		said = `resumed ${chainName}: the squatter halt is cleared.${stays === undefined ? "" : ` The recreated repo is gone and is not started over: ${stays}`}`;
 	} else {
 		const { halt } = lift;
-		const { offset, nextNumber } = updated;
-		line =
-			halt.kind === "shift"
-				? `${chain.oldName}: issue #${halt.originalNumber} landed as #${halt.landed} (a shift, the ${halt.intent ?? "action"}'s landing); offset ${offset}, nextNumber ${nextNumber}`
-				: `${chain.oldName}: number ${halt.expected} is ${halt.kind === "gone" ? "held by a deleted issue (410)" : `a foreign issue (node ${halt.nodeId})`} — accepted shift +1; offset ${offset}, nextNumber ${nextNumber}`;
-		said = `resumed ${chainName}: the ${halt.kind} halt is cleared, offset ${offset}, nextNumber ${nextNumber}.`;
+		said = `resumed ${chainName}: the ${halt.kind} halt is cleared, offset ${updated.offset}, nextNumber ${updated.nextNumber}.`;
 	}
 	requireReadable(read, updated, chainName);
 	saveChain(config, d, read, updated, line);

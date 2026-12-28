@@ -145,7 +145,7 @@ export function backRepoId(chain: ChainRecord): number {
 
 type ById = Seen | { is: "lost" };
 
-const rootResolve = (chain: ChainRecord, nodeId: string): string =>
+export const rootResolve = (chain: ChainRecord, nodeId: string): string =>
 	`sudo gh-broker scrub resolve ${shellQuote(chain.oldName)} ${shellQuote(nodeId)}`;
 
 /**

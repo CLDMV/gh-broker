@@ -45,6 +45,9 @@ export const phaseStep = (phase: ChainPhase): number => [...CHAIN_PHASES].indexO
 /** Where a transferred-out issue sits (design #291 §3a's moved-out map). */
 export type MovedOutResolution = "in-holding" | "transferred-back" | "rebuilt-pending" | "rebuilt" | "returned";
 
+export type HaltKind = (typeof HALT_KINDS)[number];
+export const isHaltKind = (v: unknown): v is HaltKind => HALT_KINDS.some((kind) => kind === v);
+
 /**
  * A chain's halt (design #291 §4c, Halt and resume): every action but `session_status` is
  * refused until root resumes the chain. The record carries what the resume applies.
@@ -56,7 +59,7 @@ export interface HaltRecord {
 	 * landing on another number, a squatter holding the chain's name at repo_create — or
 	 * a batch draw (§3c): a per-repo readiness failure halts `batch-refused`, the ground
 	 * moving under the approval halts `batch-identity`. */
-	kind: "foreign" | "gone" | "shift" | "squat" | "batch-refused" | "batch-identity";
+	kind: HaltKind;
 	/** The grant whose draw recorded the halt (§3c), so the audit row names it. */
 	grantId?: string;
 	/** The item that failed, as the reserve rendered it. */
@@ -106,6 +109,7 @@ export interface SessionRecord {
  * fields both sides read.
  */
 export type { DestructionSet, DestructionIdentities } from "../core/verbs/scrub/destruction.ts";
+import { HALT_KINDS } from "../core/verbs/scrub/actions.ts";
 import {
 	isPackageType,
 	type DestructionSet,
@@ -174,6 +178,8 @@ export interface Said {
 	list: string[];
 	locks: number[];
 	stands: Stands;
+	/** Each thing a code settles, by the words that name it, with what it was seen as. */
+	settle: Record<string, string>;
 }
 
 const isListOf = <T>(v: unknown, is: (entry: unknown) => entry is T): v is T[] => Array.isArray(v) && v.every(is);
@@ -198,7 +204,8 @@ const SAID: { [K in keyof Said]: (v: unknown) => v is Said[K] } = {
 	waits: isTexts,
 	list: isTexts,
 	locks: isNumbers,
-	stands: isStands
+	stands: isStands,
+	settle: (v): v is Record<string, string> => isObject(v) && Object.values(v).every(isText)
 };
 const isSaid = (v: unknown): v is Partial<Said> =>
 	isObject(v) && Object.entries(SAID).every(([line, is]) => v[line] === undefined || is(v[line]));
@@ -609,6 +616,8 @@ export type ScrubReservation = ReservationCommon &
 				budgets: Record<string, number>;
 				sessionLengthSeconds: number;
 				continuation: boolean;
+				/** The halts the code settles before the session starts. */
+				settle?: { halts: HaltRecord["kind"][]; lost?: true };
 				/** The session's share of the broker-wide write cap (ops/hour), fixed at reserve (§3). */
 				globalShare: number;
 				destructionSet: DestructionSet;
@@ -1072,6 +1081,9 @@ function chainFields(v: Record<string, unknown>, place: Place, ...names: ChainFi
 }
 
 /** What a reserved item and a granted one may carry, by step; a reservation uses some of the same lines. */
+const isSettle = (v: unknown): v is NonNullable<Extract<ScrubReservation, { kind: "open" }>["settle"]> =>
+	isObject(v) && Array.isArray(v.halts) && v.halts.every(isHaltKind) && (v.lost === undefined || v.lost === true);
+
 const APPROVAL_FIELDS: Fields<Optional<BatchItemPayload>> = {
 	budgets: when(isBudgetMap),
 	sessionLengthSeconds: when(isCount),
@@ -1088,7 +1100,7 @@ const ITEM_FIELDS: Fields<Optional<Omit<BatchGrantItem, keyof BatchItemPayload>>
 const COMMON_FIELDS: Fields<Optional<ReservationCommon>> = { spentAt: when(isIso), said: APPROVAL_FIELDS.said };
 type OwnFields<K extends ReservationKind> = Fields<Optional<Omit<Extract<ScrubReservation, { kind: K }>, keyof ReservationCommon>>>;
 const KIND_FIELDS: { [K in ReservationKind]: OwnFields<K> } = {
-	open: {},
+	open: { settle: when(isSettle) },
 	delete: { npm: APPROVAL_FIELDS.npm, pulls: APPROVAL_FIELDS.pulls },
 	npm_ack: {},
 	batch: {}
@@ -1390,15 +1402,7 @@ function parseHalt(v: unknown): ChainRecord["halt"] | undefined {
 	if (v === null || v === undefined) return null;
 	if (!isObject(v)) return undefined;
 	if (typeof v.at !== "string" || !v.at || typeof v.reason !== "string" || !v.reason) return undefined;
-	if (
-		v.kind !== "foreign" &&
-		v.kind !== "gone" &&
-		v.kind !== "shift" &&
-		v.kind !== "squat" &&
-		v.kind !== "batch-refused" &&
-		v.kind !== "batch-identity"
-	)
-		return undefined;
+	if (!isHaltKind(v.kind)) return undefined;
 	if (v.grantId !== undefined && typeof v.grantId !== "string") return undefined;
 	if (v.item !== undefined && typeof v.item !== "string") return undefined;
 	if (v.intent !== undefined && v.intent !== "transfer-back" && v.intent !== "rebuild" && v.intent !== "placeholder" && v.intent !== "pull")

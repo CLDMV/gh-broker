@@ -4,7 +4,7 @@ import { isUnread, type Unread } from "../core/verbs/scrub/rest.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import { covers } from "./compare.ts";
 import { savedWord } from "./inventory.ts";
-import { namedUpTo } from "../escape-text.ts";
+import { escapeText, namedUpTo } from "../escape-text.ts";
 import { grownFields, issueList, packagesLeftOut, unknownDestructionText, withoutPackages, withSnapshot } from "./reservations.ts";
 import { iso } from "./narrow.ts";
 import {
@@ -110,6 +110,10 @@ const UNREAD: Partial<Record<keyof Said, string>> = {
 	list: "The saved settings can't be read"
 };
 
+/** What a changed settling says, one line for each thing that is new or different. */
+export const settleChanged = (what: string[]): string =>
+	["What was approved has changed:", ...what.map((line) => `- ${escapeText(line)}`), "Nothing was settled. Reserve again."].join("\n");
+
 /** What holds now that the approval's sentences didn't say, `undefined` when they still cover it. */
 export function unsaid(approved: Approved, now: Partial<Said>): Refusal | undefined {
 	const { said } = approved.facts;
@@ -122,6 +126,11 @@ export function unsaid(approved: Approved, now: Partial<Said>): Refusal | undefi
 		const [, why = "Part of what the approval said can't be worked out now"] =
 			Object.entries(UNREAD).find(([line]) => unread.includes(line)) ?? [];
 		return refusal(still, `${why}, so the approval can't be compared.`);
+	}
+	if (changed === "settle") {
+		// Only what holds now is named: nothing that is gone is repeated.
+		const fresh = Object.entries(now.settle ?? {}).filter(([thing, seen]) => said.settle?.[thing] !== seen);
+		return refusal(still, settleChanged(fresh.map(([thing]) => thing)));
 	}
 	if (changed === "stands") {
 		const more = added(said.stands?.holding, now.stands?.holding).length;
