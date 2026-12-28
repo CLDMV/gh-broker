@@ -230,16 +230,14 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 				? "none is at the name yet."
 				: "none was found at the name. It is gone, or the scrub credential can't see it."
 			: !gone
-				? s.liveId === chain.oldId
-					? `the original (id ${s.liveId}) was found.`
-					: `a different repo (id ${s.liveId}) is at the name, not the original (id ${chain.oldId}). The code would be refused.`
+				? `the original (id ${s.liveId}) was found.`
 				: s.unproven
 					? `a repo (id ${s.liveId}) is at the name; whether it is the recreated one is not proven.`
 					: s.liveId === chain.newId
 						? `the recreated repo (id ${s.liveId}) was found.`
 						: chain.newId === null
-							? `a repo (id ${s.liveId}) is at the name; no recreated repo is recorded.`
-							: `a different repo (id ${s.liveId}) is at the name, not the recreated one (id ${chain.newId}). The code would be refused.`;
+							? `the original (id ${s.liveId}) was found; no recreated repo is recorded.`
+							: `the original (id ${s.liveId}) was found, not the recreated repo (id ${chain.newId}).`;
 	rest.push(`Repo: ${found} Holding: ${held}${already}${unsure}.`);
 
 	const facts = { can, inHolding: inHolding.length, returned, switches };
