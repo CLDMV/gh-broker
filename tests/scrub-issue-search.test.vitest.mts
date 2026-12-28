@@ -44,7 +44,8 @@ function setup(over: Record<string, unknown> = {}) {
 		issueNodes: vi.fn(async () => [...listed])
 	};
 	const movedOut = { n1: { originalNumber: 1, resolution: "transferred-back" as const, landedNumber: 1, landedNode: "new-1" } };
-	const h = restoreHarness(scrubFixture([chain({ phase: "created", movedOut, ...over })]), gh);
+	// With the `grants` list a parsed state always has: a send before the delete reads it.
+	const h = restoreHarness({ ...scrubFixture([chain({ phase: "created", movedOut, ...over })]), grants: [] }, gh);
 	// The harness resolves no repo ids.
 	Object.assign(h.service, { repoIds: () => ({ holdingId: 2 }) });
 	const search = async (args: Record<string, unknown> = {}): Promise<any> => h.call({ action: "issue_search", ...args });
