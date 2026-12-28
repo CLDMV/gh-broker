@@ -40,7 +40,8 @@ import { packageList } from "./reservations.ts";
 import { limitedClient } from "./request-limit.ts";
 
 /** GitHub lists up to 10,000 packages. */
-const LIST = { id: (row: Record<string, unknown>) => row.id, pages: 100 };
+const LIMIT = 10_000;
+const LIST = { id: (row: Record<string, unknown>) => row.id, pages: LIMIT / 100 };
 
 /** Every request the packages token is ever sent with, all of them GET. */
 const ROUTES: ReadonlySet<string> = new Set([
@@ -215,6 +216,9 @@ async function ownerLists(octokit: Octokit, owner: string, ownerType: OwnerType)
 			throw failed(err, what);
 		});
 		if (!list.known) throw new Unknown(`got a wrong list ${what}: it ${list.why}`);
+		// These lists carry no total, so one that fills GitHub's limit can't be shown complete.
+		if (list.total === null && list.items.length >= LIMIT)
+			throw new Unknown(`got a list ${what} that stops at GitHub's limit of ${LIMIT} items, so it can't be shown complete`);
 		for (const item of list.items) rows.push(entryOf(item, type, owner));
 	}
 	return rows;

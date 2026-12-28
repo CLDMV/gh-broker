@@ -219,7 +219,7 @@ describe("a further session after the confirmed delete isn't held up by packages
 		const h = harness({
 			chains: [
 				chainFixture({
-					phase: "recreated",
+					phase: "created",
 					newId: 99,
 					delete: { attempted: iso(T0), confirmed: iso(T0) },
 					create: { attempted: iso(T0), confirmed: iso(T0) },
@@ -230,7 +230,7 @@ describe("a further session after the confirmed delete isn't held up by packages
 		(h.github.identity as Mock).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
 		read(h).mockResolvedValue(atReserve);
 		const repo = { owner: "example-org", repo: "repo", scrubId: "scrub-1" };
-		await h.call({ action: "reserve", kind: "open", continuation: true, budgets: { "issue.write": 1 }, ...repo, ...ARGS });
+		await h.call({ action: "reserve", kind: "open", continuation: true, budgets: { transfersOut: 10 }, ...repo, ...ARGS });
 		read(h).mockResolvedValue(atOpen);
 		await h.call({ action: "session_open", reservationId: reservationId(h), ...CODE });
 		return chain(h).sessions.length;
