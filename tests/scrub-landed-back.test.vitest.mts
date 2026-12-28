@@ -182,6 +182,7 @@ describe("an issue at the number that may not be ours", () => {
 		["didn't come from the holding repo", {}, (t) => lists(t, listed("node-new", [99]))],
 		["hides where it came from", {}, (t) => lists(t, listed("node-new", [null]))],
 		["has a second one that fits", {}, (t) => lists(t, listed("node-new", [HOLDING_ID]), listed("other", [HOLDING_ID]))],
+		["isn't the one that came from it", {}, (t) => lists(t, listed("node-new", [99]), listed("other", [HOLDING_ID]))],
 		["isn't listed", {}, (t) => lists(t)],
 		[
 			"is another than the old id still leads to",
