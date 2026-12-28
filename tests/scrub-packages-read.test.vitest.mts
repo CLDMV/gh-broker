@@ -33,8 +33,10 @@ const reader: any = await import(/* @vite-ignore */ MODULE).catch(() => undefine
 
 const TOKEN = "packages-token-value";
 const SCRUB = "scrub-token-value";
-const REPO = { owner: "example-org", ownerType: "Organization" as const, repoId: 11 };
-const TYPES = ["container", "docker", "npm", "nuget", "rubygems"];
+const REPO = { owner: "example-org", ownerType: "Organization" as const, repoId: 11, names: [] };
+const TYPES = ["container", "docker", "maven", "npm", "nuget", "rubygems"];
+/** A name to look up, as the repo's own. */
+const own = (type: string, name: string) => ({ type, name, from: { by: "broker", source: "repo" } });
 
 const row = (id: number, type: string, over: Record<string, unknown> = {}): Record<string, unknown> => ({
 	id,
@@ -56,6 +58,8 @@ interface Fake {
 	role?: string;
 	state?: string;
 	rows?: Record<string, Array<Record<string, unknown>>>;
+	/** What a look by name finds, by `type/name`; every other one is a 404. */
+	named?: Record<string, Record<string, unknown>>;
 	/** Replaces the answer to a request, when it returns one. */
 	answer?: (path: string, query: URLSearchParams) => { status: number; body?: unknown; headers?: Record<string, string> } | undefined;
 }
@@ -73,19 +77,25 @@ function github(fake: Fake = {}) {
 				status,
 				headers: { "content-type": "application/json", ...(scopes === null ? {} : { "x-oauth-scopes": scopes }), ...headers }
 			});
-		const own = fake.answer?.(url.pathname, url.searchParams);
-		if (own) return reply(own.status, own.body ?? {}, own.headers);
+		const set = fake.answer?.(url.pathname, url.searchParams);
+		if (set) return reply(set.status, set.body ?? {}, set.headers);
 		if (url.pathname === "/user") return reply(200, { login: fake.login ?? "example-owner" });
 		if (url.pathname.includes("/memberships/")) return reply(200, { role: fake.role ?? "admin", state: fake.state ?? "active" });
+		const byName = /\/packages\/([^/]+)\/([^/]+)$/.exec(url.pathname);
+		if (byName) {
+			const found = fake.named?.[`${byName[1]}/${decodeURIComponent(byName[2] ?? "")}`];
+			return found ? reply(200, found) : reply(404, { message: "Not Found" });
+		}
 		const all = fake.rows?.[url.searchParams.get("package_type") ?? ""] ?? [];
 		const page = Number(url.searchParams.get("page"));
 		return reply(200, all.slice((page - 1) * 100, page * 100));
 	};
 	const read = async (repo: Record<string, unknown> = REPO): Promise<any> =>
 		reader?.packagesReader({
-			token: () => {
+			credential: () => {
 				if (fake.unreadable) throw new Error(`cannot decrypt ${TOKEN}`);
-				return "token" in fake ? fake.token : TOKEN;
+				const token = "token" in fake ? fake.token : TOKEN;
+				return token === undefined ? { why: "got no packages credential: none here" } : { token };
 			},
 			scrubOctokit: () => new Octokit({ auth: SCRUB, request: { fetch } }),
 			timeoutMs: 1000,
@@ -101,6 +111,7 @@ describe("the packages reader (#390)", () => {
 		const gh = github({ rows: { npm: [row(1, "npm", { visibility: "public", version_count: 3 })] } });
 		expect(await gh.read()).toEqual({
 			known: true,
+			looked: [],
 			items: [
 				{
 					id: 1,
@@ -114,7 +125,7 @@ describe("the packages reader (#390)", () => {
 		});
 	});
 
-	it("asks for each of the five types, 100 a page, and not for maven", async () => {
+	it("asks for each of the six types, 100 a page", async () => {
 		const gh = github();
 		await gh.read();
 		expect(gh.lists().map((r) => [r.path, r.query.get("package_type"), r.query.get("per_page")])).toEqual(
@@ -166,17 +177,34 @@ describe("the packages reader (#390)", () => {
 
 	it.each([
 		["no repository", { repository: undefined }],
-		["a null repository", { repository: null }],
-		["a repository without an id", { repository: {} }]
-	])("a row with %s is unknown and names the package", async (_what, over) => {
-		const gh = github({ rows: { npm: [row(1, "npm", over)] } });
-		expect(await gh.read()).toEqual(unknown(/npm package pkg-1 of example-org without a repository/));
+		["a null repository", { repository: null }]
+	])("a row with %s is not linked, beside one that is", async (_what, over) => {
+		const gh = github({ rows: { npm: [row(1, "npm", over), row(2, "npm")] } });
+		expect((await gh.read())?.items?.map((p: { id: number }) => p.id)).toEqual([2]);
+	});
+
+	it("a repository without an id is unknown and names the package", async () => {
+		const gh = github({ rows: { npm: [row(1, "npm", { repository: {} })] } });
+		expect(await gh.read()).toEqual(unknown(/npm package pkg-1 of example-org without the repository's id/));
+	});
+
+	it("a linked maven package counts", async () => {
+		const gh = github({ rows: { maven: [row(1, "maven", { name: "com.example.app" })] } });
+		expect((await gh.read())?.items?.map((p: { type: string }) => p.type)).toEqual(["maven"]);
+	});
+
+	it("a container entry without a version count counts", async () => {
+		const gh = github({ rows: { container: [row(1, "container", { version_count: undefined })] } });
+		const items = (await gh.read())?.items;
+		expect(items?.length).toBe(1);
+		expect(items?.[0]).not.toHaveProperty("versions");
 	});
 
 	it.each([
 		["no name", { name: "" }],
-		["another type", { package_type: "maven" }],
-		["no version count", { version_count: undefined }],
+		["another type", { package_type: "nuget" }],
+		["a negative version count", { version_count: -1 }],
+		["a version count in quotes", { version_count: "2" }],
 		["no visibility", { visibility: undefined }],
 		["a negative id", { id: -1 }]
 	])("a row with %s is unknown", async (_what, over) => {
@@ -204,9 +232,8 @@ describe("the packages reader (#390)", () => {
 
 describe("the packages token is checked on every read", () => {
 	it.each([
-		["more than read:packages", "read:packages, repo", /more than read:packages/],
-		["write:packages only", "write:packages", /has no read:packages/],
-		["no scope", "", /has no read:packages/],
+		["repo alone", "repo", /has no read:packages or write:packages/],
+		["no scope", "", /has no read:packages or write:packages/],
 		["no scope header", null, /no scope list/]
 	])("%s is unknown, and no list is asked for", async (_what, scopes, why) => {
 		const gh = github({ scopes });
@@ -214,12 +241,18 @@ describe("the packages token is checked on every read", () => {
 		expect(gh.requests.map((r) => r.path)).toEqual(["/user"]);
 	});
 
-	it("a list answer with another scope set is unknown too", async () => {
+	it.each(["write:packages", "read:packages, write:packages", "read:packages, repo", "write:packages, delete:packages"])(
+		"%s is enough",
+		async (scopes) => {
+			await expect(github({ scopes }).read()).resolves.toMatchObject({ known: true });
+		}
+	);
+
+	it("a list answer without either scope is unknown too", async () => {
 		const gh = github({
-			answer: (path) =>
-				path.endsWith("/packages") ? { status: 200, body: [], headers: { "x-oauth-scopes": "read:packages, repo" } } : undefined
+			answer: (path) => (path.endsWith("/packages") ? { status: 200, body: [], headers: { "x-oauth-scopes": "repo" } } : undefined)
 		});
-		expect(await gh.read()).toEqual(unknown(/more than read:packages/));
+		expect(await gh.read()).toEqual(unknown(/has no read:packages or write:packages/));
 	});
 
 	it("a fine-grained token is refused without a request", async () => {
@@ -228,15 +261,15 @@ describe("the packages token is checked on every read", () => {
 		expect(gh.requests).toEqual([]);
 	});
 
-	it("no token stored is unknown with the key to set", async () => {
+	it("no token is unknown with the reason why", async () => {
 		const gh = github({ token: undefined });
-		expect(await gh.read()).toEqual(unknown(/no packages credential \(scrub\.packages\.credential\)/));
+		expect(await gh.read()).toEqual({ known: false, why: "got no packages credential: none here" });
 		expect(gh.requests).toEqual([]);
 	});
 
 	it("a stored credential that can't be read has its own reason", async () => {
 		const gh = github({ unreadable: true });
-		expect(await gh.read()).toEqual({ known: false, why: "got no readable packages credential (scrub.packages.credential)" });
+		expect(await gh.read()).toEqual({ known: false, why: "got no readable packages credential" });
 		expect(gh.requests).toEqual([]);
 	});
 
@@ -279,7 +312,7 @@ describe("the packages token is checked on every read", () => {
 
 	it("a request that never answers is unknown", async () => {
 		const read = await reader?.packagesReader({
-			token: () => TOKEN,
+			credential: () => ({ token: TOKEN }),
 			scrubOctokit: () => new Octokit(),
 			timeoutMs: 20,
 			fetch: (_input: unknown, init: { signal: AbortSignal }) =>
@@ -296,7 +329,7 @@ describe("the packages token is checked on every read", () => {
 		expect(await gh.read()).toEqual(unknown(/SSO/));
 	});
 
-	it("an error that carries the token is not repeated, and only three routes are ever called", async () => {
+	it("an error that carries the token is not repeated, and only reads of packages are made", async () => {
 		const gh = github({
 			answer: (_p, query) =>
 				query.get("package_type") === "npm"
@@ -312,6 +345,136 @@ describe("the packages token is checked on every read", () => {
 			"/user",
 			...TYPES.map(() => "/orgs/example-org/packages")
 		]);
+	});
+});
+
+describe("a look by name", () => {
+	const image = row(9, "container", { name: "example-repo", version_count: undefined });
+	const look = (names: unknown[], fake: Fake) => {
+		const gh = github(fake);
+		return {
+			gh,
+			read: () => gh.read({ ...REPO, names }),
+			asked: () => gh.requests.filter((r) => /\/packages\/[^/]+\//.test(r.path)).map((r) => r.path)
+		};
+	};
+
+	it("finds what the list leaves out, and says that it looked", async () => {
+		const l = look([own("container", "example-repo")], { named: { "container/example-repo": image } });
+		expect(await l.read()).toMatchObject({ known: true, items: [{ id: 9 }], looked: [own("container", "example-repo")] });
+	});
+
+	it("says of a package linked elsewhere that it exists, and doesn't count it", async () => {
+		const l = look([own("container", "example-repo")], { named: { "container/example-repo": { ...image, repository: { id: 99 } } } });
+		expect(await l.read()).toEqual({ known: true, items: [], looked: [{ ...own("container", "example-repo"), link: "elsewhere" }] });
+	});
+
+	it("takes a 404 as not found under this name", async () => {
+		const l = look([own("container", "example-repo")], {});
+		expect(await l.read()).toEqual({ known: true, items: [], looked: [own("container", "example-repo")] });
+	});
+
+	it.each([401, 403, 500])("is unknown on a %i", async (status) => {
+		const l = look([own("container", "example-repo")], { answer: (path) => (path.endsWith("/example-repo") ? { status } : undefined) });
+		await expect(l.read()).resolves.toMatchObject({ known: false });
+	});
+
+	it("isn't made for a name the list of its type gave, and is made with its own type only", async () => {
+		const l = look([own("container", "pkg-1"), own("npm", "pkg-1")], { rows: { container: [row(1, "container")] } });
+		await l.read();
+		expect(l.asked()).toEqual(["/orgs/example-org/packages/npm/pkg-1"]);
+	});
+
+	it("sends an image in lower case, with its slash encoded", async () => {
+		const l = look([own("container", "Example/App")], {});
+		await l.read();
+		expect(l.asked()).toEqual(["/orgs/example-org/packages/container/example%2Fapp"]);
+	});
+
+	const WRONG = ["..", ".", "a/../b", "a//b", "%2e%2e", "a\nb", "a".repeat(256)];
+	it.each(TYPES)("sends no wrong %s name, and says that there was one", async (type) => {
+		const l = look(
+			WRONG.map((name) => own(type, name)),
+			{}
+		);
+		const got = await l.read();
+		expect(l.asked()).toEqual([]);
+		expect(got.looked).toEqual([]);
+		expect(got.gaps).toEqual([`a name of the broker's own that can't be looked up (${type})`]);
+	});
+
+	it("reads each list once for several repos of one owner", async () => {
+		const gh = github();
+		const lists = new Map();
+		await gh.read({ ...REPO, lists });
+		await gh.read({ ...REPO, repoId: 12, lists });
+		expect(gh.lists().length).toBe(TYPES.length);
+		expect(gh.requests.filter((r) => r.path.includes("/memberships/")).length).toBe(1);
+	});
+
+	it("the last read asks for the six lists only", async () => {
+		const gh = github();
+		await gh.read({ ...REPO, last: true });
+		expect(gh.requests.map((r) => r.path)).toEqual(["/user", ...TYPES.map(() => "/orgs/example-org/packages")]);
+	});
+});
+
+describe("the packages client", () => {
+	it.each([
+		"DELETE /orgs/{org}/packages/{package_type}/{package_name}",
+		"POST /orgs/{org}/packages/{package_type}/{package_name}/restore",
+		"GET /repos/{owner}/{repo}"
+	])("refuses %s and sends nothing", async (route) => {
+		const sent: string[] = [];
+		const client = reader?.packagesClient(TOKEN, {
+			timeoutMs: 1000,
+			fetch: async (input: unknown) => {
+				sent.push(String(input));
+				return new Response("{}", { status: 200, headers: { "content-type": "application/json", "x-oauth-scopes": "read:packages" } });
+			}
+		});
+		await expect(
+			client.request(route, { org: "example-org", package_type: "npm", package_name: "a", owner: "o", repo: "r" })
+		).rejects.toThrow(/packages token/);
+		expect(sent).toEqual([]);
+	});
+});
+
+describe("which token reads the packages", () => {
+	const ghcr = { owners: { "example-org": { username: "example-owner", credential: "cred:example-org-packages", images: ["a"] } } };
+	const choose = (config: unknown, owner = "Example-Org", stored: string[] = ["cred:example-org-packages", "cred:scrub-own"]) =>
+		reader?.packagesCredential(config, owner, (ref: string) => stored.includes(ref));
+	const own_ = { scrub: { packages: { credential: "cred:scrub-own" } }, ghcr };
+
+	it("is the owner's image upload token where scrub has none of its own", () => {
+		expect(choose({ scrub: {}, ghcr })).toEqual({ ref: "cred:example-org-packages" });
+	});
+
+	it("is scrub's own where one is set", () => {
+		expect(choose(own_)).toEqual({ ref: "cred:scrub-own" });
+	});
+
+	it.each<[string, unknown, string, string]>([
+		["no ghcr block", { scrub: {} }, "Example-Org", "got no packages credential: config.ghcr has no entry for Example-Org"],
+		["another owner's entry only", { scrub: {}, ghcr }, "other-org", "got no packages credential: config.ghcr has no entry for other-org"],
+		[
+			"an owner called constructor",
+			{ scrub: {}, ghcr },
+			"constructor",
+			"got no packages credential: config.ghcr has no entry for constructor"
+		]
+	])("is none with %s", (_what, config, owner, why) => {
+		expect(choose(config, owner)).toEqual({ why });
+	});
+
+	it.each([
+		[{ scrub: {}, ghcr }, "example-org-packages"],
+		[own_, "scrub-own"]
+	])("is none where it isn't stored, and never another", (config, name) => {
+		const stored = name === "scrub-own" ? ["cred:example-org-packages"] : [];
+		expect(choose(config, "example-org", stored)).toEqual({
+			why: `got no packages credential: "${name}" is not stored (re-run the installer to add it)`
+		});
 	});
 });
 
@@ -347,36 +510,42 @@ function repository(queries: string[] = [], graph?: unknown, owner: Record<strin
 
 const pkg = (id: number, versions = 1, name = "example-lib") => ({ id, type: "npm", name, versions, visibility: "private" });
 const readWith = (items: unknown[]) =>
-	readDestructionSet(repository(), "example-org", "example-repo", 11, { packages: async () => ({ known: true, items }) } as never);
-const linkedSet = (packages: unknown[], unread: string[] = ["maven"]): any =>
-	READ_SET({ packages: packages.length, linked: { owner: "Organization", packages, unread } });
+	readDestructionSet(repository(), "example-org", "example-repo", 11, { packages: readerOf(items) } as never);
+const linkedSet = (packages: unknown[]): any => READ_SET({ packages: packages.length, linked: { packages, looked: [] } });
+const readerOf = (items: unknown[] = []) => vi.fn(async (_: unknown) => ({ known: true, items, looked: [] }));
 
 describe("the destruction set's packages", () => {
 	it("without a reader they are unknown, although GraphQL says 0", async () => {
 		const set: any = await readDestructionSet(repository(), "example-org", "example-repo", 11);
 		expect(set.packages).toBeNull();
 		expect(set.linked).toBeUndefined();
-		expect(set.unread?.packages).toBe("got no packages credential (scrub.packages.credential)");
+		expect(set.unread?.packages).toBe("got no packages reader");
 	});
 
 	it("GraphQL is asked for no packages, and its errors leave them alone", async () => {
 		const queries: string[] = [];
 		const set = await readDestructionSet(repository(queries, { errors: [{ message: "boom" }] }), "example-org", "example-repo", 11, {
-			packages: async () => ({ known: true, items: [] })
+			packages: readerOf()
 		} as never);
 		expect(queries.join()).not.toContain("packages");
 		expect([set.pullRequests, set.discussions, set.packages]).toEqual([null, null, 0]);
 	});
 
-	it("the count stands with the list and the mark that maven wasn't read", async () => {
+	it("the count stands with the list and the names looked up", async () => {
 		const set: any = await readWith([]);
-		expect([set.packages, set.linked]).toEqual([0, { owner: "Organization", packages: [], unread: ["maven"] }]);
+		expect([set.packages, set.linked]).toEqual([0, { packages: [], looked: [] }]);
 		const two: any = await readWith([pkg(1), pkg(2)]);
 		expect(two.packages).toBe(2);
 	});
 
+	it("the reader is asked for the repo's name, as an image in lower case", async () => {
+		const packages = readerOf();
+		await readDestructionSet(repository(), "example-org", "Example-Repo", 11, { packages } as never);
+		expect(packages.mock.calls[0]?.[0]).toMatchObject({ names: [own("container", "example-repo")] });
+	});
+
 	it("a repo that answers with another owner has unknown packages, and no list is read for the old one", async () => {
-		const packages = vi.fn(async () => ({ known: true, items: [] }));
+		const packages = readerOf();
 		const moved: any = await readDestructionSet(repository([], undefined, { login: "other-org" }), "example-org", "example-repo", 11, {
 			packages
 		} as never);
@@ -400,24 +569,37 @@ describe("the destruction set's packages", () => {
 		expect(destructionGrown(linkedSet([pkg(1, 3)]), linkedSet([pkg(1, 2, "renamed")]))).toBe(false);
 	});
 
-	it("a set saved without the list, or with a shorter list of unread types, is growth", () => {
-		expect(destructionGrown(READ_SET({ packages: 0 }) as never, linkedSet([]))).toBe(true);
-		expect(destructionGrown(linkedSet([], []), linkedSet([]))).toBe(true);
-		expect(destructionGrown(linkedSet([]), linkedSet([]))).toBe(false);
+	it("a package without a version count on either side isn't growth, a new one is", () => {
+		const bare = { id: 1, type: "container", name: "a", visibility: "private" };
+		expect(destructionGrown(linkedSet([bare]), linkedSet([bare]))).toBe(false);
+		expect(destructionGrown(linkedSet([bare]), linkedSet([{ ...bare, versions: 4 }]))).toBe(false);
+		expect(destructionGrown(linkedSet([bare]), linkedSet([bare, { ...bare, id: 2 }]))).toBe(true);
+	});
+
+	it("a set saved without the list covers no package", () => {
+		expect(destructionGrown(READ_SET({ packages: 1 }) as never, linkedSet([pkg(1)]))).toBe(true);
+		expect(destructionGrown(READ_SET({ packages: 0 }) as never, linkedSet([]))).toBe(false);
 	});
 
 	it("the list survives the state file, and a wrong one rejects the file", async () => {
 		const h = harness();
 		const set = linkedSet([{ ...pkg(1), url: "https://github.com/orgs/example-org/packages/npm/package/example-lib" }]);
+		set.linked.looked = [
+			{ ...own("container", "repo"), link: "none" },
+			{ type: "npm", name: "a", from: { by: "broker", source: "file", file: "package.json", line: 2 } },
+			{ type: "npm", name: "b", from: { by: "agent", source: "history" } }
+		];
+		set.linked.gaps = ["a gap"];
 		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockResolvedValue(set);
 		await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" });
 		expect((h.readState().reservation as any).destructionSet.linked).toEqual(set.linked);
 		const saved = readFileSync(h.statePath, "utf8");
 		const state = JSON.parse(saved);
 		for (const broken of [
-			{ ...set.linked, owner: "Team" },
 			{ ...set.linked, packages: [] },
-			{ ...set.linked, unread: "maven" },
+			{ ...set.linked, looked: "a" },
+			{ ...set.linked, looked: [{ type: "npm", name: "a", from: { by: "agent", source: "repo" } }] },
+			{ ...set.linked, gaps: [1] },
 			{ ...set.linked, packages: [{ ...set.linked.packages[0], id: "1" }] }
 		]) {
 			state.reservation.destructionSet.linked = broken;
@@ -433,7 +615,7 @@ describe("the destruction set's packages", () => {
 		);
 		await expect(
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
-		).rejects.toThrow(/got no packages credential \(scrub\.packages\.credential\) — packages is unknown/);
+		).rejects.toThrow(/got no packages reader — packages is unknown/);
 	});
 
 	it("an open over unknown packages is refused, and no issue moves", async () => {
@@ -452,7 +634,7 @@ describe("the destruction set's packages", () => {
 				session: "sess-1",
 				scrubToken: "tok-1"
 			})
-		).rejects.toThrow(/got no packages credential \(scrub\.packages\.credential\) — packages is unknown/);
+		).rejects.toThrow(/got no packages reader — packages is unknown/);
 		expect(h.readState().reservation).toBeNull();
 		expect(h.github.transferIssueToHolding).not.toHaveBeenCalled();
 	});
