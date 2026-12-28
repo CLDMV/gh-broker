@@ -898,6 +898,8 @@ export function batchResultLines(args: {
 	under?: (index: number) => string[];
 	/** Said once, after the repo lines. */
 	notes?: string[];
+	/** The list's part for all repos, after their lines. */
+	common?: string[];
 }): string[] {
 	const n = args.items.length;
 	const verb =
@@ -917,6 +919,7 @@ export function batchResultLines(args: {
 	if (args.step === "open") lines.push("point of no return: the first issue transfer out. Abort renumbers returned issues.");
 	if (args.step === "delete") lines.push("Each delete still runs only once that repo's scrub has reached moved-out with zero issues.");
 	args.items.forEach((item, i) => lines.push(`${i + 1}. ${item.name} (id ${item.id})${args.perItem(i)}`, ...(args.under?.(i) ?? [])));
+	lines.push(...(args.common ?? []).map(escapeText));
 	if (args.step === "delete") lines.push(ROOT_ONLY);
 	lines.push(...(args.notes ?? []));
 	lines.push(`END OF LIST (${n} repos)`);
@@ -1100,6 +1103,7 @@ export type SaidInput = {
 		npm: { attested: boolean; note?: string | undefined };
 		pulls: number[];
 		waits: string[] | undefined;
+		list: string[] | undefined;
 		chain: ChainRecord | undefined;
 	};
 };
@@ -1115,6 +1119,7 @@ export function saidOf({ open, delete: del }: SaidInput): Partial<Said> {
 					npm: [...(del.npm.attested ? ["attested"] : []), ...(del.npm.note ? [del.npm.note] : [])],
 					pulls: del.pulls,
 					...(del.waits ? { waits: del.waits } : {}),
+					...(del.list ? { list: del.list } : {}),
 					locks: lockedAgain(del.chain)
 				}
 			: {})
@@ -1132,7 +1137,7 @@ export function publicNote(identity: { private?: boolean; fork?: boolean } | und
 		: " This repo is public: abort can bring issues back only after you make it private, which erases its stars and watchers and detaches its public forks.";
 }
 
-const BLOCKS = ["settled", "words", "lost", "byHand", "unknown"] as const;
+const BLOCKS = ["settled", "words", "head", "first", "lost", "byHand", "unknown", "back", "none"] as const;
 export type Blocks = Partial<Record<(typeof BLOCKS)[number], string[]>>;
 const BLOCK_CHARS = 40_000;
 
@@ -1166,6 +1171,8 @@ export function reserveResult(input: {
 	recorded?: string[][] | undefined;
 	/** Each item's further lines, by index; a single approval's are the first. */
 	blocks?: Blocks[] | undefined;
+	/** A batch's lines for all its repos. */
+	common?: string[] | undefined;
 }): { summary: string[]; detail: Record<string, unknown> } {
 	const { reservation, identity } = input;
 	const blocks = blockLines(input.blocks ?? []);
@@ -1209,6 +1216,7 @@ export function reserveResult(input: {
 			grantSeconds: input.grantSeconds ?? 0,
 			perItem,
 			under: (i) => blocks[i] ?? [],
+			...(input.common ? { common: input.common } : {}),
 			notes: [
 				...(reservation.step === "delete" && marked.length > 0
 					? [discussionsLine(marked.every((m) => m === "off") ? "off" : "unknown")]
@@ -1288,5 +1296,6 @@ export function reserveResult(input: {
 	// Root's two delete lines go with what is lost, after what is settled and the words.
 	const own = blocks[0] ?? [];
 	const lead = (input.blocks?.[0]?.settled?.length ?? 0) + (input.blocks?.[0]?.words?.length ?? 0);
-	return { summary: [...summary, ...own.slice(0, lead), ...deletion, ...own.slice(lead), ...recorded], detail };
+	const end = own.length > 0 ? ["END OF LIST"] : [];
+	return { summary: [...summary, ...own.slice(0, lead), ...deletion, ...own.slice(lead), ...recorded, ...end], detail };
 }

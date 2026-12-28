@@ -19,11 +19,12 @@
  */
 
 import type { DestructionIdentities, DestructionSet } from "../core/verbs/scrub/destruction.ts";
+import type { Blocks } from "./reservations.ts";
 
 /** What the entries look at. A source that wasn't read is absent, which never means "none". */
 export interface Sources {
 	set?: DestructionSet;
-	private?: boolean;
+	private?: boolean | undefined;
 	/** The saved settings' names, from `savedNames`. Absent before the first snapshot. */
 	saved?: Record<string, string[]>;
 	/** How many issues wait in the holding repo. */
@@ -78,6 +79,14 @@ const count =
 		set?.[key] ?? undefined;
 /** A fork the token can't see is a fork. */
 const forks = ({ set }: Sources): Found => (typeof set?.forks === "number" ? set.forks + (set.hidden?.forks ?? 0) : undefined);
+/** By name, as far as the token sees them. */
+const privateForks = (s: Sources): Found => {
+	const names = s.set?.seen?.forks;
+	if (!names) return forks(s);
+	const more = s.set?.hidden?.forks ?? 0;
+	return more > 0 ? [...names, `${more} more that the scrub token can't see`] : names;
+};
+const unknownFields = ({ set }: Sources): Found => set?.seen?.fields;
 const discussions = ({ set }: Sources): Found => (set?.hidden?.discussions ? undefined : (set?.discussions ?? undefined));
 /** Off is none. On says nothing about a site. */
 const pages = ({ set }: Sources): Found => (set?.pages === false && !set.unread?.pages ? 0 : undefined);
@@ -99,15 +108,22 @@ const environmentSecrets = (s: Sources): Found => noEnvironments(s) ?? secrets("
 /** A repo with it is refused. */
 const refused = (): Found => 0;
 
-const SWITCH = "A switch on the website only, no call reads or sets it.";
+// One reason, one string: an approval puts what shares it on one line.
 const NOT_COPIED = "The delete takes them, and this version doesn't save them.";
 const VALUE = "GitHub never gives its value out.";
-const REWRITTEN = "An issue that has to be written again loses it, and this version doesn't set it there yet.";
+const GITHUBS_OWN = "GitHub writes or sets these itself and takes no old ones.";
+const THEMSELVES = "Everybody can only do this again themselves.";
+const HISTORY = "They can contain the removed thing, and this version doesn't save them.";
+const OLD_COMMITS = "They belong to the old commits and runs, and aren't carried over.";
+const NO_CALL = "No call creates or sets these.";
+const WEBSITE = "These can only be set on the website.";
+const UNREADABLE = "Only on the website, no call reads or sets these.";
+const UNCHECKED = "The agent does these, and nothing checks that it did. Look afterwards.";
+const ORG_RIGHT = "Setting these again needs a right in the organization that the scrub token lacks.";
+const REWRITTEN = "An issue that has to be written again loses these, and this version doesn't set them there yet.";
 const UNSAVED =
-	"An issue that has to be written again loses it, and this version doesn't save it. Note it down before the delete; it can be set again afterwards.";
-const lacks = (right: string): string => `Adding the new repo needs the right to ${right}, which the scrub token lacks.`;
-const ADMINISTER = lacks("administer the organization");
-const NOT_CHECKED = "The agent sets each again with a call of its own, and nothing checks that it did. Look afterwards.";
+	"An issue that has to be written again loses these, and this version doesn't save them. Note them down before the delete; they can be set again afterwards.";
+const MOVE_MAY_DROP = "A move may drop or change these, and this version doesn't save them yet.";
 const SWITCHED_OFF = "Scrub switches them off for the move, and this version doesn't switch them on again yet.";
 const SECURITY = { page: "settings/security_analysis" };
 
@@ -130,32 +146,32 @@ export const INVENTORY: readonly Entry[] = [
 	look("repo.autolinks", 10, "Automatic link"),
 	look("repo.interactions", 11, "Interaction limit", { repo: "public" }),
 	look("repo.pull-cap", 12, "Limit on open pull requests", { repo: "public" }),
-	hand("repo.social-preview", 13, "Social preview picture", "It can only be uploaded on the website.", { page: "settings" }),
-	unknown("repo.closing-issues", 14, "Closing issues when a pull request merges", SWITCH, { page: "settings" }),
-	unknown("repo.wiki-editing", 14, "Wiki editing for collaborators only", SWITCH, { page: "settings" }),
-	unknown("repo.lfs-downloads", 14, "LFS files in downloads", SWITCH, { page: "settings" }),
-	unknown("repo.push-limit", 14, "Limit on refs per push", "A field on the website only, no call reads or sets it.", { page: "settings" }),
-	unknown("repo.prebuilds", 14, "Codespaces prebuilds", "Set up on the website only, no call reads or sets them."),
-	unknown("repo.pull-approvers", 14, "Who may approve pull requests", SWITCH),
-	unknown("repo.reported-content", 14, "Reported content", SWITCH),
-	unknown("repo.archive-program", 14, "Archive Program", SWITCH),
-	unknown("repo.dependabot-rules", 14, "The repo's own Dependabot rules", "Made on the website only, no call reads or sets them."),
-	unknown("repo.dependency-submission", 14, "Automatic dependency submission", SWITCH),
-	lost("repo.created", 15, "Creation date", "GitHub sets it on the day the new repo is made."),
-	lost("repo.internal-id", 15, "Internal id", "GitHub gives every new repo a new one."),
+	hand("repo.social-preview", 13, "Social preview picture", WEBSITE, { page: "settings" }),
+	unknown("repo.closing-issues", 14, "Closing issues when a pull request merges", UNREADABLE, { page: "settings" }),
+	unknown("repo.wiki-editing", 14, "Wiki editing for collaborators only", UNREADABLE, { page: "settings" }),
+	unknown("repo.lfs-downloads", 14, "LFS files in downloads", UNREADABLE, { page: "settings" }),
+	unknown("repo.push-limit", 14, "Limit on refs per push", UNREADABLE, { page: "settings" }),
+	unknown("repo.prebuilds", 14, "Codespaces prebuilds", UNREADABLE),
+	unknown("repo.pull-approvers", 14, "Who may approve pull requests", UNREADABLE),
+	unknown("repo.reported-content", 14, "Reported content", UNREADABLE),
+	unknown("repo.archive-program", 14, "Archive Program", UNREADABLE),
+	unknown("repo.dependabot-rules", 14, "The repo's own Dependabot rules", UNREADABLE),
+	unknown("repo.dependency-submission", 14, "Automatic dependency submission", UNREADABLE),
+	lost("repo.created", 15, "Creation date", GITHUBS_OWN),
+	lost("repo.internal-id", 15, "Internal id", GITHUBS_OWN),
 	lost("repo.origin", 16, "Link to the repo it was forked or generated from",
 		"GitHub sets it only when a repo is made from that one, and that would bring its content along."),
 	lost("repo.redirects", 17, "Redirects from earlier names", "They belong to the deleted repo, and GitHub has no call to read or make one."),
-	lost("repo.stars", 18, "Stars", "Only the person who gave a star can give it again.", { find: count("stars") }),
-	lost("repo.watchers", 19, "Watchers", "Everybody can only subscribe themselves.", { find: count("watchers") }),
-	lost("issues.followers", 19, "Who follows which issue", "Everybody can only follow an issue themselves."),
+	lost("repo.stars", 18, "Stars", THEMSELVES, { find: count("stars") }),
+	lost("repo.watchers", 19, "Watchers", THEMSELVES, { find: count("watchers") }),
+	lost("issues.followers", 19, "Who follows which issue", THEMSELVES),
 	lost("repo.public-forks", 20, "Public forks", "They belong to other people and can't be tied to the new repo. They stay and keep the old content.",
 		{ repo: "public", find: forks }),
 	first("repo.private-fork", 20, "Private fork", "GitHub deletes it together with a private repo. Ask its owner to push open work elsewhere.",
-		{ repo: "private" }),
-	lost("repo.traffic", 21, "Traffic statistics", "GitHub counts visits itself and takes no old numbers."),
+		{ repo: "private", find: privateForks }),
+	lost("repo.traffic", 21, "Traffic statistics", GITHUBS_OWN),
 	hand("code.refs", 22, "Branches, tags and commits",
-		"The agent pushes the cleaned code, and nothing checks that every branch and tag is there. Look afterwards."),
+		UNCHECKED),
 	lost("code.commit-ids", 22, "Commit ids and signatures", "The cleaned commits are new ones, and an old signature doesn't fit them."),
 	first("code.old-clones", 22, "Old clones",
 		"One push from one brings the removed thing back. Ask everybody to push open work now and to delete the clone afterwards."),
@@ -164,28 +180,28 @@ export const INVENTORY: readonly Entry[] = [
 	lost("code.immutable-tags", 24, "Tags of immutable releases", "GitHub never lets such a tag be used again under this repo name.",
 		{ find: immutable }),
 	first("code.commit-comments", 25, "Comments on commits", `${NOT_COPIED} Copy those that matter.`),
-	lost("code.commit-comment-history", 25, "Edit history of comments on commits", "It can contain the removed thing, and this version doesn't save it."),
-	lost("code.commit-comment-reactions", 25, "Reactions on comments on commits", "Everybody can only react themselves."),
-	lost("code.checks", 26, "Checks on commits", "They belong to the old commits, and only the App that wrote a check can write it again."),
-	lost("code.statuses", 26, "Statuses on commits", "They belong to the old commits. The workflows write new ones."),
+	lost("code.commit-comment-history", 25, "Edit history of comments on commits", HISTORY),
+	lost("code.commit-comment-reactions", 25, "Reactions on comments on commits", THEMSELVES),
+	lost("code.checks", 26, "Checks on commits", OLD_COMMITS),
+	lost("code.statuses", 26, "Statuses on commits", OLD_COMMITS),
 	lost("code.deployments", 27, "Deployment history", "A new entry would claim a deployment today that didn't happen."),
-	lost("code.attestations", 28, "Signed build attestations", "This version doesn't save them, and they name the old commits."),
+	lost("code.attestations", 28, "Signed build attestations", OLD_COMMITS),
 	back("issues.all", 29, "Issues", { find: ({ issues }) => issues }),
 	back("issues.numbers", 30, "Issue numbers"),
 	back("issues.labels", 31, "Label", { find: saved("labels") }),
 	back("issues.milestones", 31, "Milestone", { find: saved("milestones") }),
 	back("issues.marks", 32, "Labels and milestone of a moved issue"),
-	hand("issues.marks-rewritten", 32, "Labels, milestone and closed state of an issue that is written again", NOT_CHECKED),
+	hand("issues.marks-rewritten", 32, "Labels, milestone and closed state of an issue that is written again", UNCHECKED),
 	later("issues.assignees", 33, "Assignees of a rebuilt issue", REWRITTEN),
 	later("issues.type", 34, "Type of an issue", UNSAVED),
 	later("issues.parent", 34, "Parent of an issue that is written again", UNSAVED),
-	later("issues.sub-order", 35, "Order of sub-issues", "A move may change it, and this version doesn't save it yet."),
+	later("issues.sub-order", 35, "Order of sub-issues", MOVE_MAY_DROP),
 	later("issues.blocked-by", 36, "\"Blocked by\" of an issue that is written again", REWRITTEN),
-	later("issues.relates-to", 36, "\"Relates to\"", "A move may drop the link, and this version doesn't save it yet."),
+	later("issues.relates-to", 36, "\"Relates to\"", MOVE_MAY_DROP),
 	later("issues.fields", 37, "Issue fields of an issue that is written again", REWRITTEN),
 	back("issues.locks", 38, "Locked issues"),
 	hand("issues.pins", 38, "Pinned issues",
-		"The agent sets each pin again with a call of its own, and nothing checks that it did. Look afterwards."),
+		UNCHECKED),
 	later("issues.pinned-comment", 38, "Pinned comment", REWRITTEN),
 	later("issues.board-place", 39, "Place of an issue on a board", REWRITTEN),
 	later("issues.board-link", 39, "Board linked to the repo", "The board stays, but this version doesn't link it to the new repo yet."),
@@ -200,27 +216,27 @@ export const INVENTORY: readonly Entry[] = [
 	first("pulls.texts", 42, "Texts, comments and reviews of pull requests",
 		"The delete takes them. This version puts only a short notice on each number, in a closed issue. Copy those that matter.",
 		{ find: count("pullRequests") }),
-	lost("pulls.history", 42, "Edit history of pull requests", "It can contain the removed thing, and this version doesn't save it.",
+	lost("pulls.history", 42, "Edit history of pull requests", HISTORY,
 		{ find: count("pullRequests") }),
-	lost("pulls.reactions", 42, "Reactions on pull requests", "Everybody can only react themselves.", { find: count("pullRequests") }),
-	lost("pulls.timeline", 42, "Timeline of pull requests", "GitHub writes it and takes no old entries.", { find: count("pullRequests") }),
+	lost("pulls.reactions", 42, "Reactions on pull requests", THEMSELVES, { find: count("pullRequests") }),
+	lost("pulls.timeline", 42, "Timeline of pull requests", GITHUBS_OWN, { find: count("pullRequests") }),
 	first("discussions.all", 43, "Discussions", `${NOT_COPIED} Copy those that matter.`, { find: discussions }),
-	lost("discussions.history", 43, "Edit history of discussions", "It can contain the removed thing, and this version doesn't save it.",
+	lost("discussions.history", 43, "Edit history of discussions", HISTORY,
 		{ find: discussions }),
-	lost("discussions.reactions", 43, "Reactions in discussions", "Everybody can only react themselves.", { find: discussions }),
-	hand("discussions.categories", 44, "Own discussion categories", "No call creates a category.", { find: discussions }),
-	hand("discussions.pins", 44, "Pinned discussions", "No call pins a discussion.", { find: discussions }),
-	lost("discussions.polls", 45, "Polls", "No call creates a poll.", { find: discussions }),
-	lost("discussions.votes", 45, "Votes", "Everybody can only vote themselves.", { find: discussions }),
+	lost("discussions.reactions", 43, "Reactions in discussions", THEMSELVES, { find: discussions }),
+	hand("discussions.categories", 44, "Own discussion categories", NO_CALL, { find: discussions }),
+	hand("discussions.pins", 44, "Pinned discussions", NO_CALL, { find: discussions }),
+	lost("discussions.polls", 45, "Polls", NO_CALL, { find: discussions }),
+	lost("discussions.votes", 45, "Votes", THEMSELVES, { find: discussions }),
 	first("wiki.pages", 46, "Wiki",
 		"The delete takes it, and this version doesn't copy it. A wiki that is switched off keeps its pages: switch it on to look, and clone it if it has any."),
 	first("releases.notes", 47, "Notes of releases", `${NOT_COPIED} Copy those that matter.`, { find: count("releases") }),
 	first("releases.files", 48, "Files attached to releases", `${NOT_COPIED} Download those that matter.`, { find: count("releaseAssets") }),
-	lost("releases.dates", 49, "Release dates", "GitHub sets the date when a release is made.", { find: count("releases") }),
-	lost("releases.authors", 49, "Release authors", "GitHub names the account that makes the release.", { find: count("releases") }),
-	lost("releases.downloads", 49, "Download counts", "GitHub counts them itself and starts again at 0.", { find: count("releaseAssets") }),
-	lost("releases.reactions", 49, "Reactions on releases", "Everybody can only react themselves.", { find: count("releases") }),
-	hand("releases.marketplace", 50, "Listing on the Marketplace", "It can only be ticked on the website, on a new release.", { find: count("releases") }),
+	lost("releases.dates", 49, "Release dates", GITHUBS_OWN, { find: count("releases") }),
+	lost("releases.authors", 49, "Release authors", GITHUBS_OWN, { find: count("releases") }),
+	lost("releases.downloads", 49, "Download counts", GITHUBS_OWN, { find: count("releaseAssets") }),
+	lost("releases.reactions", 49, "Reactions on releases", THEMSELVES, { find: count("releases") }),
+	hand("releases.marketplace", 50, "Listing on the Marketplace", WEBSITE, { find: count("releases") }),
 	hand("packages.linked", 51, "Packages", "What the delete does to each is in the approval of the delete.", { find: packages }),
 	back("people.collaborators", 52, "Collaborator", { find: saved("collaborators") }),
 	back("people.teams", 53, "Team", { find: saved("teams") }),
@@ -236,7 +252,7 @@ export const INVENTORY: readonly Entry[] = [
 	hand("people.webhook-secrets", 58, "Secret of a webhook",
 		"GitHub shows only `********`. The webhook stays switched off until it is entered and you switch it on.",
 		{ page: "settings/hooks", find: saved("webhooks.secret") }),
-	lost("people.deliveries", 59, "Record of webhook deliveries", "GitHub writes it and takes no old entries."),
+	lost("people.deliveries", 59, "Record of webhook deliveries", GITHUBS_OWN),
 	hand("people.apps", 60, "An App limited to chosen repos", "GitHub doesn't say whether this repo is one of them."),
 	hand("people.tokens", 61, "Other people's tokens limited to this repo", "Only their owners can see and change them."),
 	hand("secrets.actions", 62, "Secret of the repo", VALUE, { page: "settings/secrets/actions", find: secrets("repo") }),
@@ -249,21 +265,21 @@ export const INVENTORY: readonly Entry[] = [
 	look("secrets.agent-variables", 64, "Variable for agents"),
 	back("secrets.org", 65, "Organization secrets and variables for Actions and Dependabot shared with the repo"),
 	hand("secrets.org-codespaces", 66, "An organization secret for Codespaces",
-		"Sharing it again needs the right to change the organization's Codespaces secrets, which the scrub token lacks."),
+		ORG_RIGHT),
 	hand("secrets.org-agents", 66, "An organization secret or variable for agents",
-		"Sharing it again needs the right to change the organization's agent secrets and variables, which the scrub token lacks."),
+		ORG_RIGHT),
 	back("rules.environments", 67, "Environment", { repo: "plan", find: saved("environments") }),
 	hand("rules.environment-unset", 67, "Part of an environment's protection", "GitHub or this version can't set it back.",
 		{ page: "settings/environments", repo: "plan", find: saved("environments.unset") }),
 	later("rules.environment-apps", 68, "App's rule on an environment", "This version reads the rule but doesn't add it yet.",
 		{ page: "settings/environments", find: saved("environments.apps") }),
-	hand("rules.admin-bypass", 69, "\"Administrators may bypass\" off", "GitHub shows this switch but has no call to set it.",
+	hand("rules.admin-bypass", 69, "\"Administrators may bypass\" off", NO_CALL,
 		{ page: "settings/environments", find: saved("environments.bypass") }),
 	look("rules.environment-pins", 70, "Pinned environments", { find: noEnvironments }),
 	look("rules.rulesets", 71, "Ruleset", { repo: "plan" }),
 	look("rules.branch-protection", 72, "Branch protection", { repo: "plan" }),
-	hand("rules.org-rulesets", 73, "An organization ruleset that names this repo", ADMINISTER),
-	lost("rules.bypass-record", 74, "Record of who bypassed a rule", "GitHub writes it and takes no old entries."),
+	hand("rules.org-rulesets", 73, "An organization ruleset that names this repo", ORG_RIGHT),
+	lost("rules.bypass-record", 74, "Record of who bypassed a rule", GITHUBS_OWN),
 	back("actions.permissions", 75, "Actions on or off, and allowed actions"),
 	look("actions.token", 76, "Rights of the workflow token"),
 	look("actions.access", 76, "Access from other repos", { repo: "private" }),
@@ -274,17 +290,17 @@ export const INVENTORY: readonly Entry[] = [
 	look("actions.oidc", 78, "Name format in cloud sign-in tokens"),
 	look("actions.cache-limits", 79, "Cache limits"),
 	look("actions.disabled-workflows", 80, "Workflow that was switched off"),
-	hand("actions.org-list", 81, "The organization's list for Actions", ADMINISTER),
-	hand("actions.runner-group", 81, "A runner group", lacks("change the organization's runners")),
-	hand("actions.immutable-list", 81, "The organization's list for immutable releases", ADMINISTER),
-	hand("actions.copilot-list", 81, "The organization's list for the Copilot agent", lacks("change the organization's Copilot agent settings")),
+	hand("actions.org-list", 81, "The organization's list for Actions", ORG_RIGHT),
+	hand("actions.runner-group", 81, "A runner group", ORG_RIGHT),
+	hand("actions.immutable-list", 81, "The organization's list for immutable releases", ORG_RIGHT),
+	hand("actions.copilot-list", 81, "The organization's list for the Copilot agent", ORG_RIGHT),
 	hand("actions.runners", 82, "A runner of the repo", "The machine itself has to sign in again with a new token.",
 		{ page: "settings/actions/runners" }),
-	lost("actions.runs", 83, "Workflow runs", "No call writes an old run into a repo."),
-	lost("actions.logs", 83, "Logs", "They are deleted with the runs, and they can contain the removed thing."),
+	lost("actions.runs", 83, "Workflow runs", GITHUBS_OWN),
+	lost("actions.logs", 83, "Logs", HISTORY),
 	first("actions.artifacts", 83, "Artifacts", "This version doesn't save them, and they can contain the removed thing. Download those that matter.",
 		{ find: count("actionsArtifacts") }),
-	lost("actions.caches", 83, "Caches", "They belong to the old runs. The next runs fill them again."),
+	lost("actions.caches", 83, "Caches", OLD_COMMITS),
 	later("security.dependabot-alerts", 84, "Dependabot alerts", SWITCHED_OFF, SECURITY),
 	later("security.dependabot-updates", 84, "Dependabot security updates", SWITCHED_OFF, SECURITY),
 	later("security.scanning", 85, "Secret scanning, push protection, Advanced Security and Code Security",
@@ -298,10 +314,10 @@ export const INVENTORY: readonly Entry[] = [
 	look("security.immutable-releases", 88, "Immutable releases"),
 	look("security.dependabot-runner", 89, "Dependabot runner choice"),
 	look("security.copilot-review", 89, "Copilot review settings"),
-	hand("security.copilot-agent", 90, "Copilot coding agent settings", "GitHub shows them but has no call to set them."),
+	hand("security.copilot-agent", 90, "Copilot coding agent settings", NO_CALL),
 	hand("security.org-configuration", 91, "The organization's security configuration",
-		"Attaching it needs the right to administer the organization, which the scrub token lacks.", { page: "settings/security_analysis" }),
-	lost("security.alerts", 92, "Security alerts", "They point to the old code. Scans write new ones for the new code."),
+		ORG_RIGHT, { page: "settings/security_analysis" }),
+	lost("security.alerts", 92, "Security alerts", OLD_COMMITS),
 	first("security.dismissed-alerts", 93, "Dismissed alerts",
 		"A later scan makes new alerts, and GitHub doesn't say which old one each matches. Note down alert, reason and comment."),
 	first("security.advisories", 94, "Security advisory", "The delete takes its text, and this version doesn't save it. Copy it.",
@@ -319,15 +335,16 @@ export const INVENTORY: readonly Entry[] = [
 	back("repo.archived", 96, "Archived mark", { find: refused }),
 	back("code.sha256", 97, "SHA-256 format", { find: refused }),
 	later("issues.close-reason", 98, "Close reason", REWRITTEN),
-	later("issues.status", 98, "Status of an issue", "A move may drop it, and this version doesn't save it yet."),
+	later("issues.status", 98, "Status of an issue", MOVE_MAY_DROP),
 	later("issues.hidden-comment", 98, "Hidden comment", REWRITTEN),
 	unknown("issues.artifacts", 99, "An artifact attached to an issue",
 		"GitHub doesn't document whether a move keeps it. It can contain the removed thing."),
 	hand("issues.linked-branch", 100, "A branch linked to an issue", "GitHub's call makes a new branch and can't link one that exists."),
 	hand("issues.linked-pull", 100, "A pull request linked to an issue", "The link needs the old pull request, which is gone."),
-	hand("actions.dependabot-list", 101, "The organization's list of repos Dependabot may read", ADMINISTER, { repo: "private" }),
+	hand("actions.dependabot-list", 101, "The organization's list of repos Dependabot may read", ORG_RIGHT, { repo: "private" }),
 	first("people.codespaces", 102, "Codespaces", "They belong to other people, and GitHub doesn't say whether they survive. Ask people to push first."),
-	unknown("repo.field", 0, "Field", "This version doesn't know it, so it can't say what it is or bring it back.")
+	unknown("repo.field", 0, "Field", "This version doesn't know it, so it can't say what it is or bring it back.",
+		{ find: unknownFields })
 ];
 
 const SECTION: Record<Entry["result"], Exclude<Section, "none">> = {
@@ -367,14 +384,142 @@ export function lineText({ entry, found }: Line, repo?: string): string[] {
 	return things.map((thing) => `${thing}${reason}${page}`);
 }
 
+/** An unknown field with no name says nothing. */
+const told = ({ entry, found }: Line): boolean => entry.row !== 0 || found !== undefined;
+const isLook = ({ entry }: Line): boolean => entry.result === "look";
+
+/** A list's sections, in the order an approval shows them. */
+const SHOWN = ["first", "lost", "byHand", "unknown", "back", "none"] as const;
+type Shown = Record<(typeof SHOWN)[number], Line[]>;
+
+/** {@link sorted} as an approval shows it: what only a later version brings back, and what this one doesn't read, is
+ * done by hand. */
+function shown(sources: Sources): Shown {
+	const s = sorted(sources);
+	return {
+		first: s.first.filter((line) => !isLook(line)),
+		lost: s.lost,
+		byHand: [...s.first.filter(isLook), ...s.byHand, ...s.later],
+		unknown: s.unknown.filter(told),
+		back: s.back,
+		none: s.none
+	};
+}
+
+/** An entry with its names or count in brackets. */
+const item = ({ entry, found }: Line): string =>
+	found === undefined ? entry.label : `${entry.label} (${Array.isArray(found) ? found.join(", ") : found})`;
+
+/** A line for each reason: the reason, then every entry it holds for. A link they all share stands once, at the end.
+ * `headed` is the page the section's heading links already. */
+function byReason(lines: Line[], repo: string, headed: string | undefined): string[] {
+	const groups = new Map<string, Line[]>();
+	for (const line of lines) {
+		const reason = "reason" in line.entry ? line.entry.reason : "";
+		groups.set(reason, [...(groups.get(reason) ?? []), line]);
+	}
+	const page = ({ entry }: Line): string =>
+		entry.page === undefined || entry.page === headed ? "" : `https://github.com/${repo}/${entry.page}`;
+	return [...groups].map(([reason, group]) => {
+		const [shared = "", ...others] = new Set(group.map(page));
+		const once = others.length === 0;
+		const items = group.map((line) => (once || !page(line) ? item(line) : `${item(line)} ${page(line)}`));
+		return `${reason.replace(/\.$/, "")}: ${items.join("; ")}${once && shared ? ` — ${shared}` : ""}`;
+	});
+}
+
+/** An entry with all its names on one line. */
+const named = ({ entry, found }: Line): string =>
+	found === undefined ? entry.label : `${entry.label}: ${Array.isArray(found) ? found.join(", ") : found}`;
+
+const heading = (name: Exclude<keyof Shown, "none">, repo: string): string =>
+	({
+		first: "DO FIRST, before you give the code. Afterwards it is too late",
+		lost: "LOST, and why",
+		byHand: "BY HAND, and why",
+		unknown: `GITHUB DOESN'T SAY. Look yourself: https://github.com/${repo}/settings`,
+		back: "COMES BACK"
+	})[name];
+
+/** One section's lines. What is to be done first is a line each; what this version doesn't read, and what comes back
+ * without names, is one line; the rest is a line for each reason. */
+function entryLines(name: Exclude<keyof Shown, "none">, lines: Line[], repo: string): string[] {
+	if (name === "back") {
+		const listed = lines.filter((line) => Array.isArray(line.found));
+		const rest = lines.filter((line) => !Array.isArray(line.found));
+		return [...listed.map(named), ...(rest.length > 0 ? [rest.map(named).join(", ")] : [])];
+	}
+	if (name === "first") return lines.flatMap((line) => lineText(line, repo));
+	const unread = lines.filter(isLook).map(named);
+	const look = `This version doesn't read these. Look before you give the code, and note down what is there: ${unread.join(", ")}`;
+	const others = byReason(
+		lines.filter((line) => !isLook(line)),
+		repo,
+		name === "unknown" ? "settings" : undefined
+	);
+	return [...(unread.length > 0 ? [look] : []), ...others];
+}
+
+/** The headed blocks of a list; a section without a line is left out. */
+function headed(sections: Shown, repo: string): Blocks {
+	const blocks: Blocks = {};
+	for (const name of SHOWN) {
+		const lines = sections[name];
+		if (lines.length === 0) continue;
+		if (name === "none") blocks.none = [`CHECKED, AND THERE IS NONE: ${lines.map((line) => line.entry.label).join(", ")}`];
+		else blocks[name] = [heading(name, repo), ...entryLines(name, lines, repo).map((line) => `- ${line}`)];
+	}
+	return blocks;
+}
+
+const UNSAVED_YET = " The settings are saved when the session opens, so their names aren't here yet.";
+
+/** The list in one repo's approval. */
+export function listBlocks(repo: string, sources: Sources): Blocks {
+	const sections = shown(sources);
+	// Items, not lines: a name counts as one.
+	const counted = (name: "first" | "lost" | "byHand" | "unknown", title: string): string[] => {
+		const items = sections[name].reduce((sum, { found }) => sum + (Array.isArray(found) ? found.length : 1), 0);
+		return items > 0 ? [`${title}: ${items}.`] : [];
+	};
+	const counts = [
+		...counted("first", "DO FIRST"),
+		...counted("lost", "LOST"),
+		...counted("byHand", "BY HAND"),
+		...counted("unknown", "GITHUB DOESN'T SAY")
+	];
+	const head = `The list. ${counts.join(" ")} What couldn't be looked at is listed too, whether the repo has it or not.`;
+	return { head: [`${head}${sources.saved ? "" : UNSAVED_YET}`], ...headed(sections, repo) };
+}
+
+/** The list in a batch's approval: below each repo's line what has names in that repo, and once for all of them every
+ * entry with its reason, in the first section any repo gives it. */
+export function batchList(all: Sources[]): { under: Blocks[]; common: string[] } {
+	const repos = all.map(shown);
+	const under = repos.map((repo) => ({
+		head: SHOWN.flatMap((name) => repo[name])
+			.filter(({ found }) => Array.isArray(found) && found.length > 0)
+			.map((line) => `- ${named(line)}`)
+	}));
+	const once: Shown = { first: [], lost: [], byHand: [], unknown: [], back: [], none: [] };
+	const placed = new Set<string>();
+	for (const name of SHOWN)
+		for (const repo of repos)
+			for (const { entry } of repo[name]) {
+				if (placed.has(entry.id)) continue;
+				placed.add(entry.id);
+				once[name].push({ entry, found: undefined });
+			}
+	const blocks = headed(once, "<repo>");
+	const first = `For every repo above:${all.every((sources) => sources.saved) ? "" : UNSAVED_YET}`;
+	return { under, common: [first, ...SHOWN.flatMap((name) => blocks[name] ?? [])] };
+}
+
 /** The lines for manual.md: what is left to do afterwards, and one line for what this version doesn't read. */
 export function handLines(sources: Sources): string[] {
 	const sections = sorted(sources);
-	// An unknown field with no name says nothing.
-	const lines = [...sections.byHand, ...sections.later, ...sections.unknown]
-		.filter((line) => line.entry.row !== 0 || line.found !== undefined)
-		.flatMap((line) => lineText(line));
-	const unread = sections.first.filter((line) => line.entry.result === "look").map((line) => line.entry.label);
+	const lines = [...sections.byHand, ...sections.later, ...sections.unknown].filter(told).flatMap((line) => lineText(line));
+	const unread = sections.first.filter(isLook).map((line) => line.entry.label);
 	if (unread.length > 0)
 		lines.push(`This version doesn't read these, so look at the old repo's settings before the delete: ${unread.join(", ")}.`);
 	return lines;

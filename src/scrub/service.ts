@@ -122,6 +122,7 @@ import {
 	nextStepBoundary,
 	remainingReservations,
 	reserveResult,
+	type Blocks,
 	sessionIsLive,
 	sessionLengthSeconds,
 	sessionLiveUntil,
@@ -163,7 +164,7 @@ import {
 import { archiveHolds } from "./store.ts";
 import { furtherSessionText } from "./session-text.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
-import { handLines } from "./inventory.ts";
+import { batchList, handLines, listBlocks, type Sources } from "./inventory.ts";
 import { errMessage, errStatus, isRecord, isRecordArray, iso } from "./narrow.ts";
 import {
 	changedNames,
@@ -557,9 +558,39 @@ export function savedNames(snapshot: ChainSnapshot | null): Record<string, strin
 	return saved;
 }
 
-/** The lines of the table for a snapshot's manual.md. Never throws over a kind that can't be read: the lines then stand
+/** The saved settings' names as an approval keeps them, or why they can't be read; empty before the first snapshot. */
+function readNames(chain: ChainRecord | undefined): { list: string[] } | { why: string } {
+	try {
+		const saved = savedNames(chain?.snapshot ?? null) ?? {};
+		return {
+			list: Object.entries(saved)
+				.flatMap(([kind, names]) => names.map((name) => `${kind}:${name}`))
+				.sort()
+		};
+	} catch (err) {
+		return { why: `the saved settings can't be read (${errMessage(err)})` };
+	}
+}
+
+const listNow = (chain: ChainRecord | undefined): string[] | undefined => {
+	const read = readNames(chain);
+	return "list" in read ? read.list : undefined;
+};
+
+/** What the list of one repo's approval is made of; `chain` is given for a delete, which takes what it holds. */
+function listSources(set: DestructionSet, isPrivate: boolean | undefined, chain?: ChainRecord): Sources {
+	const saved = chain && savedNames(chain.snapshot);
+	return {
+		set,
+		private: isPrivate,
+		...(saved ? { saved } : {}),
+		...(chain ? { issues: Object.keys(chain.movedOut).length } : {})
+	};
+}
+
+/** The lines of the table for a snapshot's manual.md, without what `set` says there is none of. Never throws over a kind that can't be read: the lines then stand
  * without names. */
-function tableLines(snapshot: ChainSnapshot): string[] {
+function tableLines(snapshot: ChainSnapshot, set: DestructionSet | undefined): string[] {
 	let saved: Record<string, string[]> | undefined;
 	try {
 		saved = savedNames(snapshot);
@@ -568,6 +599,7 @@ function tableLines(snapshot: ChainSnapshot): string[] {
 	}
 	const isPrivate = asRecord(snapshot.kinds.meta)?.private;
 	return handLines({
+		...(set ? { set } : {}),
 		...(typeof isPrivate === "boolean" ? { private: isPrivate } : {}),
 		// The webhooks have lines of their own below.
 		...(saved ? { saved: { ...saved, "webhooks.secret": [], "webhooks.unaddressed": [] } } : {})
@@ -1905,8 +1937,6 @@ export class ScrubService implements ScrubVerbs {
 				scrub: { action: "reserve", target: fullName }
 			});
 		}
-		// A further session's text says where the scrub stands: it names no packages.
-		if (!continuation) this.refuseTooLong([destruction], false, { scrub: { action: "reserve", target: fullName } });
 		const tokenHash = hashToken(token);
 
 		const claimed = await this.store.run(() => {
@@ -2051,6 +2081,9 @@ export class ScrubService implements ScrubVerbs {
 				destructionSet: destruction,
 				said: saidOf({ open: { identity, stands: further?.stands, silent: further?.silent ?? false } })
 			};
+			// A further session's text says where the scrub stands: it has no list and names no packages.
+			const blocks = continuation || !identity ? undefined : [listBlocks(identity.fullName, listSources(destruction, identity.private))];
+			if (blocks) this.refuseTooLong(blocks, [destruction], false, { scrub: { action: "reserve", target: fullName } });
 			this.store.write({ ...state, reservation });
 			const audit: ScrubAudit = {
 				action: "reserve",
@@ -2059,7 +2092,7 @@ export class ScrubService implements ScrubVerbs {
 				session,
 				target: `${fullName}${identity ? ` (id ${identity.id})` : ""}`
 			};
-			return { reservation, createdAt, identity, chain, audit, further };
+			return { reservation, createdAt, identity, chain, audit, further, blocks };
 		});
 
 		// The mutex is released: the wait runs outside it, so other sessions' ops never stall.
@@ -2073,6 +2106,7 @@ export class ScrubService implements ScrubVerbs {
 				budgets,
 				chainPhase: claimed.chain?.phase,
 				recorded: [recordedFor("open", claimed.chain)],
+				blocks: claimed.blocks,
 				further:
 					claimed.further && claimed.chain
 						? { ...claimed.further, oldId: claimed.chain.oldId, phase: advance(claimed.chain).phase }
@@ -2103,9 +2137,9 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** The one limit on an approval's text, asked before anything is reserved. */
-	private refuseTooLong(sets: ReadonlyArray<DestructionSet>, batch: boolean, context: { scrub: ScrubAudit }): void {
+	private refuseTooLong(blocks: Blocks[], sets: ReadonlyArray<DestructionSet>, batch: boolean, context: { scrub: ScrubAudit }): void {
 		try {
-			blockLines([], packagesTexts(sets, { batch }));
+			blockLines(blocks, packagesTexts(sets, { batch }));
 		} catch (err) {
 			throw new ScrubRefusal(`${errMessage(err)}${batch ? " Split the batch." : ""}`, context);
 		}
@@ -2478,7 +2512,6 @@ export class ScrubService implements ScrubVerbs {
 			);
 		}
 		this.refuseUnknownDestruction(destruction, "scrub reserve: ", { scrub: { action: "reserve", target: fullName } });
-		this.refuseTooLong([destruction], false, { scrub: { action: "reserve", target: fullName } });
 		const stopped = kind === "delete" && refuseRepoKind(identity, { set: destruction, step: "delete", chain, accepted });
 		if (stopped) throw new ScrubRefusal(`${stopped} Nothing was reserved.`, { scrub: context });
 		if (kind === "delete") pulls = await this.pullsForReserve(github, chain, fullName, destruction, word, "", context);
@@ -2538,6 +2571,9 @@ export class ScrubService implements ScrubVerbs {
 							said: this.reserveDeleteSaid({ provenance, note: npmNote }, pulls?.open ?? [], chain2, "", context)
 						}
 					: { ...base, kind: "npm_ack", packages };
+			const blocks = kind === "delete" ? [listBlocks(fullName, listSources(destruction, identity.private, chain2))] : [];
+			this.refuseTooLong(blocks, [destruction], false, { scrub: { action: "reserve", target: fullName } });
+			if (kind === "delete") this.queueTable(scrub.scrubId, chain2, destruction);
 			// The Trusted Publisher check is human work (design §4c, Manual): the delete reserve is
 			// where provenance is first known, so the manual line is saved with the reservation —
 			// not only at the snapshot, whose npmProvenance field is only set by this very reserve.
@@ -2566,7 +2602,7 @@ export class ScrubService implements ScrubVerbs {
 			});
 			const audit: ScrubAudit = { ...context, session, target: `${fullName} (id ${identity.id})` };
 			const recorded = [recordedFor(kind, chain2)];
-			return { reservation, createdAt, identity, audit, provenance, kind, chainName: fullName, recorded };
+			return { reservation, createdAt, identity, audit, provenance, kind, chainName: fullName, recorded, blocks };
 		});
 		// Nothing more is saved, so the chain's entry is not kept for the wait.
 		for (const release of held.splice(0)) release();
@@ -2576,7 +2612,8 @@ export class ScrubService implements ScrubVerbs {
 				reservation: claimed.reservation,
 				identity: claimed.identity,
 				waits: () => claimed.reservation.said?.waits,
-				recorded: claimed.recorded
+				recorded: claimed.recorded,
+				blocks: claimed.blocks
 			}),
 			audit: claimed.audit
 		};
@@ -2710,6 +2747,8 @@ export class ScrubService implements ScrubVerbs {
 				(pending.kind === "batch" && pending.step === step && pending.items.some((it) => it.id === repoId)));
 		// The per-item checks and reads. Any failure refuses the WHOLE batch.
 		const payloads: BatchItemPayload[] = [];
+		// By repo id, for the list.
+		const isPrivate = new Map<number, boolean | undefined>();
 		const notes: string[] = [];
 		const seenIds = new Set<number>();
 		// The owner-type recordings (M5), collected during the loop and written after it:
@@ -2921,6 +2960,7 @@ export class ScrubService implements ScrubVerbs {
 				const notices = noticesToMake(undefined, destruction?.pullRequests);
 				lengthEstimate = sessionLengthSeconds(entry.budgets, remainingReservations(undefined), share, this.limits, notices);
 			}
+			isPrivate.set(identity.id, identity.private);
 			payloads.push({
 				...(step === "open" ? { said: saidOf({ open: { identity } }) } : {}),
 				id: identity.id,
@@ -2951,9 +2991,8 @@ export class ScrubService implements ScrubVerbs {
 			});
 		}
 		const sets = step === "npm_ack" ? [] : payloads.map((p) => p.destructionSet);
-		this.refuseTooLong(sets, true, { scrub: { action: "reserve" } });
-		// The collected owner types, written after the loop (nit: a later item's refusal
-		// must not leave them behind).
+		// The collected owner types, written after the loop: a later item's refusal there
+		// must not leave them behind. What the save below refuses keeps them: they are GitHub's answer.
 		if (ownerTypes.length > 0) {
 			await this.store.run(() => {
 				const state = this.mustRead();
@@ -3040,6 +3079,16 @@ export class ScrubService implements ScrubVerbs {
 				scrubId,
 				items
 			};
+			const list =
+				step === "npm_ack"
+					? undefined
+					: batchList(payloads.map((p) => listSources(p.destructionSet, isPrivate.get(p.id), step === "delete" ? chainOf(p) : undefined)));
+			this.refuseTooLong(list?.under ?? [], sets, true, { scrub: { action: "reserve" } });
+			if (step === "delete")
+				for (const p of payloads) {
+					const chain = chainOf(p);
+					if (chain) this.queueTable(scrubId, chain, p.destructionSet);
+				}
 			this.store.write({ ...state, reservation });
 			const audit: ScrubAudit = {
 				action: "reserve",
@@ -3054,7 +3103,7 @@ export class ScrubService implements ScrubVerbs {
 				const chain = chainOf(p);
 				return chain !== undefined && !this.startSessionLive(state, chain, chain.sessions.at(-1));
 			});
-			return { reservation, createdAt, audit, recorded, idle: idle.map((p) => p.name) };
+			return { reservation, createdAt, audit, recorded, list, idle: idle.map((p) => p.name) };
 		});
 		// The mutex is released: the wait runs outside it (§3b).
 		await this.sleep(Math.max(0, claimed.createdAt - this.now()));
@@ -3064,7 +3113,9 @@ export class ScrubService implements ScrubVerbs {
 			grantSeconds: this.limits.batchGrantSeconds,
 			waits: (id) => (claimed.reservation.kind === "batch" ? claimed.reservation.items.find((i) => i.id === id)?.said?.waits : undefined),
 			notes,
-			recorded: claimed.recorded
+			recorded: claimed.recorded,
+			blocks: claimed.list?.under,
+			common: claimed.list?.common
 		});
 		if (claimed.idle.length > 0)
 			result.detail.note = `no live session at ${claimed.idle.join(", ")}. After batch_approve, open a continuation session there before the draw: a draw without a live session drops the item and halts the chain`;
@@ -3832,6 +3883,11 @@ export class ScrubService implements ScrubVerbs {
 				pulls = await drawRead("the list of pull requests", () => this.readPulls(github, item.name, count));
 				const pullsWhy = pullListRefusal(chain, count, pulls);
 				if (pullsWhy) return await bucket4(`${item.name}: ${pullsWhy}`);
+				// The names in the saved settings: nothing was sent, so no chain halts.
+				const list = item.said?.list;
+				const other = list && unsaid({ ...approved, facts: { said: { list } } }, { list: listNow(chain) });
+				if (other?.keeps) return stays(`${item.name}: ${other.text}`);
+				if (other) return await bucket4(`${item.name}: ${other.text}`, false);
 			}
 		}
 		if (grant.step === "open") {
@@ -5371,10 +5427,12 @@ export class ScrubService implements ScrubVerbs {
 
 	/** The facts behind a delete approval's sentences, for its reserve and for the call that uses it. */
 	private deleteSaid(npm: { provenance: boolean; note?: string | undefined }, pulls: number[], chain: ChainRecord | undefined) {
-		return saidOf({ delete: { npm: { attested: npm.provenance, note: npm.note }, pulls, waits: this.waitsFor(chain), chain } });
+		const facts = { npm: { attested: npm.provenance, note: npm.note }, pulls, waits: this.waitsFor(chain), list: listNow(chain), chain };
+		return saidOf({ delete: facts });
 	}
 
-	/** {@link deleteSaid} for a reserve, which doesn't ask for a code while the environments that will wait are unknown. */
+	/** {@link deleteSaid} for a reserve, which doesn't ask for a code while the environments that will wait or the saved
+	 * settings are unknown. */
 	private reserveDeleteSaid(
 		npm: { provenance: boolean; note?: string | undefined },
 		pulls: number[],
@@ -5382,13 +5440,19 @@ export class ScrubService implements ScrubVerbs {
 		item: string,
 		context: ScrubAudit
 	): Partial<Said> {
-		const why = chain && environmentsUnread(chain);
+		const saved = readNames(chain);
+		const why = (chain && environmentsUnread(chain)) ?? ("why" in saved ? saved.why : undefined);
 		if (chain && why !== undefined) {
 			// A retake is refused once a delete was sent.
 			const way = chain.delete.attempted === null ? ". Take settings_snapshot again, then reserve again" : retireWay(chain);
 			throw new ScrubRefusal(`${item}${why}${way}. Nothing was reserved.`, { scrub: context });
 		}
 		return this.deleteSaid(npm, pulls, chain);
+	}
+
+	/** At a delete's reserve the repo is read anew: what manual.md left out at the open and is there now is added. */
+	private queueTable(scrubId: string, chain: ChainRecord, set: DestructionSet): void {
+		if (chain.snapshot) for (const line of tableLines(chain.snapshot, set)) this.manualLine(scrubId, chain.oldName, line, true);
 	}
 
 	/** A further session's text and facts, for its reserve and for the open that uses it. */
@@ -6622,7 +6686,7 @@ export class ScrubService implements ScrubVerbs {
 		const customRoles = this.customRolesLine(snapshot);
 		if (customRoles) this.manualLine(scrubId, chain.oldName, customRoles);
 		// A later snapshot would write the table's lines again.
-		const table = tableLines(snapshot);
+		const table = tableLines(snapshot, chain.destructionSet ?? undefined);
 		for (const line of this.manualItemsLines(snapshot, chain.npmProvenance === true, chain, table))
 			this.manualLine(scrubId, chain.oldName, line, table.includes(line));
 		return snapshot;
@@ -6630,7 +6694,12 @@ export class ScrubService implements ScrubVerbs {
 
 	/** The manual.md items the restore never performs (design §4c, Manual): written when
 	 * the snapshot is taken, so the human checklist exists from the start. */
-	private manualItemsLines(snapshot: ChainSnapshot, npmProvenance: boolean, chain: ChainRecord, table = tableLines(snapshot)): string[] {
+	private manualItemsLines(
+		snapshot: ChainSnapshot,
+		npmProvenance: boolean,
+		chain: ChainRecord,
+		table = tableLines(snapshot, chain?.destructionSet ?? undefined)
+	): string[] {
 		const hooks = isRecordArray(snapshot.kinds.webhooks) ? snapshot.kinds.webhooks.filter(hasSecret).length : 0;
 		const lines = [...table];
 		if (hooks > 0)

@@ -94,13 +94,15 @@ const UNSAID: Partial<Record<keyof Said, (approved: Partial<Said>, now: Partial<
 			: "what npm now answers for the root package",
 	pulls: (approved, now) => `these open pull requests: ${added(approved.pulls, now.pulls).join(", ")}`,
 	waits: (approved, now) => `that these environments wait: ${added(approved.waits, now.waits).join(", ")}`,
+	list: (approved, now) => `these saved settings: ${added(approved.list, now.list).join(", ")}`,
 	locks: (approved, now) => `that these issues are locked again: ${issueList(added(approved.locks, now.locks))}`
 };
 
 /** What can't be worked out any more, said for the lines that can be unread. */
 const UNREAD: Partial<Record<keyof Said, string>> = {
 	abort: "GitHub doesn't say now whether the repo is public",
-	waits: "The snapshot's environments can't be read"
+	waits: "The snapshot's environments can't be read",
+	list: "The saved settings can't be read"
 };
 
 /** What holds now that the approval's sentences didn't say, `undefined` when they still cover it. */

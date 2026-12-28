@@ -170,6 +170,8 @@ export interface Said {
 	npm: string[];
 	pulls: number[];
 	waits: string[];
+	/** The names in the saved settings, each as `<kind>:<name>`. */
+	list: string[];
 	locks: number[];
 	stands: Stands;
 }
@@ -194,6 +196,7 @@ const SAID: { [K in keyof Said]: (v: unknown) => v is Said[K] } = {
 	npm: isTexts,
 	pulls: isNumbers,
 	waits: isTexts,
+	list: isTexts,
 	locks: isNumbers,
 	stands: isStands
 };

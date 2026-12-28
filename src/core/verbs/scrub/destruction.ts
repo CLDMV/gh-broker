@@ -204,11 +204,26 @@ export interface DestructionSet {
 	hidden?: { forks?: number; discussions?: "off" | "unknown" };
 	/** Absent means not known, which refuses a reserve: it never stands for "nothing stops". */
 	stops?: RepoStops;
+	/** For the approval's list: the forks of a private repo by name, and keys of GitHub's answer that `REPO_FIELDS` lacks.
+	 * Never read back from the store, never compared. */
+	seen?: { forks?: string[]; fields?: string[] };
 	/** Why `stops` is missing. Never read back from the store. */
 	gap?: string;
 	/** Why a field is unknown, keyed like `unknownDestructionKey` (`releases`, `secrets.repo`). Never stored: a set with a reason is never reserved. */
 	unread?: Record<string, string>;
 }
+
+/** The keys of the repo's answer this version knows, without those that are addresses. */
+export const REPO_FIELDS: readonly string[] = (
+	"id node_id name full_name owner private description fork homepage language forks_count stargazers_count watchers_count " +
+	"size default_branch open_issues_count is_template topics has_issues has_projects has_wiki has_pages has_downloads " +
+	"has_discussions has_pull_requests pull_request_creation_policy archived disabled visibility pushed_at created_at " +
+	"updated_at permissions allow_rebase_merge template_repository temp_clone_token allow_squash_merge allow_auto_merge " +
+	"delete_branch_on_merge allow_merge_commit allow_update_branch use_squash_pr_title_as_default squash_merge_commit_title " +
+	"squash_merge_commit_message merge_commit_title merge_commit_message allow_forking web_commit_signoff_required " +
+	"subscribers_count network_count license organization parent source forks master_branch open_issues watchers " +
+	"anonymous_access_enabled code_of_conduct security_and_analysis custom_properties"
+).split(" ");
 
 const count = (v: unknown): number | null => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null);
 
@@ -339,6 +354,8 @@ export async function readDestructionSet(
 	if (forkItems !== null) {
 		set.forks = forkItems.length;
 		identities.forks = forkItems.map((f) => String(f.id));
+		// The delete takes a private repo's private forks: the approval names them.
+		if (d.private === true && forkItems.length > 0) set.seen = { forks: forkItems.map((f) => String(f.full_name ?? f.id)) };
 		// The credential sees only some forks (a private fork of a private repo, say), and
 		// deleting a private repo deletes its private forks: the gap is shown, never compared.
 		const counted = count(d.forks_count);
@@ -514,6 +531,8 @@ export async function readDestructionSet(
 			set.linked = { packages: read.items, looked: read.looked, ...(read.gaps ? { gaps: read.gaps } : {}) };
 		} else unread.packages = read.why;
 	}
+	const fields = Object.keys(d).filter((key) => !REPO_FIELDS.includes(key) && key !== "url" && !key.endsWith("_url"));
+	if (fields.length > 0) set.seen = { ...set.seen, fields };
 	if (Object.keys(unread).length > 0) set.unread = unread;
 	set.identities = identities;
 	return set;
