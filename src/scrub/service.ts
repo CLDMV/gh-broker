@@ -10133,14 +10133,14 @@ export class ScrubService implements ScrubVerbs {
 			try {
 				await this.gh.setIssueState(scope.chain.oldName, number, "closed");
 			} catch (err) {
-				if (spent && this.isRefundable(err)) await this.refundBudget(scope, spent, "placeholders");
-				const next = `the notice for pull request ${original} is made but still open (${errMessage(err)}) — call placeholder_create with kind "pull" again`;
+				const refund = spent && this.isRefundable(err) ? `, and ${await this.refundBudget(scope, spent, "placeholders")}` : "";
+				const next = `the notice for pull request ${original} is made but still open (${errMessage(err)})${refund} — call placeholder_create with kind "pull" again`;
 				return { result: { notice: original, closed: false, next }, audit: context };
 			}
 		}
 		let phase: ChainPhase = scope.chain.phase;
-		await this.store.run(() => {
-			const state = this.mustRead();
+		const did = gone ? "" : `the notice for pull request ${original} was closed`;
+		await this.savingAnswer(did, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			if (gone)
 				this.manualLine(
