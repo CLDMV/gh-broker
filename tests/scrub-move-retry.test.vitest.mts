@@ -20,7 +20,7 @@
 import { join } from "node:path";
 import { describe, it, expect, vi, afterAll } from "vitest";
 import { confirmMove, lookAt, openMoves, recordArrival, type LookContext, type OpenMove, type Seen } from "../src/scrub/moves.ts";
-import type { ChainRecord } from "../src/scrub/types.ts";
+import type { ChainRecord, ScrubState } from "../src/scrub/types.ts";
 import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
 import { T0, actionArgs, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
@@ -38,6 +38,8 @@ const held = (originalNumber: number, createdAt = iso(T0)) => ({ originalNumber,
 const failed = (status: number, message = "failed") => Object.assign(new Error(message), { status });
 const before = (over: Partial<ChainRecord> = {}): ChainRecord =>
 	chain({ phase: "moved-out", newId: null, nextNumber: 1, movedOut: {}, delete: { attempted: null, confirmed: null }, ...over });
+/** The shared fixture, with no batch approval yet. */
+const fixture = (record: ChainRecord): ScrubState => ({ ...scrubFixture([record]), grants: [] });
 const after = (over: Partial<ChainRecord> = {}): ChainRecord =>
 	chain({ phase: "created", newId: NEW_ID, nextNumber: 4, movedOut: {}, delete: { attempted: iso(T0), confirmed: iso(T0) }, ...over });
 
@@ -199,7 +201,7 @@ function reading(
 	record: ChainRecord,
 	{ nodes = {}, listed = [], next }: { nodes?: Record<string, Read>; listed?: Listed[]; next?: string } = {}
 ): LookContext {
-	const state = scrubFixture([record]);
+	const state = fixture(record);
 	return {
 		reads: {
 			issueNodeById: async (id) => nodes[id],
@@ -290,7 +292,7 @@ describe("what an arrival writes", () => {
 
 /** The broker over one chain, with what GitHub says about each issue. */
 function broker(record: ChainRecord, gh: Partial<ScrubGithub> = {}, repo = OLD_ID) {
-	const h = restoreHarness(scrubFixture([record]), {
+	const h = restoreHarness(fixture(record), {
 		identity: vi.fn(async () => ({ id: repo, fullName: REPO, private: true })),
 		...gh
 	});
