@@ -392,6 +392,8 @@ export interface Answer {
 export interface Request {
 	prepare: () => Promise<void>;
 	send: () => Promise<Answer>;
+	/** Why `prepare` kept the request from going, when its own look did. */
+	held?: () => string | undefined;
 }
 
 export interface Sending {
@@ -418,7 +420,7 @@ export type Outcome =
 	/** The only request there is was refused, or could not be made: nothing is out. */
 	| { is: "refused"; error: unknown }
 	/** Still not confirmed, and why. `error` is GitHub's answer to the last request of this call. */
-	| { is: "waiting"; number?: number; error?: unknown }
+	| { is: "waiting"; number?: number; error?: unknown; held?: string }
 	/** A repeat was refused, which says nothing about the request before it. */
 	| { is: "refused-again"; error: unknown }
 	| { is: "unknown"; why: string; apart?: boolean; error?: unknown }
@@ -445,7 +447,7 @@ export async function confirmMove(o: Sending): Promise<Outcome> {
 			await o.request.prepare();
 		} catch (err) {
 			if (!requestOut) return { is: "refused", error: err };
-			return { is: "waiting", error: error ?? err };
+			return { is: "waiting", error: error ?? err, held: o.request.held?.() };
 		}
 		sent++;
 		try {
@@ -568,7 +570,7 @@ export function moveText(chain: ChainRecord, move: Pick<OpenMove, "to" | "record
 		return `GitHub refuses to move ${issue} (${answerOf(outcome.error)}), and an earlier request got no answer. If this stays, only root can end the scrub: ${retire}.`;
 	if (outcome.is === "unknown") return `${outcome.why}${move.to === "back" && outcome.apart ? retireIfItStays(chain, action) : "."}${said}`;
 	const error = "error" in outcome && outcome.error !== undefined ? ` (${answerOf(outcome.error)})` : "";
-	return `GitHub hasn't confirmed the move of ${issue} ${way}${error}. It was still ${from} when last read. Run ${action} again: it looks first and only then repeats the move.`;
+	return `GitHub hasn't confirmed the move of ${issue} ${way}${error}. It was still ${from} when last read. Run ${action} again: it looks first and only then repeats the move.${outcome.is === "waiting" && outcome.held !== undefined ? ` It was not sent again: ${outcome.held}` : ""}`;
 }
 
 /** The text where a rebuild or placeholder waits on a move back that only `issue_transfer_back` may finish. */
