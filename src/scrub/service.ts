@@ -887,10 +887,10 @@ function hasSecret(hook: Record<string, unknown>): boolean {
 
 /** Whether the live repo at the chain's name is the one the chain recreated. */
 const isRecreated = (chain: Pick<ChainRecord, "newId">, live: { id: number }): boolean => live.id === chain.newId;
+/** How the owner's code takes a chain on from a recreated repo that is gone. */
+const LOST_WAY = ". If it was deleted, reserve a further session with settle: { lost: true }. The code for it is the approval.";
 const notRecreated = (chain: Pick<ChainRecord, "oldName" | "newId">, live: { id: number } | undefined): string =>
-	`the repo at ${chain.oldName} is not the chain's recorded new id ${chain.newId}${
-		live ? "" : ". If it was deleted, reserve a further session with settle: { lost: true }. The code for it is the approval."
-	}`;
+	`the repo at ${chain.oldName} is not the chain's recorded new id ${chain.newId}${live ? "" : LOST_WAY}`;
 
 /** What GitHub says the chain's repo at its name is now: the recreated one, or the original before its delete. */
 export async function repoPrivacy(
@@ -900,7 +900,7 @@ export async function repoPrivacy(
 ): Promise<RepoPrivacy> {
 	try {
 		const live = await read();
-		if (!live) return { unread: `there is no repo at ${chain.oldName}` };
+		if (!live) return { unread: `there is no repo at ${chain.oldName}${which === "recreated" ? LOST_WAY : ""}` };
 		if (which === "recreated" && !isRecreated(chain, live)) return { unread: notRecreated(chain, live) };
 		if (which === "original" && live.id !== chain.oldId)
 			return { unread: `the repo at ${chain.oldName} is not the chain's original id ${chain.oldId}` };
