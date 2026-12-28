@@ -213,6 +213,17 @@ describe("which issues are read, and where", () => {
 		expect(err.message).not.toContain(WORD);
 	});
 
+	it.each([409, 422])("a list GitHub answers with %i says that GitHub refused it", async (status) => {
+		const t = setup({ phase: "moved-out", ...NOT_DELETED, movedOut: {} });
+		t.gh.issueNodes.mockRejectedValue(Object.assign(new Error(`text with ${WORD}`), { status }));
+		const err: Error = await t.search({ words: [WORD] }).then(
+			() => new Error("ran"),
+			(e) => e
+		);
+		expect(err.message).toContain("couldn't be listed (GitHub refused it), so nothing can be said");
+		expect(err.message).not.toContain(WORD);
+	});
+
 	it.each(["open", "deleted"])("isn't run in the %s phase", async (phase) => {
 		const t = setup({ phase: phase as never });
 		await expect(t.search({ words: [WORD] })).rejects.toThrow(/issue_search runs/);

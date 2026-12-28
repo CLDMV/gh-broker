@@ -126,7 +126,7 @@ const PUBLIC_VALUES = {
 	"security.dependabot-alerts": { enabled: true },
 	"security.dependabot-updates": { enabled: true, paused: false },
 	"security.private-reports": { enabled: true },
-	"security.immutable-releases": { enabled: false },
+	"security.immutable-releases": { enabled: false, enforced_by_owner: false },
 	"pages.site": { build_type: "legacy", cname: null, https_enforced: true, public: true, source: { branch: "main", path: "/" } }
 };
 
@@ -359,6 +359,15 @@ describe("the table", () => {
 	it("names each entry as the inventory does", () => {
 		const known = new Set(INVENTORY.map((entry) => entry.id));
 		for (const id of Object.keys(READ_SETTINGS)) expect(known, id).toContain(id);
+	});
+
+	it("skips a visibility exactly where the inventory says the repo must have the other", () => {
+		const inventory = new Map(INVENTORY.map((entry) => [entry.id, entry.repo]));
+		for (const [id, entry] of Object.entries(READ_SETTINGS)) {
+			const repo = inventory.get(id);
+			// "plan" isn't a visibility: GitHub is asked and answers for itself.
+			expect(entry.only, id).toBe(repo === "plan" ? undefined : repo);
+		}
 	});
 
 	it("needs only permissions that are on the docs' list for the scrub token", () => {
