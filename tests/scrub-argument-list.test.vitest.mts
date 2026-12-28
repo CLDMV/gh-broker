@@ -169,7 +169,8 @@ describe("the argument list", () => {
 					items: { type: "string" },
 					description:
 						'step "npm_ack": the packages the ack covers, non-empty, including every package with a provenance-attested version on the registry'
-				}
+				},
+				unread: { type: "array", items: { type: "string" }, description: 'step "delete": as "unread" above' }
 			},
 			required: ["owner", "repo"]
 		});
