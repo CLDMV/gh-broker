@@ -173,7 +173,7 @@ describe("a call with something wrong is refused", () => {
 
 describe("words the list gives a refusal", () => {
 	it.each([
-		["an action without arguments", { action: "pending", extra: 1 }, "it takes no arguments"],
+		["an action without arguments", { action: "session_status", extra: 1 }, "it takes no arguments"],
 		["no step", { ...BATCH, step: undefined }, `needs a "step": "open", "delete" or "npm_ack"`],
 		["an unknown step", { ...BATCH, step: MARK }, `needs a "step": "open", "delete" or "npm_ack"`],
 		["a placeholder kind", { action: "placeholder_create", kind: MARK, ...T }, `"kind" is "pull" or left out`]
