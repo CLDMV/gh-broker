@@ -50,6 +50,7 @@ import {
 	type PackageLook,
 	type PackagesReader
 } from "../core/verbs/scrub/destruction.ts";
+import type { SettingWriter } from "../core/verbs/scrub/settings.ts";
 import { readSnapshot, issueRows, pullsIn, type PullState, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import type { LockReason } from "../core/verbs/scrub/lock-reason.ts";
@@ -112,7 +113,7 @@ export interface IssueOrigin extends ListedIssue {
 	createdAt: string;
 }
 
-export interface ScrubGithub {
+export interface ScrubGithub extends SettingWriter {
 	/** The repo's identity, or undefined when there is no such repo (404). Throws on any other failure. */
 	identity(fullName: string): Promise<RepoIdentity | undefined>;
 	/** The highest issue/PR number (0 when none). Throws on a failed request. */
@@ -411,14 +412,6 @@ export interface ScrubGithub {
 		fullName: string,
 		hook: { config: { url: string; content_type?: string; insecure_ssl?: string | number }; events?: string[] }
 	): Promise<{ id: number }>;
-	/** Invite a direct collaborator with their captured role (PUT /repos/{owner}/{repo}/
-	 * collaborators/{username} { permission }). */
-	addCollaborator(fullName: string, username: string, permission: string): Promise<void>;
-	/** Grant a team access with its captured role (PUT /repos/{owner}/{repo}/teams/{slug}). */
-	/** Grant a team access with its captured role
-	 * (PUT /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo} — the permission comes from
-	 * the snapshot's ladder: pull/triage/push/maintain/admin). */
-	addTeam(org: string, slug: string, owner: string, repo: string, permission: string): Promise<void>;
 	/** Whether Actions is on for the repo (the route the snapshot reads); throws when the answer doesn't say. */
 	actionsEnabled(fullName: string): Promise<boolean>;
 	/** PATCH the repo's Actions permissions (settings_restore actions). */
