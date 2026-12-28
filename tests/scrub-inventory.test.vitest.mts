@@ -322,7 +322,7 @@ describe("manual.md is built from the table", () => {
 		const table = handLines({ private: false, saved: { "webhooks.secret": [], "webhooks.unaddressed": [] } });
 		expect(table.length).toBeGreaterThan(40);
 		expect(starting(lines, "Social preview picture — ")).toHaveLength(1);
-		expect(starting(lines, "Listing on the Marketplace — ")).toHaveLength(1);
+		expect(starting(lines, "Listing on the Marketplace: 1 — ")).toHaveLength(1);
 		expect(starting(lines, LOOK)).toHaveLength(1);
 		expect(starting(lines, LOOK)[0]).toContain("Topics, ");
 		// Each part of one environment's protection stands once.
