@@ -16,6 +16,7 @@
 /** The settings a snapshot saved, compared with the new repo: what `settings_diff` and `finish` say of them. */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
+import { writeScrubFile } from "../src/cli/scrub.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
 import type { ChainRecord, ChainSnapshot } from "../src/scrub/types.ts";
 import { T0, actionArgs, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
@@ -82,9 +83,13 @@ function built(saved: Record<string, unknown> | undefined, now: Record<string, u
 		if (now instanceof Error) throw now;
 		return now;
 	});
-	const gh = { readSettings, readSnapshot: vi.fn(async () => taken) } as unknown as Partial<ScrubGithub>;
+	const readRefs = vi.fn(async () => {
+		if (now instanceof Error) throw now;
+		return now["code.refs"];
+	});
+	const gh = { readSettings, readRefs, readSnapshot: vi.fn(async () => taken) } as unknown as Partial<ScrubGithub>;
 	const h = restoreHarness(scrubFixture([chain({ onboarding, ...DONE, snapshot: taken })]), gh);
-	return { ...h, readSettings };
+	return { ...h, readSettings, readRefs };
 }
 type Built = ReturnType<typeof built>;
 const call = async (h: Built, action: string) => (await h.call(actionArgs({ action }))) as Record<string, unknown>;
@@ -150,7 +155,8 @@ describe("finish and the old repo's branches and tags", () => {
 	it("reads the new repo's, and says nothing when all are there", async () => {
 		const h = built(SAVED, { "code.refs": { value: [...REFS, "refs/heads/dev"] } });
 		expect(await call(h, "finish")).not.toHaveProperty("refs");
-		expect(h.readSettings).toHaveBeenCalledTimes(1);
+		expect(h.readRefs).toHaveBeenCalledTimes(1);
+		expect(h.readSettings).not.toHaveBeenCalled();
 	});
 
 	it.each([
@@ -169,5 +175,81 @@ describe("finish and the old repo's branches and tags", () => {
 		const h = built(SAVED, now);
 		expect((await call(h, "finish")).refs).toBe("Not compared with the old repo's branches and tags: the new repo's couldn't be read.");
 		expect(stored(h).phase).toBe("finished");
+	});
+});
+
+describe("what was never compared is never equal", () => {
+	const OTHERS = "no difference found in what the restore sets; the other saved settings were not compared.";
+
+	it("after a settings_diff over an older version's snapshot", async () => {
+		const h = built(undefined);
+		await call(h, "settings_diff");
+		expect((await call(h, "finish")).settings).toContain(OTHERS);
+	});
+
+	it.each([
+		["equal", [], OTHERS],
+		["different", ["labels"], "labels differ from the snapshot. Check them by hand. The other saved settings were not compared."]
+	])("after a comparison saved by an earlier version, %s", async (_what, differs, text) => {
+		const h = built(SAVED);
+		const state = h.readState();
+		state.scrubs["scrub-1"]!.chains[0]!.settingsDiff = { at: iso(T0), differs };
+		writeScrubFile(h.statePath, state, { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 });
+		expect((await call(h, "finish")).settings).toContain(text);
+	});
+
+	const value = (more: Record<string, unknown> = {}) => ({ value: { approval_policy: "first_time_contributors", ...more } });
+	const hidden = { unavailable: "visibility" };
+
+	it.each([
+		["a public repo, the new one private", "actions.fork-approval", value(), hidden, "Approval for forks (the new repo is still private)"],
+		[
+			"a public repo's reports",
+			"security.private-reports",
+			{ value: { enabled: true } },
+			hidden,
+			"Private vulnerability reports (the new repo is still private)"
+		],
+		[
+			"what only a private repo has, now there",
+			"actions.access",
+			hidden,
+			{ value: { access_level: "none" } },
+			"Access from other repos (the new repo is still private)"
+		],
+		[
+			"a private repo, the new one public",
+			"actions.access",
+			{ value: { access_level: "none" } },
+			hidden,
+			"Access from other repos (the new repo is public)"
+		],
+		[
+			"a plan that has it for one only",
+			"rules.rulesets",
+			{ value: [] },
+			{ unavailable: "plan" },
+			"Ruleset (the plan has it for only one of the two repos)"
+		],
+		[
+			"a preview picture",
+			"repo.social-preview",
+			{ value: { url: "https://example.com/a" } },
+			{ value: { url: "https://example.com/b" } },
+			"Social preview picture (look at it)"
+		]
+	])("%s", async (_what, id, was, is, text) => {
+		const out = await call(built({ [id]: was }, { [id]: is }), "settings_diff");
+		expect(out).toMatchObject({ settings: { [id]: "unread" }, hand: [text] });
+	});
+
+	it("the same reason on both sides is equal", async () => {
+		const both = { "rules.rulesets": { unavailable: "plan" } };
+		expect((await call(built(both, both), "settings_diff")).settings).toEqual({ "rules.rulesets": "match" });
+	});
+
+	it("a setting only one side has", async () => {
+		const out = await call(built({ "repo.forking": SAVED["repo.forking"] }, { "repo.topics": SAVED["repo.topics"] }), "settings_diff");
+		expect(out.settings).toEqual({ "repo.forking": "unread", "repo.topics": "unread" });
 	});
 });

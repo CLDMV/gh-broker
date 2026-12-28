@@ -16,10 +16,14 @@
 /** What the approval's list and manual.md say of the settings the snapshot saved: their names, never their values. */
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { READ_SET, T0, chainFixture, cleanHarnessDirs, harness, iso } from "./scrub-batch-harness.mts";
-import { listBlocks } from "../src/scrub/inventory.ts";
+import { listBlocks, savedWord } from "../src/scrub/inventory.ts";
+import { runCli } from "../src/cli/cli.ts";
+import { readScrubFile } from "../src/scrub/store.ts";
+import { takeWords } from "../src/scrub/words-store.ts";
+import { makeDeps } from "./helpers/cli-deps.mjs";
 import { NO_SETTINGS } from "./helpers/scrub-settings.mts";
 
 beforeEach(() => {
@@ -49,6 +53,7 @@ const SAVED: Record<string, unknown> = {
 	"actions.disabled-workflows": { value: [{ path: ".github/workflows/old.yml", state: "disabled_manually" }] },
 	"rules.rulesets": { value: [{ name: "protect main", enforcement: "active", bypass_actors: [] }] },
 	"rules.branch-protection": { value: [{ pattern: "release/*" }] },
+	"rules.environment-apps": { value: [{ environment: "prod", apps: [{ id: 1, slug: "gate-app", enabled: true }] }] },
 	"code.refs": { value: ["refs/heads/secret-branch", "refs/heads/main", "refs/tags/v1"] }
 };
 
@@ -72,8 +77,14 @@ async function listed(settings: Record<string, unknown>, batch = false): Promise
 }
 const holding = (lines: string[], text: string): string => lines.filter((line) => line.includes(text)).join("\n");
 
+type H = ReturnType<typeof harness>;
+const listWords = (h: H): void => {
+	const chain = h.readState().scrubs["scrub-1"]!.chains[0]!;
+	takeWords(h.store, h.readState(), "scrub-1", chain, { words: ["secretword"] }, { now: T0, cooldownUntilMs: T0 });
+};
+
 /** manual.md after a snapshot that saved `settings`. */
-async function manual(settings: Record<string, unknown>): Promise<string> {
+async function manual(settings: Record<string, unknown>, prepare: (h: H) => void = () => {}): Promise<string> {
 	const open = chainFixture({
 		destructionSet: READ_SET(),
 		phase: "open",
@@ -85,6 +96,7 @@ async function manual(settings: Record<string, unknown>): Promise<string> {
 	});
 	const h = harness({ chains: [open] });
 	vi.mocked(h.github.readSnapshot).mockResolvedValue({ ...snapshot(settings), kinds: { meta: { private: true } } } as never);
+	prepare(h);
 	await h.call({ action: "settings_snapshot", scrubToken: "tok-1" });
 	await h.store.flush();
 	const path = join(dirname(h.statePath), "manual.md");
@@ -95,13 +107,41 @@ describe("the delete's list names what the snapshot saved", () => {
 	it.each([
 		["topics", "Topics (one, two)"],
 		["automatic links", "Automatic link (TICKET-)"],
-		["invitations, one to an e-mail address", "Open invitation (carol, an e-mail address)"],
+		["invitations with a login", "Open invitation (carol)"],
 		["Actions policies", "Actions policy (policy-a)"],
 		["switched-off workflows", "Workflow that was switched off (.github/workflows/old.yml)"],
 		["rulesets", "Ruleset (protect main)"],
 		["branch protection", "Branch protection (release/*)"]
 	])("%s, as something not set again", async (_what, text) => {
 		expect(holding(await listed(SAVED), NOT_SET)).toContain(text);
+	});
+
+	it("an invitation to an e-mail address counted apart", async () => {
+		const list = await listed(SAVED);
+		expect(holding(list, "Invitation sent to an e-mail address (1)")).toContain("takes only an account name");
+		expect(holding(list, "an e-mail address)")).toBe("");
+	});
+
+	it("no invitation to an e-mail address when none went to one", async () => {
+		const none = holding(await listed({ "people.invitations": { value: [] } }), "CHECKED, AND THERE IS NONE");
+		expect(none).toContain("Invitation sent to an e-mail address");
+	});
+
+	it("an App's rule from the saved rules, though the environments show none", async () => {
+		expect((await listed(SAVED)).join("\n")).toContain("App's rule on an environment (prod (gate-app))");
+	});
+
+	it("a deploy key without a title, by its position", async () => {
+		const keys = [{ title: "ci" }, { title: "" }];
+		expect((await listed({ "people.deploy-keys": { value: keys } })).join("\n")).toContain("Deploy key (ci, key 2, without a title)");
+	});
+
+	it("a new deploy key in the table's words", async () => {
+		expect(savedWord("people.deploy-keys:ci")).toBe("Deploy key ci");
+	});
+
+	it("the number of branches and tags in a batch too", async () => {
+		expect(await listed(SAVED, true)).toContain("- Branches, tags and commits: 3");
 	});
 
 	it("deploy keys by title", async () => {
@@ -142,7 +182,7 @@ describe("the delete's list names what the snapshot saved", () => {
 	});
 
 	it("what isn't known never as none", () => {
-		const sources = { saved: { "environments.apps": [] }, unsaid: { "rules.environment-apps": "couldn't be read" } };
+		const sources = { saved: { "rules.environment-apps": [] }, unsaid: { "rules.environment-apps": "couldn't be read" } };
 		const text = Object.values(listBlocks("example-org/repo", sources as never, { step: "delete" })).flat();
 		expect(holding(text, "App's rule on an environment (couldn't be read)")).not.toContain("CHECKED, AND THERE IS NONE");
 		expect(holding(text, "App's rule on an environment (couldn't be read)")).not.toBe("");
@@ -161,11 +201,46 @@ describe("manual.md", () => {
 		expect(await manual(SAVED)).toContain("Ruleset protect main");
 	});
 
+	const PROTECTED = { "rules.branch-protection": { value: [{ pattern: "release/*" }, { pattern: "fix/secretword" }] } };
+
+	it("masks a pattern that holds a listed word", async () => {
+		const text = await manual(PROTECTED, (h) => void listWords(h));
+		expect(text).toContain("Branch protection release/*");
+		expect(text).toContain("Branch protection Branch protection entry 2");
+		expect(text).not.toContain("secretword");
+	});
+
+	it("masks every name when the word list is gone", async () => {
+		const text = await manual(PROTECTED, (h) => {
+			listWords(h);
+			rmSync(join(dirname(h.statePath), "words"), { recursive: true });
+		});
+		expect(text).toContain("Branch protection Branch protection entry 1");
+		expect(text).not.toContain("release/*");
+	});
+
 	it.each([
 		["what couldn't be read", { unread: { why: "forbidden", text: "x" }, needs: "Administration" }, "Ruleset (couldn't be read)"],
 		["what the plan doesn't have", { unavailable: "plan" }, "Ruleset (not available)"],
 		["an answer of nothing", { value: {} }, "Ruleset (GitHub didn't say)"]
 	])("says %s", async (_what, answer, text) => {
 		expect(await manual({ "rules.rulesets": answer })).toContain(text);
+	});
+});
+
+describe("show-snapshot", () => {
+	it("prints the saved settings, a name with a listed word masked", async () => {
+		const settings = { "rules.branch-protection": { value: [{ pattern: "fix/secretword" }, { pattern: "release/*" }] } };
+		const h = harness({ chains: [chainFixture({ snapshot: snapshot(settings) })] });
+		listWords(h);
+		const { d, out } = makeDeps({
+			readConfig: () => ({ otp: { statePath: join(dirname(h.statePath), "otp-state.json") } }),
+			now: () => T0,
+			readStore: () => readScrubFile(h.statePath)
+		});
+		await runCli(["scrub", "show-snapshot", "example-org/repo"], d);
+		expect(out.join("\n")).toContain("release/*");
+		expect(out.join("\n")).toContain("[holds a listed word]");
+		expect(out.join("\n")).not.toContain("secretword");
 	});
 });
