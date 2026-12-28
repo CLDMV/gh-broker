@@ -64,8 +64,9 @@ export interface DestructionSet {
 	watchers: number | null;
 	/** The entries' identities (§3c): a deleted fork replaced by a new one is growth. */
 	identities?: DestructionIdentities;
-	/** What the credential cannot see: `forks` is how many more forks GitHub counts than the list shows. Shown, never compared. */
-	hidden?: { forks: number };
+	/** What the credential cannot see: `forks` is how many more forks GitHub counts than the list shows; `discussions`, that the
+	 * count can't vouch for old ones (`"off"` when the flag said so, `"unknown"` when it wasn't answered). Shown, never compared. */
+	hidden?: { forks?: number; discussions?: "off" | "unknown" };
 	/** Why a field is unknown, keyed like `unknownDestructionKey` (`releases`, `secrets.repo`). Never stored: a set with a reason is never reserved. */
 	unread?: Record<string, string>;
 }
@@ -226,6 +227,8 @@ export async function readDestructionSet(
 		if (typeof value === "boolean") set[flag] = value;
 		else unread[flag] = `got no ${field} flag from the repository`;
 	}
+	// GitHub doesn't say what the discussion count answers while the feature is off.
+	if (d.has_discussions !== true) set.hidden = { discussions: d.has_discussions === false ? "off" : "unknown" };
 	// The entries' identities (§3c), collected into one local object and attached to the
 	// set once at the end of the read — a field the read could not answer stays absent.
 	const identities: DestructionIdentities = {};
@@ -240,7 +243,7 @@ export async function readDestructionSet(
 		// The credential sees only some forks (a private fork of a private repo, say), and
 		// deleting a private repo deletes its private forks: the gap is shown, never compared.
 		const counted = count(d.forks_count);
-		if (counted !== null && counted > forkItems.length) set.hidden = { forks: counted - forkItems.length };
+		if (counted !== null && counted > forkItems.length) set.hidden = { ...set.hidden, forks: counted - forkItems.length };
 	}
 
 	// One row, the count only: the Actions artifacts move with every CI run.

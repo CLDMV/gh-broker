@@ -37,6 +37,7 @@ function octokitWith(over: Record<string, unknown> = {}, repoOver: Record<string
 		has_wiki: false,
 		has_pages: false,
 		has_projects: false,
+		has_discussions: true,
 		owner: { type: "Organization" },
 		...repoOver
 	};

@@ -1276,6 +1276,9 @@ export class FakeGitHub {
 					}
 				};
 			}
+			if (query.includes("discussions(first:1 ")) {
+				return { body: { data: { repository: { discussions: { nodes: [] } } } } };
+			}
 			return { body: { data: { repository: { id: repo.node_id } } } };
 		}
 		return { body: { errors: [{ message: `fake-github: no GraphQL handler for ${op}` }] } };

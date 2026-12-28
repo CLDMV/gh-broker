@@ -936,7 +936,7 @@ describe("the batched reservations (design #291 §3c)", () => {
 		const h = harness({ secondScrub: true, grants: [grantFixture()] });
 		await expect(
 			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
-		).rejects.toThrow(/belongs to scrub scrub-2 — the grant's item cannot draw against it The grant is revoked/);
+		).rejects.toThrow(/belongs to scrub scrub-2 — the grant's item cannot draw against it\. The grant is revoked/);
 		// Bucket 3 revokes the whole grant: the item's reason is the revocation, and the
 		// `why` names the foreign scrub in the refusal.
 		const grant = h.readState().grants![0]!;
@@ -1938,7 +1938,7 @@ describe("the batched reservations (design #291 §3c)", () => {
 			}
 		});
 		await expect(h.call({ action: "batch_approve", reservationId, otp: "123456", session: "sess-1", scrubToken: "tok-1" })).rejects.toThrow(
-			/the chain is halted: a foreign issue The reservation is voided/
+			/the chain is halted: a foreign issue\. The reservation is voided/
 		);
 		expect(h.readState().reservation).toBeNull(); // voided
 		expect((h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length).toBe(gateCalls); // no code spent
