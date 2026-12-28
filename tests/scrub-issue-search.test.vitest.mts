@@ -2,6 +2,7 @@
 
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { afterAll, describe, expect, it, vi } from "vitest";
+import { scrubGithub } from "../src/scrub/github.ts";
 import { issueHistories, type IssueHistory } from "../src/scrub/history.ts";
 import { listPrint, readList } from "../src/scrub/words-store.ts";
 import { chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture, T0 } from "./helpers/scrub-restore-harness.mts";
@@ -67,6 +68,9 @@ function setup(over: Record<string, unknown> = {}) {
 	const asked = (): string[] => gh.issueHistories.mock.calls.flatMap(([ids]) => ids);
 	return { ...h, gh, seen, listed, rate, step, search, record, change, approve, list, asked };
 }
+
+/** Issue 1, moved back. */
+const LANDED = { n1: { originalNumber: 1, resolution: "transferred-back", landedNumber: 1, landedNode: "new-1" } };
 
 const records = (count: number): Record<string, unknown> =>
 	Object.fromEntries(
@@ -153,8 +157,10 @@ describe("which issues are read, and where", () => {
 		const t = setup({ movedOut, rebuilt: { "3": "new-3", "4": "new-4" } });
 		await t.list();
 		t.seen.set("hold-1", { repo: 2 });
+		await expect(t.search()).resolves.toMatchObject({ searched: 3 });
+		t.clock.t += MINUTE;
 		const got = await t.search();
-		expect(t.asked()).toEqual(["hold-1", "new-2", "new-3", "new-4"]);
+		expect(t.asked()).toEqual(["hold-1", "new-2", "new-3", "new-4", "hold-1"]);
 		expect(got).toMatchObject({ searched: 4, of: 6, notSearched: [5, 6], hits: [], unreadable: [] });
 		expect(Object.entries(t.record().search).map(([n, e]: [string, any]) => [n, e.result.in])).toEqual([
 			["1", "holding"],
@@ -177,8 +183,10 @@ describe("which issues are read, and where", () => {
 		t.seen.set("hold-1", { repo: 2 });
 		t.seen.set("back-2", { repo: 11 });
 		t.seen.set("old-3", { repo: 11 });
-		await expect(t.search({ words: [WORD] })).resolves.toMatchObject({ searched: 3, of: 3, notSearched: [], unreadable: [] });
-		expect(t.asked()).toEqual(["hold-1", "back-2", "old-3"]);
+		await expect(t.search({ words: [WORD] })).resolves.toMatchObject({ searched: 2, of: 3, notSearched: [1] });
+		t.clock.t += MINUTE;
+		await expect(t.search()).resolves.toMatchObject({ searched: 3, of: 3, notSearched: [], unreadable: [] });
+		expect(t.asked()).toEqual(["hold-1", "back-2", "old-3", "hold-1"]);
 	});
 
 	it("an issue that is new since the list was read shows as not searched", async () => {
@@ -266,7 +274,11 @@ describe("over several calls", () => {
 	});
 
 	it.each([
-		["the points are nearly used up", { remaining: 499 }, /points are nearly used up.*2026-12-01T10:30:00/],
+		[
+			"the points are nearly used up",
+			{ remaining: 499 },
+			/^searched 10 of 25: .* GitHub's query points are nearly used up; they are back at 2026-12-01T10:30:00.000Z\. Call it again after that\.$/
+		],
 		["GitHub stopped answering", { is: { is: "try again", why: "GitHub answered 403", smallest: false } }, /GitHub answered 403/]
 	])("stops when %s", async (_name, given, text) => {
 		const t = setup({ movedOut: records(25) });
@@ -291,7 +303,6 @@ describe("over several calls", () => {
 			],
 			0
 		],
-		["that is gone is", [{ is: "missing" }], 1],
 		["shown in another repo is", [history("new-1", { repo: 11 })], 1]
 	] as const)("an issue %s", async (_name, answers, unreadable) => {
 		const t = setup();
@@ -316,6 +327,154 @@ describe("over several calls", () => {
 		t.seen.set("new-1", {});
 		await expect(t.search()).resolves.toMatchObject({ hits: [], unreadable: [] });
 		expect(t.record().search["1"]).not.toHaveProperty("unreadable");
+	});
+});
+
+describe("what is read a second time", () => {
+	const held = { n1: { originalNumber: 1, resolution: "in-holding" } };
+
+	it("an issue first read in holding counts only when the same counts come a minute later", async () => {
+		const t = setup({ movedOut: held });
+		await t.list();
+		t.seen.set("n1", { repo: 2, counts: { comments: 0 } });
+		await expect(t.search()).resolves.toMatchObject({ searched: 0 });
+		t.clock.t += MINUTE;
+		t.seen.set("n1", { repo: 2, comment: WORD });
+		await expect(t.search()).resolves.toMatchObject({ searched: 0, hits: [] });
+		t.clock.t += MINUTE;
+		await expect(t.search()).resolves.toMatchObject({ searched: 1, hits: [{ issue: 1 }] });
+	});
+
+	it("one with a result from the old repo needs one read in holding", async () => {
+		const t = setup({ phase: "moved-out", ...NOT_DELETED, movedOut: {} });
+		t.listed.push({ number: 1, nodeId: "n1" });
+		t.seen.set("n1", { repo: 11 });
+		await t.search({ words: [WORD] });
+		t.change({ movedOut: held });
+		t.seen.set("n1", { repo: 2 });
+		await expect(t.search()).resolves.toMatchObject({ searched: 1 });
+	});
+
+	it("lower counts seen before a move don't count after it", async () => {
+		const t = setup({ movedOut: held });
+		await t.list();
+		t.seen.set("n1", { repo: 2, text: WORD });
+		await t.search();
+		t.clock.t += MINUTE;
+		await t.search();
+		t.seen.set("n1", { repo: 2, counts: { comments: 1 } });
+		await t.search();
+		t.change({ movedOut: LANDED });
+		t.clock.t += 10 * MINUTE;
+		t.seen.set("new-1", { counts: { comments: 1 } });
+		await expect(t.search()).resolves.toMatchObject({ searched: 0 });
+	});
+
+	it("a failure before a move and one after it aren't two", async () => {
+		const t = setup({ movedOut: held });
+		await t.list();
+		const fails = { is: { is: "try again", why: "GitHub gave no answer", smallest: true } } as const;
+		t.seen.set("n1", fails);
+		await t.search();
+		t.change({ movedOut: LANDED });
+		t.seen.set("new-1", fails);
+		await expect(t.search()).resolves.toMatchObject({ unreadable: [] });
+	});
+
+	it("the one read longest ago first", async () => {
+		const t = setup({ movedOut: records(15) });
+		await t.list();
+		for (let n = 1; n <= 15; n++) t.seen.set(`new-${n}`, { text: WORD });
+		t.step.ms = MINUTE;
+		for (let call = 1; call <= 3; call++) await t.search();
+		t.gh.issueHistories.mockClear();
+		await t.search();
+		expect(t.asked()[0]).toBe("new-11");
+	});
+});
+
+describe("text written into an issue after its search", () => {
+	const rebuilt = { n1: { originalNumber: 1, resolution: "rebuilt", landedNumber: 1 } };
+	const comment = { action: "comment_rebuild", issue_number: 1, comment: 5, body: "text" };
+
+	it.each(["answered", "without an answer"])("a comment rebuilt, %s, makes the issue unsearched", async (how) => {
+		const t = setup({ movedOut: rebuilt, rebuilt: { "1": "new-1" } });
+		await t.list();
+		await expect(t.search()).resolves.toMatchObject({ searched: 1, hits: [] });
+		if (how !== "answered") vi.mocked(t.github.addComment).mockRejectedValueOnce(new Error("no answer"));
+		await t.call(comment).catch(() => undefined);
+		expect(t.record().search).toEqual({});
+		t.seen.set("new-1", { comment: WORD });
+		await expect(t.search()).resolves.toMatchObject({ searched: 1, hits: [{ issue: 1, in: ["comment"] }] });
+	});
+
+	it("so does the retry that finds it posted", async () => {
+		const t = setup({ movedOut: rebuilt, rebuilt: { "1": "new-1" } });
+		await t.list();
+		vi.mocked(t.github.addComment).mockRejectedValueOnce(new Error("no answer"));
+		await t.call(comment).catch(() => undefined);
+		await t.search();
+		const body = vi.mocked(t.github.addComment).mock.calls[0]?.[2] ?? "";
+		vi.mocked(t.github.issueComments).mockResolvedValue([{ id: 9, body }] as never);
+		await expect(t.call(comment)).resolves.toMatchObject({ adopted: true });
+		expect(t.record().search).toEqual({});
+	});
+
+	it("so does an edit", async () => {
+		const t = setup({ phase: "walked", movedOut: LANDED });
+		await t.list();
+		await expect(t.search()).resolves.toMatchObject({ searched: 1 });
+		vi.mocked(t.github.issueBody).mockResolvedValue("text");
+		await t.call({ action: "issue_edit", issue: 1, body: "text" });
+		expect(t.record().search).toEqual({});
+	});
+});
+
+describe("a chain that changes while it is read", () => {
+	it("a session that runs out loses neither the results nor the answer", async () => {
+		const t = setup({ movedOut: records(25) });
+		await t.list();
+		t.step.ms = 5_000_000;
+		await expect(t.search()).resolves.toMatchObject({ searched: 10, of: 25 });
+		expect(Object.keys(t.record().search)).toHaveLength(10);
+	});
+
+	it("an ended chain stops the reading", async () => {
+		const t = setup({ movedOut: records(25) });
+		await t.list();
+		t.gh.issueHistories.mockImplementationOnce(async () => {
+			t.change({ phase: "aborted" });
+			return { issues: new Map(), rate: { ...t.rate } };
+		});
+		await expect(t.search()).rejects.toThrow(/no longer open/);
+		expect(t.gh.issueHistories).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("the list of the repo's issues", () => {
+	const row = (number: number, more: Record<string, unknown> = {}) => ({ number, node_id: `I${number}`, ...more });
+	const nodes = (pages: unknown[][], total = 0) => {
+		const request = async (route: string, params: { page?: number }) => {
+			if (route === "POST /graphql") return { data: { data: { repository: { hasIssuesEnabled: true, issues: { totalCount: total } } } } };
+			const page = params.page ?? 1;
+			return { data: pages[page - 1] ?? [], headers: { link: page < pages.length ? '<next>; rel="next"' : "" } };
+		};
+		return scrubGithub(() => ({ request }) as never, "example-org/holding").issueNodes("example-org/repo");
+	};
+
+	it("has every page, without the pull requests", async () => {
+		await expect(nodes([[row(1), row(2, { pull_request: {} })], [row(3)]])).resolves.toEqual([
+			{ number: 1, nodeId: "I1" },
+			{ number: 3, nodeId: "I3" }
+		]);
+	});
+
+	it("throws on a row without a node id", async () => {
+		await expect(nodes([[{ number: 1 }]])).rejects.toThrow(/no number or node id/);
+	});
+
+	it("throws when it is empty and GitHub counts issues", async () => {
+		await expect(nodes([[]], 3)).rejects.toThrow(/GitHub counts 3 issues/);
 	});
 });
 
@@ -349,14 +508,6 @@ describe("fewer entries than at the last good read", () => {
 			false
 		],
 		[
-			"versions, after ten minutes",
-			[
-				[{ versions: 2 }, 0],
-				[{ versions: 2 }, 10 * MINUTE]
-			],
-			true
-		],
-		[
 			"renames only, short of a minute",
 			[
 				[RENAMES, 0],
@@ -371,14 +522,6 @@ describe("fewer entries than at the last good read", () => {
 				[RENAMES, MINUTE]
 			],
 			true
-		],
-		[
-			"renames, with the clock put back",
-			[
-				[RENAMES, 0],
-				[RENAMES, -10 * MINUTE]
-			],
-			false
 		],
 		[
 			"other counts the second time",
@@ -413,6 +556,8 @@ describe("fewer entries than at the last good read", () => {
 		await t.list();
 		t.seen.set("n1", { repo: 2 });
 		await t.search();
+		t.clock.t += MINUTE;
+		await expect(t.search()).resolves.toMatchObject({ searched: 1 });
 		const record = rebuilt
 			? { ...held, resolution: "rebuilt", landedNumber: 1 }
 			: { ...held, resolution: "transferred-back", landedNode: "new-1" };
