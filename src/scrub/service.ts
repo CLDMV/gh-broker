@@ -5073,13 +5073,13 @@ export class ScrubService implements ScrubVerbs {
 		return archive;
 	}
 
-	/** Ends the chain as `aborted` where nothing moved, no move is open and no delete can finish; `last`: no other chain. */
+	/** Ends the chain as `aborted` where nothing has a record of a move and no delete can finish; `last`: no other chain. */
 	private async endUnmoved(scope: StartScope, action: string): Promise<{ last: boolean } | undefined> {
 		return this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveSentScope(state, action, scope, "nothing more was done");
 			const { chain } = scope2;
-			if (openMoves(chain, this.now()).length > 0 || Object.keys(chain.movedOut).length > 0) return undefined;
+			if (Object.keys(chain.movedOut).length > 0) return undefined;
 			if (chain.delete.attempted !== null || openDeletes(chain, this.now()) || this.deleteInFlight(state, chain)) return undefined;
 			this.endAborted(state, scope2.scrub.scrubId, chain);
 			const chains = this.mustRead().scrubs[scope2.scrub.scrubId]?.chains ?? [];
