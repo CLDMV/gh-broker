@@ -14,7 +14,7 @@
 
 /** The file a scrub's word list is in (#536). */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -22,7 +22,6 @@ import { OtpGate } from "../src/otp/gate.ts";
 import { base32Encode } from "../src/otp/totp.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
 import { createScrub } from "../src/scrub/setup.ts";
-import { withLock } from "../src/lock.ts";
 import { hashToken } from "../src/scrub/reservations.ts";
 import { ScrubStore } from "../src/scrub/store.ts";
 import { chainFixture, iso, T0 } from "./scrub-batch-harness.mjs";
@@ -421,8 +420,11 @@ describe("the clean-up of lists (#536)", () => {
 		t.send(LIST);
 		writeFileSync(join(t.folder, UNNAMED), "x");
 		vi.spyOn(console, "error").mockImplementation(() => {});
-		withLock(t.path, 0, () => t.store.dropUnusedWords?.());
+		// Held by a process that runs; a lock with this one's own number would count as left behind.
+		symlinkSync("1:other", `${t.path}.lock`);
+		t.store.dropUnusedWords?.();
 		expect(t.files()).toContain(UNNAMED);
+		rmSync(`${t.path}.lock`);
 		t.store.dropUnusedWords?.();
 		expect(t.files()).toHaveLength(words ? 1 : 0);
 	});
