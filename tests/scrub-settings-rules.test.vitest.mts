@@ -163,6 +163,12 @@ describe("branch protection", () => {
 
 	it.each([
 		["a public repo whose default branch isn't protected", PUBLIC, NOT_PROTECTED, { value: [] }],
+		[
+			"an empty public repo, whose default branch isn't there",
+			PUBLIC,
+			failure(404, "Branch not found - https://docs.github.com/x"),
+			{ value: [] }
+		],
 		["a public repo without a default branch", { private: false }, failure(599, "asked"), { value: [] }],
 		["a private repo on a plan without it", PRIVATE, failure(403, UPGRADE), { unavailable: "plan" }]
 	])("says of %s what an empty list means there", async (_what, repo, branch, answer) => {
@@ -173,6 +179,7 @@ describe("branch protection", () => {
 		["a public repo whose default branch answers as protected", PUBLIC, { data: {} }],
 		["a private repo that answers as protected", PRIVATE, { data: {} }],
 		["a private repo that says its branch isn't protected", PRIVATE, NOT_PROTECTED],
+		["an empty private repo", PRIVATE, failure(404, "Branch not found")],
 		["a private repo without a default branch", { private: true }, failure(599, "asked")]
 	])("never takes an empty list for none in %s", async (_what, repo, branch) => {
 		const answer = await protectionOf(AT, protection(repo, [], branch).reads);
@@ -182,6 +189,7 @@ describe("branch protection", () => {
 
 	it.each([
 		["a 404 that says something else", failure(404, "Not Found")],
+		["a 404 that only starts like one that counts", failure(404, "Branch not found in this fork")],
 		["a 502", failure(502, "Server Error")]
 	])("takes %s from the default branch for no answer", async (_what, branch) => {
 		await expect(protectionOf(AT, protection(PUBLIC, [], branch).reads)).rejects.toThrow(branch.message);

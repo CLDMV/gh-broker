@@ -373,7 +373,9 @@ export async function protectionOf(at: At, reads: SettingReads): Promise<Answer>
 			await reads.get("GET /repos/{owner}/{repo}/branches/{branch}/protection", { ...at, branch });
 		} catch (err) {
 			if (isPrivate && errStatus(err) === 403 && errMessage(err).startsWith("Upgrade to GitHub Pro")) return { unavailable: "plan" };
-			if (errStatus(err) !== 404 || !errMessage(err).startsWith("Branch not protected")) throw err;
+			// Octokit puts the documentation's address behind GitHub's message. An empty repo has no default branch to find.
+			const said = errMessage(err).replace(/ - https:\/\/\S+$/, "");
+			if (errStatus(err) !== 404 || (said !== "Branch not protected" && said !== "Branch not found")) throw err;
 			open = true;
 		}
 	}
