@@ -146,23 +146,23 @@ describe("the list in a delete's approval", () => {
 			"- This version saves only how many there are and doesn't restore them. Note down title, key and whether it may write, and add them again by hand: Deploy key (1) — https://github.com/example-org/repo/settings/keys",
 			"- This version doesn't read these. Look before you give the code, and note down what is there: Topics; Who may open pull requests and issues; Whether pull requests are on; Whether forking is allowed; Sponsor button; Automatic link; Open invitation; Variable for agents; Pinned environments; Ruleset; Branch protection; Rights of the workflow token; Access from other repos; Workflows from forks in a private repo; How long logs are kept; Actions policy; Name format in cloud sign-in tokens; Cache limits; Workflow that was switched off; Own search pattern; Code scanning setup; AI scan; Code quality setup; Immutable releases; Dependabot runner choice; Copilot review settings",
 			"LOST, and why",
-			"- GitHub writes or sets these itself and takes no old ones: Creation date; Internal id; Traffic statistics; Release dates (2); Release authors (2); Download counts (5); Record of webhook deliveries; Record of who bypassed a rule; Workflow runs",
+			"- GitHub writes or sets these itself and takes no old ones: Creation date; Internal id; Traffic statistics; Release dates (2); Release authors; Download counts (5); Record of webhook deliveries; Record of who bypassed a rule; Workflow runs",
 			"- GitHub sets it only when a repo is made from that one, and that would bring its content along: Link to the repo it was forked or generated from",
 			"- They belong to the deleted repo, and GitHub has no call to read or make one: Redirects from earlier names",
-			"- Everybody can only do this again themselves: Stars (34); Watchers (2); Who follows which issue; Reactions on comments on commits; Reactions in discussions (4); Votes (4); Reactions on releases (2)",
+			"- Everybody can only do this again themselves: Stars (34); Watchers (2); Who follows which issue; Reactions on comments on commits; Reactions in discussions, if any; Votes, if any; Reactions on releases, if any",
 			"- The cleaned commits are new ones, and an old signature doesn't fit them: Commit ids and signatures",
 			"- Git can't fetch them: Commits no branch, tag or pull request points to",
-			"- They can contain the removed thing, and this version doesn't save them: Edit history of comments on commits; Edit history of discussions (4); Logs",
+			"- They can contain the removed thing, and this version doesn't save them: Edit history of comments on commits; Edit history of discussions, if any; Logs",
 			"- They belong to the old commits and runs, and aren't carried over: Checks on commits; Statuses on commits; Signed build attestations; Caches; Security alerts",
 			"- A new entry would claim a deployment today that didn't happen: Deployment history",
 			"- The new issue is in your name and dated today. The old author and date stand there only as text, if they were written into it: Author, dates, reactions, edit history and timeline of an issue that is written again",
-			"- No call creates or sets these: Polls (4)",
+			"- No call creates or sets these: Polls, if any",
 			"BY HAND, and why",
 			"- The new repo is private. If the old one was public or internal, change it after looking at the result: Visibility — https://github.com/example-org/repo/settings",
-			"- These can only be set on the website: Social preview picture https://github.com/example-org/repo/settings; Listing on the Marketplace (2)",
+			"- These can only be set on the website: Social preview picture https://github.com/example-org/repo/settings; Listing on the Marketplace, if any",
 			"- The agent does these, and nothing checks that it did. Look afterwards: Branches, tags and commits; Labels, milestone and closed state of an issue that is written again; Pinned issues",
 			"- A move keeps it. An older text with the removed thing can still show there: Edit history of moved issues",
-			"- No call creates or sets these: Own discussion categories (4); Pinned discussions (4); Copilot coding agent settings",
+			"- No call creates or sets these: Own discussion categories, if any; Pinned discussions, if any; Copilot coding agent settings",
 			"- GitHub may delete them with the repo or leave them without a link to it. The approval names each one after 'Packages found': Packages",
 			"- GitHub's call takes only an account name, not an address: Invitation sent to an e-mail address — https://github.com/example-org/repo/settings/access",
 			"- GitHub shows only `********`. The webhook stays switched off until it is entered and you switch it on: Secret of a webhook (1@example.com) — https://github.com/example-org/repo/settings/hooks",
@@ -655,7 +655,7 @@ it("N: at the open a deploy key gets its line in manual.md", async () => {
 });
 
 describe("manual.md has each line once", () => {
-	const PROD = { name: "prod", detail: { protection_rules: [{ type: "wait_timer" }] }, variables: { variables: [] } };
+	const PROD = { name: "prod", detail: { protection_rules: [{ type: "wait_timer", wait_timer: 5 }] }, variables: { variables: [] } };
 	const hook = (id: number, url = "https://example.com/hook") => ({ id, config: { url, secret: "********" } });
 	const unaddressed = { id: 3, config: {} };
 	const kinds = (webhooks: unknown[]) => ({

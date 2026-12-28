@@ -26,7 +26,7 @@ afterAll(() => cleanHarnessDirs());
 
 const ARGS = { session: "sess-1", scrubToken: "tok-1" };
 const CODE = { otp: "123456", ...ARGS };
-const DRAW = { action: "batch_draw", owner: "example-org", repo: "repo", ...ARGS };
+const DRAW = { action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", ...ARGS };
 
 const pkg = (id: number, over: Record<string, unknown> = {}) => ({ id, type: "npm", name: `pkg-${id}`, visibility: "private", ...over });
 const set = (packages: Array<Record<string, unknown>>, over: Record<string, unknown> = {}) =>

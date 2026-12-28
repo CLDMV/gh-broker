@@ -156,7 +156,7 @@ export function searchReport(chain: ChainRecord, targets: readonly Target[], pau
 		? []
 		: "stopped" in paused
 			? [`The read stopped: ${paused.stopped}.`]
-			: [`GitHub's query points are nearly used up; they are back at ${paused.points}.`];
+			: [`GitHub's GraphQL points are nearly used up; they are back at ${paused.points}.`];
 	const call = !more ? [] : paused && "points" in paused ? ["Call it again after that."] : ["Call it again."];
 	const text = [
 		`searched ${targets.length - open.length} of ${targets.length}: ${hits.length} hold a listed word, ${unreadable.length} can't be read.`,

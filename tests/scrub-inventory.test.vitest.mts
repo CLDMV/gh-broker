@@ -21,7 +21,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { INVENTORY, handLines, lineText, sorted, type Entry, type Section, type Sources } from "../src/scrub/inventory.ts";
+import { INVENTORY, handLines, lineText, listBlocks, sorted, type Entry, type Section, type Sources } from "../src/scrub/inventory.ts";
 import { savedNames } from "../src/scrub/service.ts";
 import { KEPT, NOT_HELD, published, strangers, unplaced, type Surface } from "./helpers/inventory-map.mts";
 import { READ_SET, chainFixture, cleanHarnessDirs, grantFixture, harness, iso, T0 } from "./scrub-batch-harness.mts";
@@ -322,7 +322,7 @@ describe("manual.md is built from the table", () => {
 		const table = handLines({ private: false, saved: { "webhooks.secret": [], "webhooks.unaddressed": [] } });
 		expect(table.length).toBeGreaterThan(40);
 		expect(starting(lines, "Social preview picture — ")).toHaveLength(1);
-		expect(starting(lines, "Listing on the Marketplace: 1 — ")).toHaveLength(1);
+		expect(starting(lines, "Listing on the Marketplace, if any — ")).toHaveLength(1);
 		expect(starting(lines, LOOK)).toHaveLength(1);
 		expect(starting(lines, LOOK)[0]).toContain("Topics, ");
 		// Each part of one environment's protection stands once.
@@ -423,4 +423,34 @@ describe("the saved settings' names", () => {
 		expect(names).not.toHaveProperty("teams");
 		expect(() => savedNames(taken({ labels: {} }))).toThrow("cannot be read");
 	});
+});
+
+it("a number stands only where the name says what it counts", () => {
+	const set = READ_SET({ releases: 2, releaseAssets: 5, discussions: 4, pullRequests: 3 }) as NonNullable<Sources["set"]>;
+	const text = Object.values(listBlocks("example-org/repo", { set, private: true }, { step: "delete" }))
+		.flat()
+		.join("\n");
+	const maybe = [
+		"Listing on the Marketplace",
+		"Reactions on releases",
+		"Edit history of pull requests",
+		"Reactions on pull requests",
+		"Edit history of discussions",
+		"Reactions in discussions",
+		"Own discussion categories",
+		"Pinned discussions",
+		"Polls",
+		"Votes"
+	];
+	for (const label of maybe) expect(text, label).toContain(`${label}, if any`);
+	for (const label of [...maybe, "Release authors", "Texts, comments and reviews of pull requests"]) {
+		expect(text, label).toContain(label);
+		expect(text, label).not.toContain(`${label} (`);
+		expect(text, label).not.toContain(`${label}: `);
+	}
+	// What the number does count keeps it.
+	for (const counted of ["Notes of releases: 2", "Release dates (2)", "Download counts (5)", "Timeline of pull requests (3)"])
+		expect(text).toContain(counted);
+	const none = listBlocks("example-org/repo", { set: READ_SET() as NonNullable<Sources["set"]>, private: true }, { step: "delete" });
+	expect(Object.values(none).flat().join("\n")).not.toContain(", if any");
 });
