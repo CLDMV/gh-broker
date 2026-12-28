@@ -590,9 +590,11 @@ function dropActionsWaiver(chain: ChainRecord): ChainRecord {
 /** When a switch on whose result isn't saved began, or undefined: every reader of the note asks here (#482). */
 export const actionsSwitch = (chain: ChainRecord): string | undefined => chain.switching?.actions;
 
+/** What a chain with such a note is told about Actions. */
+const mayBeOn = (chain: ChainRecord): string => `Actions may still be on in ${chain.oldName} (a switch on's result was never saved)`;
+
 /** Where root or the user switches Actions off by hand, for a chain with such a note. */
-export const switchLeft = (chain: ChainRecord): string =>
-	`Actions may still be on in ${chain.oldName} (a switch on's result was never saved): switch it off by hand at ${actionsSettings(chain.oldName)}`;
+export const switchLeft = (chain: ChainRecord): string => `${mayBeOn(chain)}: switch it off by hand at ${actionsSettings(chain.oldName)}`;
 
 /**
  * The one place a chain's phase moves forward after the repo is recreated (it goes back only in `dropActionsWaiver`
@@ -984,8 +986,12 @@ export class ScrubService implements ScrubVerbs {
 		}
 		const { oldId, oldName } = scope.chain;
 		// A note that is still there after the call's settling, with no call holding the chain.
+		// The switch off may have landed with only its save lost: the next call looks again.
 		if (this.unsettled(scope.chain))
-			throw new ScrubRefusal(`${switchLeft(scope.chain)}, then call again.`, { scrub: { action, chain: oldName } });
+			throw new ScrubRefusal(
+				`${mayBeOn(scope.chain)}: call again, and if this comes back switch it off by hand at ${actionsSettings(oldName)}`,
+				{ scrub: { action, chain: oldName } }
+			);
 		const release = this.enterInFlight(oldId, action, oldName, {
 			action,
 			scrubId: scope.scrub.scrubId,
@@ -1103,8 +1109,7 @@ export class ScrubService implements ScrubVerbs {
 			const off = givenUp.run(gaveUp.signal, () => this.actionsOffById(chain, still, row));
 			const ended = await Promise.race([off.catch((err) => errStatus(err) ?? 0), limit]);
 			if (ended === "stale") return;
-			await this.store.run(() => {
-				const state = this.mustRead();
+			const record = (state: ScrubState): void => {
 				const scope = this.startedChain(state, { scrub, chain });
 				if (!scope) return;
 				const emit = (line: string): void => this.manualLine(scrub.scrubId, chain.oldName, line);
@@ -1120,7 +1125,10 @@ export class ScrubService implements ScrubVerbs {
 				};
 				emit(said[ended]);
 				this.writeChain(state, scrub.scrubId, advance(dropActionsApplied({ ...scope.chain, switching: null, restoreFailures })));
-			});
+			};
+			// What GitHub answered is saved as every such result is: a second time, and said when it can't be.
+			const did = ended === "off" ? `Actions was switched off on ${chain.oldName}` : "";
+			await this.savingAnswer(did, record);
 		} finally {
 			clearTimeout(timer);
 			release();
