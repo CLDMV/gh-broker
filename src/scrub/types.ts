@@ -173,8 +173,6 @@ export interface Said {
 	waits: string[];
 	/** The names in the saved settings, each as `<kind>:<name>`. */
 	list: string[];
-	/** The settings the delete's reserve named in `unread`. */
-	unread: string[];
 	locks: number[];
 	stands: Stands;
 }
@@ -200,7 +198,6 @@ const SAID: { [K in keyof Said]: (v: unknown) => v is Said[K] } = {
 	pulls: isNumbers,
 	waits: isTexts,
 	list: isTexts,
-	unread: isTexts,
 	locks: isNumbers,
 	stands: isStands
 };
@@ -534,11 +531,17 @@ export interface BatchGrantItem {
 	npm?: { note: string };
 	/** `delete`: set when the repo has pull requests. */
 	pulls?: PullsWord;
+	/** `delete`: the settings named in `unread`. */
+	unread?: NamedUnread[];
 	/** `npm_ack`: the package list checked at reserve (§6). */
 	packages?: string[];
 	/** The facts behind the item's sentences; absent from a grant an older version saved. */
 	said?: Partial<Said>;
 }
+
+/** A setting a delete's approval names as unread. `who`: it was read, but not who is meant in it. */
+export type NamedUnread = { id: string; who?: true };
+const isNamedUnread = (v: unknown): v is NamedUnread => isObject(v) && typeof v.id === "string" && (v.who === undefined || v.who === true);
 
 /** Why a grant is no longer live (§3c). */
 export type BatchRevocation = "connection" | "restart" | "reset" | "import" | "revoke" | "cancel" | "halt" | "expiry";
@@ -628,6 +631,7 @@ export type ScrubReservation = ReservationCommon &
 				npmProvenance: boolean;
 				npm?: { note: string };
 				pulls?: PullsWord;
+				unread?: NamedUnread[];
 				destructionSet: DestructionSet;
 		  }
 		| { kind: "npm_ack"; packages: string[]; destructionSet: DestructionSet }
@@ -1104,6 +1108,7 @@ const APPROVAL_FIELDS: Fields<Optional<BatchItemPayload>> = {
 	npmProvenance: when(isBoolean),
 	npm: parsed(parseNpmNote),
 	pulls: when(isPullsWord),
+	unread: listed(isNamedUnread),
 	packages: when(isTexts),
 	said: when(isSaid)
 };
@@ -1116,7 +1121,7 @@ const COMMON_FIELDS: Fields<Optional<ReservationCommon>> = {
 type OwnFields<K extends ReservationKind> = Fields<Optional<Omit<Extract<ScrubReservation, { kind: K }>, keyof ReservationCommon>>>;
 const KIND_FIELDS: { [K in ReservationKind]: OwnFields<K> } = {
 	open: {},
-	delete: { npm: APPROVAL_FIELDS.npm, pulls: APPROVAL_FIELDS.pulls },
+	delete: { npm: APPROVAL_FIELDS.npm, pulls: APPROVAL_FIELDS.pulls, unread: APPROVAL_FIELDS.unread },
 	npm_ack: {},
 	batch: {}
 };

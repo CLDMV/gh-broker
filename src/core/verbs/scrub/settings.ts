@@ -204,7 +204,7 @@ export interface SettingReads extends Reads {
 type At = { owner: string; repo: string };
 
 /** A permission of the scrub token, as docs/scrub.md names it. */
-export type Permission = "Actions" | "Administration" | "Contents" | "Metadata" | "Pages";
+export type Permission = "Actions" | "Administration" | "Administration: read and write" | "Contents" | "Metadata" | "Pages";
 
 /** What is known of one setting. An empty, off or null value says there is none; a field that is absent says nothing. */
 export type Answer = { value: unknown } | { unavailable: "plan" | "visibility" } | { unread: Unread; needs?: Permission };
@@ -318,7 +318,11 @@ class Told extends Error {
 }
 
 /** GitHub answered, and the answer doesn't settle the question. */
-const unsure = (text: string, needs?: Permission): Answer => ({ unread: { why: "unsure", text }, ...(needs ? { needs } : {}) });
+/** `found`: GitHub showed that there is one. */
+const unsure = (text: string, needs?: Permission, found?: true): Answer => ({
+	unread: { why: "unsure", text, ...(found ? { found } : {}) },
+	...(needs ? { needs } : {})
+});
 
 const RULE_FLAGS = [
 	"allowsDeletions",
@@ -342,27 +346,19 @@ const RULE_FLAGS = [
 ];
 const RULE: Shape = { pattern: "string", ...Object.fromEntries(RULE_FLAGS.map((flag) => [flag, "boolean" as const])) };
 
-/** A rule's lists of who is excepted, each with the variable that pages it. */
+/** A rule's lists of who is excepted, each with the variable that pages it and what it lets somebody do. */
 const EXCEPTED = {
-	bypassForcePushAllowances: "force",
-	bypassPullRequestAllowances: "pulls",
-	pushAllowances: "push",
-	reviewDismissalAllowances: "dismiss"
-};
-
-/** What each of those lists lets somebody do. */
-const ALLOWED: Record<keyof typeof EXCEPTED, string> = {
-	bypassForcePushAllowances: "bypass",
-	bypassPullRequestAllowances: "bypass",
-	pushAllowances: "push access",
-	reviewDismissalAllowances: "review dismissal"
+	bypassForcePushAllowances: { cursor: "force", kind: "bypass" },
+	bypassPullRequestAllowances: { cursor: "pulls", kind: "bypass" },
+	pushAllowances: { cursor: "push", kind: "push access" },
+	reviewDismissalAllowances: { cursor: "dismiss", kind: "review dismissal" }
 };
 
 /** The kinds of list in the branch protection rules that hold an actor GitHub doesn't name. */
 function unnamedExceptions(value: unknown): string[] {
 	const rules = snapshotRows("rules.branch-protection", value, "pattern");
 	const unnamed = (entry: unknown): boolean => isRecord(entry) && Object.keys(entry).length === 0;
-	const kinds = Object.entries(ALLOWED).flatMap(([list, kind]) =>
+	const kinds = Object.entries(EXCEPTED).flatMap(([list, { kind }]) =>
 		rules.some((rule) => {
 			const entries = rule[list];
 			return Array.isArray(entries) && entries.some(unnamed);
@@ -399,7 +395,7 @@ async function branchRules(at: At, reads: SettingReads): Promise<Row[]> {
 		const { id: _, ...rule } = node;
 		const ask = async (cursors: Row) => gqlObject((await reads.query(EXCEPTED_QUERY, { id: node.id, ...cursors })).node, "node");
 		const first = await ask({});
-		for (const [list, cursor] of Object.entries(EXCEPTED)) {
+		for (const [list, { cursor }] of Object.entries(EXCEPTED)) {
 			const entries = await gqlEntries(first[list], ["totalCount"], async (after) => (await ask({ [cursor]: after }))[list]);
 			rule[list] = entries.map(actorOf);
 		}
@@ -432,7 +428,7 @@ export async function protectionOf(at: At, reads: SettingReads): Promise<Answer>
 		if (errStatus(err) !== 404 || (said !== "Branch not protected" && said !== "Branch not found")) throw err;
 		return { value: [] };
 	}
-	return unsure("GitHub listed no branch protection rule, yet the default branch answers as protected");
+	return unsure("GitHub listed no branch protection rule, yet the default branch answers as protected", undefined, true);
 }
 
 /** By inventory id. Read only: none of them restores. An entry moves to {@link SETTINGS} when it gets a write. */
@@ -629,7 +625,13 @@ export const READ_SETTINGS = {
 				const ruleset = pick(data, { name: "string", enforcement: "string" }, may);
 				// GitHub leaves the list out for a token that may not write: that is never "nobody".
 				if (ruleset.bypass_actors === undefined)
-					throw new Told(unsure("GitHub didn't say who may bypass a ruleset; that takes Administration: read and write", "Administration"));
+					throw new Told(
+						unsure(
+							"GitHub didn't say who may bypass a ruleset; that takes Administration: read and write",
+							"Administration: read and write",
+							true
+						)
+					);
 				rulesets.push(ruleset);
 			}
 			return rulesets;

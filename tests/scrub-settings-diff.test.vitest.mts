@@ -15,6 +15,8 @@
 
 /** The settings a snapshot saved, compared with the new repo: what `settings_diff` and `finish` say of them. */
 
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
 import { writeScrubFile } from "../src/cli/scrub.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
@@ -266,7 +268,11 @@ describe("what the delete was sent without", () => {
 		state.scrubs["scrub-1"]!.chains[0]!.unreadAtDelete = ["rules.rulesets"];
 		writeScrubFile(h.statePath, state, { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 });
 		expect(JSON.stringify(await call(h, "finish"))).toContain(
-			"Not read before the delete, put back by hand what was noted: Ruleset (https://github.com/"
+			"A delete was sent without reading these, so put back by hand what was noted: Ruleset (https://github.com/"
 		);
+		await h.store.flush();
+		const written = readFileSync(join(dirname(h.statePath), "manual.md"), "utf8");
+		expect(written).toContain("finished.");
+		expect(written).not.toContain("sent without reading");
 	});
 });

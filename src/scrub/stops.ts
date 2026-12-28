@@ -22,7 +22,7 @@ import { deleteWaits } from "./moves.ts";
 import { iso } from "./narrow.ts";
 import { haltsOf, phaseRefusal, resumeCommand } from "./phases.ts";
 import { shownByList } from "./reads.ts";
-import { gapRefusal, gapsOf, settingsChanged, type SavedSettings } from "./saved-settings.ts";
+import { gapRefusal, gapsBeside, settingsChanged, type SavedSettings } from "./saved-settings.ts";
 import {
 	ackCovers,
 	grantLive,
@@ -40,7 +40,8 @@ import {
 	type HaltRecord,
 	type ScrubRecord,
 	type ScrubState,
-	type SessionRecord
+	type SessionRecord,
+	type NamedUnread
 } from "./types.ts";
 import { goneByEarlierDelete, openDeletes } from "./unanswered.ts";
 
@@ -118,7 +119,7 @@ export function retakeWay(chain: ChainRecord, take: string, then: string, lead?:
 export function settingsStop(
 	chain: ChainRecord | undefined,
 	now: SavedSettings,
-	named: readonly string[] = [],
+	named: readonly NamedUnread[] = [],
 	at: "reserve" | "use" = "use"
 ): Refusal | undefined {
 	if (!chain?.snapshot) return undefined;
@@ -131,7 +132,7 @@ export function settingsStop(
 	if (!saved) return { keeps: false, text: `the snapshot at ${chain.oldName} has no saved settings${way(" — take ")}` };
 	const changed = settingsChanged(saved, now, named);
 	if (changed) return { keeps: false, text: `${changed}${way(". Run ")}` };
-	const gaps = gapsOf(now).filter(({ id }) => !named.includes(id));
+	const gaps = gapsBeside(now, named);
 	if (gaps.length === 0) return undefined;
 	return { keeps: named.length === 0, text: gapRefusal(chain.oldName, gaps, named, at) };
 }

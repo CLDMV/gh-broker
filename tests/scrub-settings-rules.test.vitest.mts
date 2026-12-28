@@ -195,6 +195,10 @@ describe("branch protection", () => {
 		expect("unread" in answer && whyText(answer.unread)).toMatch(/^GitHub listed no branch protection rule, /);
 	});
 
+	it("says that there is one where the default branch answers as protected", async () => {
+		expect(await protectionOf(AT, protection(PUBLIC, [], { data: {} }).reads)).toHaveProperty("unread.found", true);
+	});
+
 	it.each([
 		["a 404 that says something else", failure(404, "Not Found")],
 		["a 404 that only starts like one that counts", failure(404, "Branch not found in this fork")],
@@ -241,8 +245,8 @@ describe("rulesets", () => {
 	it("aren't read where who may bypass one is left out", async () => {
 		const { bypass_actors: _left, ...lacking } = SET;
 		await expect(read(lacking).got).rejects.toHaveProperty("answer", {
-			unread: { why: "unsure", text: "GitHub didn't say who may bypass a ruleset; that takes Administration: read and write" },
-			needs: "Administration"
+			unread: { why: "unsure", text: "GitHub didn't say who may bypass a ruleset; that takes Administration: read and write", found: true },
+			needs: "Administration: read and write"
 		});
 	});
 
