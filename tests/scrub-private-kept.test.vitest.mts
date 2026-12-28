@@ -199,7 +199,9 @@ describe("the reading after the switch", () => {
 
 	it("never saves a row that was unread before the switch, which still has to be named", async () => {
 		const t = world([], { private: false });
-		t.readSnapshot.mockResolvedValue(snapshot({ ...PUBLIC, [SETS]: UNREAD }));
+		t.readSnapshot.mockResolvedValue(
+			snapshot({ ...PUBLIC, [SETS]: { unread: { why: "missing", text: "gone" }, needs: "Administration" } })
+		);
 		await t.open();
 		expect(Object.keys(t.chain().snapshot.switched?.settings ?? {}).sort()).toEqual([PAGES, RULES]);
 		edit(t.h, (state) => Object.assign(state.scrubs["scrub-1"].chains[0], { phase: "moved-out" }));
