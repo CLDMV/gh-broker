@@ -553,7 +553,8 @@ export const READ_SETTINGS = {
 				const may: Shape = { target: "string", bypass_actors: "array", conditions: "object", rules: "array" };
 				const ruleset = pick(data, { name: "string", enforcement: "string" }, may);
 				// GitHub leaves the list out for a token that may not write: that is never "nobody".
-				if (ruleset.bypass_actors === undefined) throw new Told(unsure("GitHub didn't say who may bypass a ruleset"));
+				if (ruleset.bypass_actors === undefined)
+					throw new Told(unsure("GitHub didn't say who may bypass a ruleset; that takes Administration: read and write"));
 				rulesets.push(ruleset);
 			}
 			return rulesets;

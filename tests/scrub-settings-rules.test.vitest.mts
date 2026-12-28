@@ -227,7 +227,7 @@ describe("rulesets", () => {
 	it("aren't read where who may bypass one is left out", async () => {
 		const { bypass_actors: _left, ...lacking } = SET;
 		await expect(read(lacking).got).rejects.toHaveProperty("answer", {
-			unread: { why: "unsure", text: "GitHub didn't say who may bypass a ruleset" },
+			unread: { why: "unsure", text: "GitHub didn't say who may bypass a ruleset; that takes Administration: read and write" },
 			needs: "Administration"
 		});
 	});
