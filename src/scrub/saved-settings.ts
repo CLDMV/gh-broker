@@ -29,25 +29,33 @@ const isAnswer = (answer: unknown): answer is Answer =>
 
 export const isSavedSettings = (v: unknown): v is SavedSettings => isRecord(v) && Object.values(v).every(isAnswer);
 
-/** Lists whose order is part of the setting: a cloud sign-in token's name follows its claim keys, a server's command its
- * arguments. */
-const ORDERED = new Set(["include_claim_keys", "args"]);
+/** Lists whose order is part of the setting: a cloud sign-in token's name follows its claim keys. */
+const ORDERED = new Set(["include_claim_keys"]);
+/** A value GitHub gives no form for, so the order of every list in it counts: a server's arguments are one. */
+const AS_WRITTEN = "mcp_configuration";
 
 /** A value as one text: GitHub's order of lists and keys doesn't count, except where {@link ORDERED}. */
-function form(v: unknown, ordered = false): string {
+function form(v: unknown, ordered = false, written = false): string {
 	if (Array.isArray(v)) {
-		const members = v.map((member) => form(member));
-		if (!ordered) members.sort();
+		const members = v.map((member) => form(member, false, written));
+		if (!ordered && !written) members.sort();
 		return `[${members.join(",")}]`;
 	}
 	if (!isRecord(v)) return JSON.stringify(v) ?? "null";
 	const fields = Object.keys(v)
 		.filter((key) => v[key] !== undefined)
 		.sort();
-	return `{${fields.map((key) => `${JSON.stringify(key)}:${form(v[key], ORDERED.has(key))}`).join(",")}}`;
+	return `{${fields.map((key) => `${JSON.stringify(key)}:${form(v[key], ORDERED.has(key), written || key === AS_WRITTEN)}`).join(",")}}`;
 }
 
 const ENTRIES = new Map(Object.entries<ReadSetting>(READ_SETTINGS));
+
+/** A setting as it holds now: an interaction limit whose end has passed is none. Nobody changed it. */
+function inForce(id: string, answer: Answer): Answer {
+	if (id !== "repo.interactions" || !("value" in answer) || !isRecord(answer.value)) return answer;
+	const { expires_at: end } = answer.value;
+	return typeof end === "string" && Date.parse(end) <= Date.now() ? { value: null } : answer;
+}
 
 /** GitHub didn't say: an answer of nothing, or one without a field the table requires. */
 function leftOut(id: string, answer: Answer): boolean {
@@ -65,6 +73,7 @@ function unreadGap(id: string, answer: Answer): Gap | undefined {
 	const status = why === "forbidden" ? "403, needs" : why === "missing" ? "404, may need" : undefined;
 	let said = "GitHub refused the request";
 	if (why === "unsure") said = "GitHub's answer doesn't settle it";
+	else if (why === "form") said = "GitHub's answer has a form this version doesn't know";
 	else if (status) said = "couldn't be read";
 	const bracket = status && needs ? `${status} ${needs}` : said;
 	return { id, said, why: bracket, ...(needs && why !== "refused" ? { needs } : {}), ...(found ? { found } : {}) };
@@ -85,7 +94,8 @@ export function savedSettingNames(saved: SavedSettings): {
 	const names: Record<string, string[]> = {};
 	const unsaid: Record<string, string> = {};
 	let refs: number | undefined;
-	for (const [id, answer] of Object.entries(saved)) {
+	for (const [id, held] of Object.entries(saved)) {
+		const answer = inForce(id, held);
 		const said = unreadGap(id, answer)?.said;
 		if (said !== undefined) unsaid[id] = said;
 		else if (!("value" in answer)) unsaid[id] = "not available";
@@ -110,6 +120,7 @@ export function savedSettingNames(saved: SavedSettings): {
 /** A setting as one text, the same for the same setting. An invitation expires by itself. */
 function textOf(id: string, answer: Answer | undefined): string {
 	if (answer === undefined) return "";
+	if (id === "repo.interactions") return form(inForce(id, answer));
 	if (id !== "people.invitations" || !("value" in answer) || !Array.isArray(answer.value)) return form(answer);
 	const lasting = answer.value.map((member: unknown) => (isRecord(member) ? { ...member, expired: undefined } : member));
 	return form({ value: lasting });

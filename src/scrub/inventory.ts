@@ -85,10 +85,10 @@ const later = reasoned("later");
 const back = (id: string, row: number, label: string, more?: More): Entry => ({ id, row, label, result: "back", ...more });
 /** A setting the table writes comes back; one it only reads is saved and not set again yet. An id without a read doesn't
  * compile. */
-const look = (id: keyof typeof SETTINGS | keyof typeof READ_SETTINGS, row: number, label: string, more?: More): Entry =>
+const look = (id: keyof typeof SETTINGS | keyof typeof READ_SETTINGS, row: number, label: string, more?: More, reason = NOT_SET): Entry =>
 	Object.hasOwn(SETTINGS, id)
 		? back(id, row, label, { ...saved(id), ...more })
-		: later(id, row, label, NOT_SET, { ...saved(id), before: true, ...more });
+		: later(id, row, label, reason, { ...saved(id), before: true, ...more });
 
 type Counted = "stars" | "watchers" | "actionsArtifacts" | "deployKeys" | "pullRequests" | "releases" | "releaseAssets";
 const count =
@@ -148,6 +148,7 @@ const THEMSELVES = "Everybody can only do this again themselves.";
 const HISTORY = "They can contain the removed thing, and this version doesn't save them.";
 const OLD_COMMITS = "They belong to the old commits and runs, and aren't carried over.";
 const NO_CALL = "No call creates or sets these.";
+const AGENT_SETTINGS = "No call creates or sets these. `scrub show-snapshot` prints what was set.";
 const WEBSITE = "These can only be set on the website.";
 const UNREADABLE = "Only on the website, no call reads or sets these.";
 const UNCHECKED = "The agent does these, and nothing checks that it did. Look afterwards.";
@@ -340,15 +341,15 @@ export const INVENTORY: readonly Entry[] = [
 	later("security.scanning", 85, "Secret scanning, push protection, Advanced Security and Code Security",
 		"This version sets it while the new repo is still private, where GitHub offers it only with a paid product. Check it once the repo is public.",
 		{ ...SECURITY, repo: "plan" }),
-	look("security.patterns", 86, "Own search pattern", SECURITY),
+	look("security.patterns", 86, "Own search pattern", SECURITY, `${NOT_SET} It can contain the removed thing.`),
 	look("security.code-scanning", 87, "Code scanning setup", { ...SECURITY, repo: "plan" }),
 	look("security.ai-scan", 87, "AI scan", { ...SECURITY, repo: "plan" }),
 	look("security.code-quality", 87, "Code quality setup", { ...SECURITY, repo: "plan" }),
 	look("security.private-reports", 88, "Private vulnerability reports", { repo: "public" }),
 	look("security.immutable-releases", 88, "Immutable releases"),
-	look("security.dependabot-runner", 89, "Dependabot runner choice"),
+	look("security.dependabot-runner", 89, "Dependabot runner choice", SECURITY),
 	look("security.copilot-review", 89, "Copilot review settings"),
-	hand("security.copilot-agent", 90, "Copilot coding agent settings", NO_CALL, saved("security.copilot-agent")),
+	hand("security.copilot-agent", 90, "Copilot coding agent settings", AGENT_SETTINGS, saved("security.copilot-agent")),
 	hand("security.org-configuration", 91, "The organization's security configuration",
 		ORG_RIGHT, { ...SECURITY, ...saved("security.org-configuration") }),
 	lost("security.alerts", 92, "Security alerts", OLD_COMMITS),

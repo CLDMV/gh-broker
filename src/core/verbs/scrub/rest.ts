@@ -123,9 +123,12 @@ export function req<R extends keyof Endpoints>(
 	return typedRequest(route, params);
 }
 
+/** GitHub answered, in a form this version doesn't know. Asking again gives the same. */
+export class UnknownForm extends Error {}
+
 /** The error a checked GraphQL read throws: a field the document promised is missing or
  * mistyped — the read fails CLOSED (the review's round-4 A2), never silently partial. */
-export class GraphqlReadError extends Error {}
+export class GraphqlReadError extends UnknownForm {}
 
 /** The variables lists: GitHub serves 30 a page and allows 1,000 per organisation, so 34 pages. */
 export const VARIABLE_PAGES = 34;
@@ -279,6 +282,15 @@ export type RowOf<R extends keyof Endpoints> = Endpoints[R]["response"]["data"] 
 
 export type ListRead<Item> = { known: true; items: Item[]; ids: string[]; total: number | null } | { known: false; why: string };
 
+/** The unknown lists that were wrong in themselves: reading again gives the same. */
+const MALFORMED = new WeakSet<object>();
+
+function malformed(why: string): { known: false; why: string } {
+	const read = { known: false as const, why };
+	MALFORMED.add(read);
+	return read;
+}
+
 /** One pass over a list: every page read once. `why` is a verb phrase; `mismatch` marks the
  * answers a concurrent change can cause (a total that moved), as opposed to a malformed body. */
 export type ListWalk<Item> =
@@ -381,7 +393,7 @@ export async function readList<R extends keyof Endpoints>(
 	for (let attempt = 1; attempt <= 3; attempt++) {
 		const first = judge(await walkList(octokit, route, params, list, signal), pages);
 		if (!first.clean) {
-			if (!first.mismatch) return { known: false, why: first.why };
+			if (!first.mismatch) return malformed(first.why);
 			why = first.why;
 			mismatched = true;
 			continue;
@@ -392,7 +404,7 @@ export async function readList<R extends keyof Endpoints>(
 			return { known: true, items: first.rows, ids: first.ids, total: first.total };
 		const second = judge(await walkList(octokit, route, params, list, signal), pages);
 		if (!second.clean) {
-			if (!second.mismatch) return { known: false, why: second.why };
+			if (!second.mismatch) return malformed(second.why);
 			why = second.why;
 			mismatched = true;
 			continue;
@@ -414,7 +426,10 @@ export async function fullList<R extends keyof Endpoints>(
 	signal?: { signal?: AbortSignal }
 ): Promise<RowOf<R>[]> {
 	const read = await readList(octokit, route, params, list, signal);
-	if (!read.known) throw new Error(`${String(route)} ${read.why}`);
+	if (!read.known) {
+		const Failed = MALFORMED.has(read) ? UnknownForm : Error;
+		throw new Failed(`${String(route)} ${read.why}`);
+	}
 	return read.items;
 }
 
@@ -452,7 +467,8 @@ export function isLimit403(err: unknown): boolean {
 
 /** Why a read failed. `until` is when a limit ends, in milliseconds. */
 export type Unread = {
-	why: "limit" | "token" | "forbidden" | "missing" | "refused" | "noanswer" | "unsure";
+	/** `form`: {@link UnknownForm}. */
+	why: "limit" | "token" | "forbidden" | "missing" | "refused" | "noanswer" | "unsure" | "form";
 	until?: number;
 	text?: string;
 	/** `unsure`: GitHub showed that there is one. */

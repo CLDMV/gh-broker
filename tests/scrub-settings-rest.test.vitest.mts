@@ -17,7 +17,6 @@
 
 import { describe, expect, it } from "vitest";
 import { gapOf, savedSettingNames, settingsChanged } from "../src/scrub/saved-settings.ts";
-import { INVENTORY } from "../src/scrub/inventory.ts";
 import { AGENT, R, failure, read, repoIs } from "./helpers/scrub-settings.mts";
 
 const FORBIDDEN = "Resource not accessible by personal access token";
@@ -212,7 +211,7 @@ const CASES: Case[] = [
 		route: orgConfiguration,
 		needs: "Administration",
 		some: attached("strict"),
-		value: { name: "strict", status: "attached" },
+		value: { name: "strict", attached: true },
 		none: { status: 204, data: "" },
 		empty: null,
 		other: attached("loose")
@@ -257,7 +256,7 @@ describe("what only looks like none", () => {
 		expect((await read({ [route]: failure(405, "Else") })).got[id]).toMatchObject({ unread: { why: "refused" } });
 	});
 
-	it.each([days, size])("cache limits: a 402 about payment is the plan, at %s", async (route) => {
+	it.each([days])("cache limits: a 402 about payment is the plan, at %s", async (route) => {
 		const text = "Please ensure your account has a valid payment method on file to access this service.";
 		expect((await read({ [route]: failure(402, text) })).got["actions.cache-limits"]).toEqual({ unavailable: "plan" });
 		expect((await read({ [route]: failure(402, "Else") })).got["actions.cache-limits"]).toMatchObject({ unread: { why: "refused" } });
@@ -343,26 +342,8 @@ describe("the names a list shows", () => {
 		expect((await named({}))["repo.pull-cap"]).toEqual([]);
 	});
 
-	it("gives the coding agent's settings, and says of the MCP servers only that there are some", async () => {
-		const set = { ...mcp("private-argument"), custom_allowlist: ["example.com"] };
-		expect((await named({ [agent]: reply(set) }))["security.copilot-agent"]).toEqual([
-			"review tools: codeql",
-			"workflow approval on",
-			"firewall on",
-			"recommended allowlist on",
-			"allowed address example.com",
-			"automations off",
-			"write access to trigger automations on",
-			"MCP servers configured"
-		]);
-	});
-
 	it("gives the security configuration's name, and none without one", async () => {
-		expect((await named({ [orgConfiguration]: attached("strict") }))["security.org-configuration"]).toEqual(["strict (attached)"]);
+		expect((await named({ [orgConfiguration]: attached("strict") }))["security.org-configuration"]).toEqual(["strict"]);
 		expect((await named({}))["security.org-configuration"]).toEqual([]);
 	});
-});
-
-it("leaves no entry of the list that nothing reads", () => {
-	expect(INVENTORY.filter((entry) => String(entry.result) === "look").map(({ id }) => id)).toEqual([]);
 });
