@@ -341,6 +341,20 @@ describe("a higher number than the scrub recorded", () => {
 		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.maxNumber).toBe(99);
 	});
 
+	it("another repo under another owner is refused as another repo", async () => {
+		const h = harness({ grants: [] });
+		fn(h.github.identity).mockResolvedValue({ id: 42, fullName: "other-org/repo" });
+		await expect(h.call({ action: "reserve", kind: "delete", ...REPO, ...WHO })).rejects.toThrow(/is id 42, not the chain's old id 11/);
+	});
+
+	it("seen by the last looks, the refusal says the code was used", async () => {
+		const { h, run, started } = await deletion("single");
+		const mock = fn(h.github.maxIssueNumber);
+		const real = mock.getMockImplementation()!;
+		mock.mockImplementation(async (...args: unknown[]) => (started() ? 99 : real(...args)));
+		await expect(run()).rejects.toThrow(/refuses the delete\. The code was used; nothing was deleted\./);
+	});
+
 	it("a draw drops the item without a halt", async () => {
 		const { h, run } = await deletion("draw");
 		fn(h.github.maxIssueNumber).mockResolvedValue(99);
