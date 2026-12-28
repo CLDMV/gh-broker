@@ -97,6 +97,8 @@ describe("images", () => {
 		["docker push ghcr.io/$OWNER/worker", gapAt(1)],
 		["docker push docker.pkg.github.com/example-org/example-repo/worker:1", gives("docker worker", "container example-repo/worker")],
 		["image: ${IMAGE:-ghcr.io/example-org/worker}", gapAt(1)],
+		["image: ${IMAGE:=ghcr.io/example-org/worker}", gapAt(1)],
+		["images: ghcr.io/${{ github.repository }}", gives("container example-repo")],
 		["# docker push ghcr.io/example-org/old", NOTHING],
 		["docker login ghcr.io", gapAt(1, "uses ghcr.io without naming an image")]
 	])("%s", (text, expected) => {
