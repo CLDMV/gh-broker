@@ -15,7 +15,7 @@
 
 /** The names of a repo's refs and the commits they point at. */
 
-import { errMessage, errStatus, isRecord } from "./rest.ts";
+import { errMessage, errStatus, isRecord, UnknownForm } from "./rest.ts";
 import type { Reads } from "./settings.ts";
 
 export interface Ref {
@@ -51,7 +51,7 @@ export async function readRefs(at: { owner: string; repo: string }, reads: Reads
 	}
 	return rows.map((row) => {
 		const sha = isRecord(row.object) ? row.object.sha : undefined;
-		if (typeof sha !== "string") throw new Error("GitHub's answer has no usable sha");
+		if (typeof sha !== "string") throw new UnknownForm("GitHub's answer has no usable sha");
 		return { ref: String(row.ref), sha };
 	});
 }

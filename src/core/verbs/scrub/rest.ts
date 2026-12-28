@@ -126,6 +126,12 @@ export function req<R extends keyof Endpoints>(
 /** GitHub answered, in a form this version doesn't know. Asking again gives the same. */
 export class UnknownForm extends Error {}
 
+/** A list longer than the reads go: its form is known, and asking again gives the same. */
+export class TooLong extends Error {}
+
+/** Octokit hands on the text of a body it couldn't parse, also of one cut off by a broken connection: that is no answer. */
+export const isTextForJson = (data: unknown): boolean => typeof data === "string";
+
 /** The error a checked GraphQL read throws: a field the document promised is missing or
  * mistyped — the read fails CLOSED (the review's round-4 A2), never silently partial. */
 export class GraphqlReadError extends UnknownForm {}
@@ -280,16 +286,9 @@ export interface ListSpec {
 /** A row of the route's list: the element of an unkeyed list, a plain record for a keyed one. */
 export type RowOf<R extends keyof Endpoints> = Endpoints[R]["response"]["data"] extends readonly (infer I)[] ? I : Record<string, unknown>;
 
-export type ListRead<Item> = { known: true; items: Item[]; ids: string[]; total: number | null } | { known: false; why: string };
-
-/** The unknown lists that were wrong in themselves: reading again gives the same. */
-const MALFORMED = new WeakSet<object>();
-
-function malformed(why: string): { known: false; why: string } {
-	const read = { known: false as const, why };
-	MALFORMED.add(read);
-	return read;
-}
+/** `fault`: the list is wrong in itself, or longer than the cap: reading again gives the same. */
+export type ListRead<Item> =
+	{ known: true; items: Item[]; ids: string[]; total: number | null } | { known: false; why: string; fault?: "form" | "long" };
 
 /** One pass over a list: every page read once. `why` is a verb phrase; `mismatch` marks the
  * answers a concurrent change can cause (a total that moved), as opposed to a malformed body. */
@@ -326,6 +325,7 @@ export async function walkList<R extends keyof Endpoints>(
 		const pageParams = { ...params, per_page: 100 as const, page, ...withSignal(signal) } as Endpoints[R]["parameters"] & SignalOption;
 		const res = await req(octokit, route, pageParams);
 		const body: unknown = res.data;
+		if (isTextForJson(body)) return { why: `page ${page} did not return JSON`, mismatch: true };
 		// A 200 whose body is not the list is NOT an empty last page: the list cannot be
 		// shown complete, so the read is wrong, not short.
 		const listed: unknown = list.key === undefined ? body : isRecord(body) ? body[list.key] : undefined;
@@ -393,7 +393,7 @@ export async function readList<R extends keyof Endpoints>(
 	for (let attempt = 1; attempt <= 3; attempt++) {
 		const first = judge(await walkList(octokit, route, params, list, signal), pages);
 		if (!first.clean) {
-			if (!first.mismatch) return malformed(first.why);
+			if (!first.mismatch) return { known: false, why: first.why, fault: first.capped ? "long" : "form" };
 			why = first.why;
 			mismatched = true;
 			continue;
@@ -404,7 +404,7 @@ export async function readList<R extends keyof Endpoints>(
 			return { known: true, items: first.rows, ids: first.ids, total: first.total };
 		const second = judge(await walkList(octokit, route, params, list, signal), pages);
 		if (!second.clean) {
-			if (!second.mismatch) return malformed(second.why);
+			if (!second.mismatch) return { known: false, why: second.why, fault: second.capped ? "long" : "form" };
 			why = second.why;
 			mismatched = true;
 			continue;
@@ -427,7 +427,7 @@ export async function fullList<R extends keyof Endpoints>(
 ): Promise<RowOf<R>[]> {
 	const read = await readList(octokit, route, params, list, signal);
 	if (!read.known) {
-		const Failed = MALFORMED.has(read) ? UnknownForm : Error;
+		const Failed = read.fault === "long" ? TooLong : read.fault === "form" ? UnknownForm : Error;
 		throw new Failed(`${String(route)} ${read.why}`);
 	}
 	return read.items;
@@ -468,7 +468,7 @@ export function isLimit403(err: unknown): boolean {
 /** Why a read failed. `until` is when a limit ends, in milliseconds. */
 export type Unread = {
 	/** `form`: {@link UnknownForm}. */
-	why: "limit" | "token" | "forbidden" | "missing" | "refused" | "noanswer" | "unsure" | "form";
+	why: "limit" | "token" | "forbidden" | "missing" | "refused" | "noanswer" | "unsure" | "form" | "long";
 	until?: number;
 	text?: string;
 	/** `unsure`: GitHub showed that there is one. */

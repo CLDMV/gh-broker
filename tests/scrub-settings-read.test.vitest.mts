@@ -251,7 +251,7 @@ describe("unread and thrown", () => {
 		["a site's branch", { [`${R}/pages`]: { data: { cname: null, public: true, source: { path: "/" } } } }, "pages.site", "branch"]
 	])("takes an answer without %s as unread", async (_what, over, id) => {
 		if (id === "the repo") return expect(read(over)).rejects.toThrow("the repo was not read");
-		expect((await read(over)).got[id]).toEqual({ unread: { why: "form" } });
+		expect((await read(over)).got[id]).toEqual({ unread: { why: "form", text: expect.any(String) } });
 	});
 
 	it.each([
@@ -291,7 +291,7 @@ describe("unread and thrown", () => {
 
 	it("takes anything but a 204 for no answer about Dependabot alerts", async () => {
 		const { got } = await read({ [`${R}/vulnerability-alerts`]: { status: 200, data: {} } });
-		expect(got["security.dependabot-alerts"]).toEqual({ unread: { why: "form" } });
+		expect(got["security.dependabot-alerts"]).toEqual({ unread: { why: "form", text: expect.any(String) } });
 	});
 });
 

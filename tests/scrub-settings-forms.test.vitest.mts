@@ -49,7 +49,7 @@ describe("an answer in a form this version doesn't know", () => {
 			"security.org-configuration"
 		]
 	])("%s is unread and can be named", async (_what, over, id) => {
-		await expect(read(over)).resolves.toHaveProperty(["got", id], { unread: { why: "form" } });
+		await expect(read(over)).resolves.toHaveProperty(["got", id], { unread: { why: "form", text: expect.any(String) } });
 		const { got } = await read(over);
 		expect(gapOf(id, got[id]!)?.said).toBe(FORM);
 		expect(namedRefusal([id], got)).toBeUndefined();

@@ -28,6 +28,8 @@ import {
 	recordsOf,
 	req,
 	UnknownForm,
+	TooLong,
+	isTextForJson,
 	variableId,
 	VARIABLE_PAGES,
 	whyUnread,
@@ -784,7 +786,7 @@ export const READ_SETTINGS = {
 	},
 	"security.org-configuration": {
 		needs: "Administration",
-		required: ["name", "attached"],
+		required: ["attached"],
 		// One that was taken off is nothing to set again.
 		items: (value: unknown) => {
 			if (!isRecord(value)) throw new Error("the snapshot's security.org-configuration cannot be read");
@@ -795,8 +797,12 @@ export const READ_SETTINGS = {
 			if (status === 204) return null;
 			if (status !== 200 || !isRecord(data)) throw new UnknownForm(`GitHub answered ${status} without a configuration`);
 			const state = pick(data, {}, { status: "string" });
-			const attached = state.status === undefined ? {} : { attached: attachedBy(state.status) };
-			return { ...pick(data.configuration, {}, { name: "string" }), ...attached };
+			if (state.status === undefined) return {};
+			const attached = attachedBy(state.status);
+			// The name is only needed of one that is on the repo: it is what there is to set again.
+			const { name } = isRecord(data.configuration) ? data.configuration : {};
+			if (!attached) return { name: typeof name === "string" ? name : null, attached };
+			return { ...pick(data.configuration, {}, { name: "string" }), attached };
 		}
 	},
 	"pages.site": {
@@ -881,6 +887,7 @@ export function settingReads(octokit: Octokit, at: At, opts: { signal?: AbortSig
 	let graph: Promise<Row> | undefined;
 	const query: SettingReads["query"] = async (text, variables) => {
 		const envelope = await gql(octokit, text, variables, opts);
+		if (isTextForJson(envelope)) throw new Error("GitHub's answer is not JSON");
 		const errors = envelope?.errors;
 		if (errors !== undefined)
 			throw Object.assign(new Error(errors.map((error) => String(error.message)).join("; ")), { graphqlErrors: errors });
@@ -890,6 +897,8 @@ export function settingReads(octokit: Octokit, at: At, opts: { signal?: AbortSig
 	};
 	const get: SettingReads["get"] = async (route, params) => {
 		const res = await req(octokit, route, { ...params, ...withSignal(opts) });
+		// A 204 has no body, and Octokit gives that as an empty text.
+		if (res.status !== 204 && isTextForJson(res.data)) throw new Error("GitHub's answer is not JSON");
 		return { status: res.status, data: res.data };
 	};
 	return {
@@ -922,7 +931,9 @@ async function answerOf(id: string, entry: ReadSetting, at: At, reads: SettingRe
 	} catch (err) {
 		if (err instanceof Told) return err.answer;
 		// The one place that says so: what GitHub answers in another form is unread, so it can be named and is never none.
-		if (err instanceof UnknownForm) return { unread: { why: "form" } };
+		// The message names the field or the route, never a value.
+		if (err instanceof UnknownForm) return { unread: { why: "form", text: err.message } };
+		if (err instanceof TooLong) return { unread: { why: "long", text: err.message } };
 		const absent = entry.absent;
 		if (absent && isAnswerOf(err, absent) && (!absent.private || (await reads.repo()).private === true)) return absent.answer;
 		const unread = whyUnread(err);

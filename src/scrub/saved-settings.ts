@@ -74,6 +74,7 @@ function unreadGap(id: string, answer: Answer): Gap | undefined {
 	let said = "GitHub refused the request";
 	if (why === "unsure") said = "GitHub's answer doesn't settle it";
 	else if (why === "form") said = "GitHub's answer has a form this version doesn't know";
+	else if (why === "long") said = "the list is too long to read";
 	else if (status) said = "couldn't be read";
 	const bracket = status && needs ? `${status} ${needs}` : said;
 	return { id, said, why: bracket, ...(needs && why !== "refused" ? { needs } : {}), ...(found ? { found } : {}) };
@@ -244,7 +245,8 @@ const linkOf = (repo: string, id: string): string => {
 const gapText = ({ id, said }: Gap): string => `${labelOf(id)}: ${said}`;
 
 /** A setting the approval names, and whether only who is meant in it couldn't be read. */
-const covered = (gap: Gap, named: readonly NamedUnread[]): boolean => named.some(({ id, who }) => id === gap.id && (!who || !!gap.kinds));
+const covered = (gap: Gap, named: readonly NamedUnread[]): boolean =>
+	named.some(({ id, who, found }) => id === gap.id && (!who || !!gap.kinds) && (!gap.found || !!found));
 
 /** The settings read now that aren't read in full and that `named` doesn't cover. */
 export const gapsBeside = (now: SavedSettings, named: readonly NamedUnread[]): Gap[] => gapsOf(now).filter((gap) => !covered(gap, named));
@@ -253,7 +255,8 @@ export const gapsBeside = (now: SavedSettings, named: readonly NamedUnread[]): G
 export const namedUnreadOf = (unread: readonly string[], now: SavedSettings): NamedUnread[] =>
 	unread.map((id) => {
 		const answer = now[id];
-		return { id, ...(answer && gapOf(id, answer)?.kinds ? { who: true as const } : {}) };
+		const gap = answer && gapOf(id, answer);
+		return { id, ...(gap?.kinds ? { who: true as const } : {}), ...(gap?.found ? { found: true as const } : {}) };
 	});
 
 /**
@@ -264,7 +267,10 @@ export function gapRefusal(repo: string, gaps: Gap[], named: readonly NamedUnrea
 	const ids = JSON.stringify([...new Set([...named, ...gaps].map(({ id }) => id))]);
 	if (at === "use") {
 		if (named.length === 0) return `${gaps.map(gapText).join("; ")}. Call again, or reserve again with unread: ${ids}.`;
-		const each = gaps.map(({ id, said, kinds }) => `${labelOf(id)} ${kinds ? `now ${said}` : "can't be read any more"}`);
+		const each = gaps.map(({ id, said, kinds, found }) => {
+			const now = found ? "now shows that there is one, and it can't be read" : "can't be read any more";
+			return `${labelOf(id)} ${kinds ? `now ${said}` : now}`;
+		});
 		return `${each.join("; ")}, so the approval is void. Reserve the delete again.`;
 	}
 	const needed = new Set(gaps.flatMap(({ needs }) => needs ?? []));
