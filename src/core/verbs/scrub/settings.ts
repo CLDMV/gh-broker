@@ -28,6 +28,7 @@ import {
 	withSignal,
 	type Endpoints,
 	type ListSpec,
+	type RowOf,
 	type Unread
 } from "./rest.ts";
 
@@ -185,13 +186,19 @@ export interface ReadSetting {
 	/** GitHub has it only for repos of this visibility: the other kind isn't asked. */
 	only?: "public" | "private";
 	needs: Permission;
-	absent?: Absent[];
+	absent?: Absent;
 	read(at: At, reads: SettingReads): Promise<unknown>;
 	/** An entry that writes is a {@link Setting}, in {@link SETTINGS}. */
 	write?: never;
 }
 
-type Shape = Record<string, "string" | "number" | "boolean" | "array" | "text" | "object">;
+type Kind = "string" | "number" | "boolean" | "array" | "texts" | "text" | "object";
+type Shape<Field extends string = string> = Partial<Record<Field, Kind>>;
+/** Fields of one of GitHub's answers, so that a name it hasn't doesn't compile. */
+type FieldsOf<Answered> = Shape<Extract<keyof Answered, string>>;
+type Data<R extends keyof Endpoints> = Endpoints[R]["response"]["data"];
+
+const isTexts = (value: unknown): boolean => Array.isArray(value) && value.every((member) => typeof member === "string");
 
 /**
  * The named fields of an answer (`text` may be null). One of `must` that is missing throws. One of `may`, which GitHub's
@@ -203,7 +210,14 @@ function pick(value: unknown, must: Shape, may: Shape = {}): Row {
 	for (const [field, kind] of Object.entries({ ...must, ...may })) {
 		const got = isRecord(value) ? value[field] : undefined;
 		if (got === undefined && field in may) continue;
-		const fits = kind === "array" ? Array.isArray(got) : kind === "text" ? got === null || typeof got === "string" : typeof got === kind;
+		const fits =
+			kind === "array"
+				? Array.isArray(got)
+				: kind === "texts"
+					? isTexts(got)
+					: kind === "text"
+						? got === null || typeof got === "string"
+						: typeof got === kind;
 		if (!fits) throw new Error(`GitHub's answer has no usable ${field}`);
 		picked[field] = got;
 	}
@@ -212,37 +226,49 @@ function pick(value: unknown, must: Shape, may: Shape = {}): Row {
 
 const byId = { id: (row: Row) => row.id };
 
+/** The routes an entry reads with the repo's name alone. */
+type OneRoute =
+	| "GET /repos/{owner}/{repo}/actions/permissions/workflow"
+	| "GET /repos/{owner}/{repo}/actions/permissions/artifact-and-log-retention"
+	| "GET /repos/{owner}/{repo}/actions/permissions/access"
+	| "GET /repos/{owner}/{repo}/actions/permissions/fork-pr-workflows-private-repos"
+	| "GET /repos/{owner}/{repo}/actions/permissions/fork-pr-contributor-approval"
+	| "GET /repos/{owner}/{repo}/actions/oidc/customization/sub"
+	| "GET /repos/{owner}/{repo}/automated-security-fixes"
+	| "GET /repos/{owner}/{repo}/private-vulnerability-reporting"
+	| "GET /repos/{owner}/{repo}/immutable-releases";
+
 /** One answer's fields. */
-const one = (needs: Permission, shape: Shape, ask: (at: At, reads: SettingReads) => Promise<{ data: unknown }>): ReadSetting => ({
+const one = <R extends OneRoute>(needs: Permission, route: R, must: FieldsOf<Data<R>>, may: FieldsOf<Data<R>> = {}): ReadSetting => ({
 	needs,
-	read: async (at, reads) => pick((await ask(at, reads)).data, shape)
+	read: async (at, reads) => pick((await reads.get(route, at)).data, must, may)
 });
 
 /** The same fields of every row of a list. */
-const each = (needs: Permission, must: Shape, may: Shape, ask: (at: At, reads: SettingReads) => Promise<{ rows: Row[] }>): ReadSetting => ({
+const each = <R extends "GET /repos/{owner}/{repo}/autolinks" | "GET /repos/{owner}/{repo}/keys">(
+	needs: Permission,
+	route: R,
+	must: FieldsOf<RowOf<R>>,
+	may: FieldsOf<RowOf<R>> = {},
+	spec: Partial<ListSpec> = {}
+): ReadSetting => ({
 	needs,
-	read: async (at, reads) => (await ask(at, reads)).rows.map((row) => pick(row, must, may))
+	read: async (at, reads) => (await reads.list(route, at, { ...byId, ...spec })).rows.map((row) => pick(row, must, may))
 });
 
 /** Fields of the repo's answer that GitHub's schema calls optional. */
-const ofRepo = (may: Shape): ReadSetting => ({ needs: "Metadata", read: async (_at, reads) => pick(await reads.repo(), {}, may) });
+const ofRepo = (may: FieldsOf<Data<"GET /repos/{owner}/{repo}">>): ReadSetting => ({
+	needs: "Metadata",
+	read: async (_at, reads) => pick(await reads.repo(), {}, may)
+});
 const ofGraph = (shape: Shape): ReadSetting => ({ needs: "Metadata", read: async (_at, reads) => pick(await reads.graph(), shape) });
 
 /** GitHub answers 422 for a setting the repo's visibility has none of: it changed since the repo was read. */
-const otherVisibility = (text: string): Absent[] => [{ status: 422, text, answer: { unavailable: "visibility" } }];
+const otherVisibility = (text: string): Absent => ({ status: 422, text, answer: { unavailable: "visibility" } });
 
 /** By inventory id. Read only: none of them restores. An entry moves to {@link SETTINGS} when it gets a write. */
 export const READ_SETTINGS: Readonly<Record<string, ReadSetting>> = {
-	"repo.topics": {
-		needs: "Metadata",
-		read: async (_at, reads) => {
-			const { topics } = pick(await reads.repo(), {}, { topics: "array" });
-			if (topics === undefined) return {};
-			if (!Array.isArray(topics) || !topics.every((topic) => typeof topic === "string"))
-				throw new Error("GitHub's answer has no usable topics");
-			return { topics };
-		}
-	},
+	"repo.topics": ofRepo({ topics: "texts" }),
 	"repo.pulls-switch": ofRepo({ has_pull_requests: "boolean" }),
 	"repo.forking": ofRepo({ allow_forking: "boolean" }),
 	"repo.pulls-policy": {
@@ -250,7 +276,8 @@ export const READ_SETTINGS: Readonly<Record<string, ReadSetting>> = {
 		read: async (_at, reads) => {
 			const { pull_request_creation_policy: pulls } = pick(await reads.repo(), {}, { pull_request_creation_policy: "string" });
 			const { issueCreationPolicy: issues } = pick(await reads.graph(), { issueCreationPolicy: "text" });
-			return { ...(pulls === undefined ? {} : { pulls }), issues };
+			// null doesn't say who may open issues: GitHub has ALL for anyone.
+			return { ...(pulls === undefined ? {} : { pulls }), ...(issues === null ? {} : { issues }) };
 		}
 	},
 	"repo.sponsor": ofGraph({ hasSponsorshipsEnabled: "boolean" }),
@@ -261,8 +288,12 @@ export const READ_SETTINGS: Readonly<Record<string, ReadSetting>> = {
 			return card.usesCustomOpenGraphImage ? { url: card.openGraphImageUrl } : null;
 		}
 	},
-	"repo.autolinks": each("Administration", { key_prefix: "string", url_template: "string", is_alphanumeric: "boolean" }, {}, (at, reads) =>
-		reads.list("GET /repos/{owner}/{repo}/autolinks", at, byId)
+	"repo.autolinks": each(
+		"Administration",
+		"GET /repos/{owner}/{repo}/autolinks",
+		{ key_prefix: "string", url_template: "string", is_alphanumeric: "boolean" },
+		{},
+		{ linkOnly: true }
 	),
 	"people.invitations": {
 		needs: "Administration",
@@ -275,43 +306,34 @@ export const READ_SETTINGS: Readonly<Record<string, ReadSetting>> = {
 	},
 	"people.deploy-keys": each(
 		"Administration",
+		"GET /repos/{owner}/{repo}/keys",
 		{ title: "string", key: "string", read_only: "boolean" },
-		{ enabled: "boolean" },
-		(at, reads) => reads.list("GET /repos/{owner}/{repo}/keys", at, byId)
+		{ enabled: "boolean" }
 	),
-	"actions.token": one(
-		"Administration",
-		{ default_workflow_permissions: "string", can_approve_pull_request_reviews: "boolean" },
-		(at, reads) => reads.get("GET /repos/{owner}/{repo}/actions/permissions/workflow", at)
-	),
-	"actions.log-retention": one("Administration", { days: "number" }, (at, reads) =>
-		reads.get("GET /repos/{owner}/{repo}/actions/permissions/artifact-and-log-retention", at)
-	),
+	"actions.token": one("Administration", "GET /repos/{owner}/{repo}/actions/permissions/workflow", {
+		default_workflow_permissions: "string",
+		can_approve_pull_request_reviews: "boolean"
+	}),
+	"actions.log-retention": one("Administration", "GET /repos/{owner}/{repo}/actions/permissions/artifact-and-log-retention", {
+		days: "number"
+	}),
 	"actions.access": {
-		...one("Administration", { access_level: "string" }, (at, reads) =>
-			reads.get("GET /repos/{owner}/{repo}/actions/permissions/access", at)
-		),
+		...one("Administration", "GET /repos/{owner}/{repo}/actions/permissions/access", { access_level: "string" }),
 		only: "private",
 		absent: otherVisibility("Access policy only applies to")
 	},
 	"actions.fork-workflows": {
-		...one(
-			"Administration",
-			{
-				run_workflows_from_fork_pull_requests: "boolean",
-				send_write_tokens_to_workflows: "boolean",
-				send_secrets_and_variables: "boolean",
-				require_approval_for_fork_pr_workflows: "boolean"
-			},
-			(at, reads) => reads.get("GET /repos/{owner}/{repo}/actions/permissions/fork-pr-workflows-private-repos", at)
-		),
+		...one("Administration", "GET /repos/{owner}/{repo}/actions/permissions/fork-pr-workflows-private-repos", {
+			run_workflows_from_fork_pull_requests: "boolean",
+			send_write_tokens_to_workflows: "boolean",
+			send_secrets_and_variables: "boolean",
+			require_approval_for_fork_pr_workflows: "boolean"
+		}),
 		only: "private",
 		absent: otherVisibility("Fork PR workflow settings is not allowed")
 	},
 	"actions.fork-approval": {
-		...one("Administration", { approval_policy: "string" }, (at, reads) =>
-			reads.get("GET /repos/{owner}/{repo}/actions/permissions/fork-pr-contributor-approval", at)
-		),
+		...one("Administration", "GET /repos/{owner}/{repo}/actions/permissions/fork-pr-contributor-approval", { approval_policy: "string" }),
 		only: "public",
 		absent: otherVisibility("Validation Failed")
 	},
@@ -330,13 +352,13 @@ export const READ_SETTINGS: Readonly<Record<string, ReadSetting>> = {
 			return policies;
 		}
 	},
-	"actions.oidc": {
-		needs: "Actions",
-		read: async (at, reads) => {
-			const { data } = await reads.get("GET /repos/{owner}/{repo}/actions/oidc/customization/sub", at);
-			return pick(data, { use_default: "boolean" }, { include_claim_keys: "array" });
-		}
-	},
+	// The claim's prefix is left out: it holds the repo's id, so it differs after every recreate.
+	"actions.oidc": one(
+		"Actions",
+		"GET /repos/{owner}/{repo}/actions/oidc/customization/sub",
+		{ use_default: "boolean" },
+		{ use_immutable_subject: "boolean", include_claim_keys: "texts" }
+	),
 	"actions.disabled-workflows": {
 		needs: "Actions",
 		read: async (at, reads) =>
@@ -346,23 +368,22 @@ export const READ_SETTINGS: Readonly<Record<string, ReadSetting>> = {
 	},
 	"security.dependabot-alerts": {
 		needs: "Administration",
-		absent: [{ status: 404, text: "Vulnerability alerts are disabled", answer: { value: { enabled: false } } }],
+		absent: { status: 404, text: "Vulnerability alerts are disabled", answer: { value: { enabled: false } } },
 		read: async (at, reads) => {
 			const { status } = await reads.get("GET /repos/{owner}/{repo}/vulnerability-alerts", at);
 			if (status !== 204) throw new Error(`GitHub answered ${status}, not 204`);
 			return { enabled: true };
 		}
 	},
-	"security.dependabot-updates": one("Administration", { enabled: "boolean", paused: "boolean" }, (at, reads) =>
-		reads.get("GET /repos/{owner}/{repo}/automated-security-fixes", at)
-	),
+	"security.dependabot-updates": one("Administration", "GET /repos/{owner}/{repo}/automated-security-fixes", {
+		enabled: "boolean",
+		paused: "boolean"
+	}),
 	"security.private-reports": {
-		...one("Metadata", { enabled: "boolean" }, (at, reads) => reads.get("GET /repos/{owner}/{repo}/private-vulnerability-reporting", at)),
+		...one("Metadata", "GET /repos/{owner}/{repo}/private-vulnerability-reporting", { enabled: "boolean" }),
 		only: "public"
 	},
-	"security.immutable-releases": one("Administration", { enabled: "boolean" }, (at, reads) =>
-		reads.get("GET /repos/{owner}/{repo}/immutable-releases", at)
-	),
+	"security.immutable-releases": one("Administration", "GET /repos/{owner}/{repo}/immutable-releases", { enabled: "boolean" }),
 	"pages.site": {
 		needs: "Pages",
 		read: async (at, reads) => {
@@ -410,7 +431,7 @@ export function settingReads(octokit: Octokit, at: At, opts: { signal?: AbortSig
 /** The error for a read that says nothing about the setting. It keeps GitHub's status for `whyUnread`. */
 function notRead(what: string, err: unknown, why: Unread["why"]): Error {
 	const said = why === "limit" ? "GitHub's rate limit was reached" : why === "token" ? "GitHub refused the token" : errMessage(err);
-	const github = isRecord(err) ? { status: err.status, response: err.response } : {};
+	const github = isRecord(err) ? { status: err.status, response: err.response, graphqlErrors: err.graphqlErrors } : {};
 	return Object.assign(new Error(`${what} was not read: ${said}. The call can be repeated.`, { cause: err }), github);
 }
 
@@ -418,17 +439,17 @@ async function answerOf(id: string, entry: ReadSetting, at: At, reads: SettingRe
 	try {
 		return { value: await entry.read(at, reads) };
 	} catch (err) {
-		const listed = entry.absent?.find(({ status, text }) => errStatus(err) === status && errMessage(err).startsWith(text));
-		if (listed) return listed.answer;
+		const absent = entry.absent;
+		if (absent && errStatus(err) === absent.status && errMessage(err).startsWith(absent.text)) return absent.answer;
 		const unread = whyUnread(err);
-		if (unread.why === "forbidden" || unread.why === "missing") return { unread, needs: entry.needs };
+		if (unread.why === "forbidden" || unread.why === "missing" || unread.why === "refused") return { unread, needs: entry.needs };
 		throw notRead(id, err, unread.why);
 	}
 }
 
 /**
- * Reads every setting of {@link READ_SETTINGS}, one after the other. Unread is only what GitHub refused or did not find;
- * a limit, a refused token, a server error, no answer or a malformed answer throws.
+ * Reads every setting of {@link READ_SETTINGS}, one after the other. Unread is what GitHub answered with a 4xx or refused
+ * in GraphQL; a limit, a 401, a 408, a server error, no answer or a malformed answer throws.
  */
 export async function readSettings(at: At, reads: SettingReads): Promise<Record<string, Answer>> {
 	let isPrivate: unknown;

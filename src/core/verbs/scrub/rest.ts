@@ -242,6 +242,8 @@ export interface ListSpec {
 	id: (row: Record<string, unknown>) => unknown;
 	/** Pages before the read gives up. Default 10; the variables lists use 34. */
 	pages?: number;
+	/** Only a `Link` header says there is more: for a list GitHub doesn't page, however long. */
+	linkOnly?: boolean;
 }
 
 /** A row of the route's list: the element of an unkeyed list, a plain record for a keyed one. */
@@ -306,7 +308,7 @@ export async function walkList<R extends keyof Endpoints>(
 		const more =
 			typeof link === "string"
 				? /<[^>]*>\s*;\s*rel="next"/.test(link)
-				: listed.length >= 100 || (total !== null && rows.length < total && listed.length > 0);
+				: !list.linkOnly && (listed.length >= 100 || (total !== null && rows.length < total && listed.length > 0));
 		if (!more) return { rows, ids, total, capped: false, pages: page };
 	}
 	return { rows, ids, total, capped: true, pages };
@@ -421,7 +423,7 @@ export function isLimit403(err: unknown): boolean {
 }
 
 /** Why a read failed. `until` is when a limit ends, in milliseconds. */
-export type Unread = { why: "limit" | "token" | "forbidden" | "missing" | "noanswer"; until?: number };
+export type Unread = { why: "limit" | "token" | "forbidden" | "missing" | "refused" | "noanswer"; until?: number };
 
 /** Whether a value stands for a failed read. A value's own `unread` field, as a destruction set's reasons, is not that. */
 export const isUnread = (value: unknown): value is { unread: Unread } =>
@@ -443,5 +445,7 @@ export function whyUnread(err: unknown): Unread {
 	if (status === 401) return { why: "token" };
 	if (status === 403 || forbidden) return { why: "forbidden" };
 	if (status === 404 || types.includes("NOT_FOUND")) return { why: "missing" };
+	// Any other refusal GitHub really answered. A 408 is a request it did not wait for.
+	if (status !== undefined && status >= 400 && status < 500 && status !== 408) return { why: "refused" };
 	return { why: "noanswer" };
 }
