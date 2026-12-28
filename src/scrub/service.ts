@@ -450,13 +450,24 @@ function lastFailure(chain: ChainRecord, kind: string, item: string): RestoreFai
 /** What a restore kind's failed read says. */
 const unreadWhy = (kind: string): string => `its ${kind === "default_branch" ? "branch" : "list"} could not be read`;
 
+/** Root's waive of one item as it is typed, with its reason's flag. A dash is looked for before the quoting; the flag
+ * goes before a `--`. */
+const waiveWords = (chain: ChainRecord, kind: string, item: string, reason: string): string => {
+	const words = scrubWords([chain.oldName, kind, item]).map(shellQuote);
+	const args = words[0] === "--" ? [reason, ...words] : [...words, reason];
+	return `sudo gh-broker scrub waive ${args.join(" ")}`;
+};
+
+/** Whether a snapshot webhook had a secret: only such a hook leaves anything to do by hand. */
+function hasSecret(hook: Record<string, unknown>): boolean {
+	const secret = asRecord(hook.config)?.secret;
+	return typeof secret === "string" && secret.length > 0;
+}
+
 /** Who may waive what, for restore_waive and for root's waive: why this caller may not waive the item, or undefined. */
 export function waiveRefusal(chain: ChainRecord, kind: string, item: string, by: "agent" | "root"): string | undefined {
 	const what = `"${item}" under ${kind}`;
-	// The dash is looked for before the quoting; the reason's flag goes before a `--`.
-	const words = scrubWords([chain.oldName, kind, item]).map(shellQuote);
-	const args = words[0] === "--" ? ["--reason <text>", ...words] : [...words, "--reason <text>"];
-	const run = `"sudo gh-broker scrub waive ${args.join(" ")}"`;
+	const run = `"${waiveWords(chain, kind, item, "--reason <text>")}"`;
 	if (item === "actions:off") return `${what} can't be waived: it records that Actions could not be switched back off`;
 	if (by === "agent" && kind === "environments" && protectedEnvironments(chain).includes(item))
 		return `"${item}" is a protected environment (the snapshot's protection rules are access control) — waiving it needs ROOT: ${run}`;
@@ -5235,7 +5246,7 @@ export class ScrubService implements ScrubVerbs {
 	/** The manual.md items the restore never performs (design §4c, Manual): written when
 	 * the snapshot is taken, so the human checklist exists from the start. */
 	private manualItemsLines(snapshot: ChainSnapshot, npmProvenance: boolean): string[] {
-		const hooks = Array.isArray(snapshot.kinds.webhooks) ? snapshot.kinds.webhooks.length : 0;
+		const hooks = isRecordArray(snapshot.kinds.webhooks) ? snapshot.kinds.webhooks.filter(hasSecret).length : 0;
 		const lines = [
 			"repo, environment and Dependabot secret VALUES are never restored — re-enter them by hand",
 			"webhook SECRETS are never restored — re-enter them by hand (the hooks themselves are recreated inactive)",
@@ -7617,6 +7628,8 @@ export class ScrubService implements ScrubVerbs {
 		});
 		const applied: Record<string, string[]> = {};
 		const failed: Record<string, RestoreFailure[]> = {};
+		// What a person still has to do, for the answer as well as manual.md.
+		const notes: string[] = [];
 		try {
 			for (const kind of kinds) {
 				applied[kind] = [];
@@ -7629,7 +7642,7 @@ export class ScrubService implements ScrubVerbs {
 					if (await this.restoreActions(scope.chain, failed[kind])) applied[kind].push("actions");
 					continue;
 				}
-				await this.restoreKind(scope.chain, kind, applied[kind], failed[kind], context);
+				await this.restoreKind(scope.chain, kind, applied[kind], failed[kind], context, notes);
 			}
 		} catch (err) {
 			// The refund is only for a proven no-write (design §3, Q6); a 5xx or a timeout
@@ -7655,7 +7668,7 @@ export class ScrubService implements ScrubVerbs {
 		}
 		const nextPhase = await this.saveRestore(scope, applied, failed, { did: `the restore ran on ${scope.chain.oldName}` });
 		return {
-			result: { restored: applied, failed, phase: nextPhase },
+			result: { restored: applied, failed, phase: nextPhase, ...(notes.length > 0 ? { notes } : {}) },
 			audit: { ...context, target: `${scope.chain.oldName} (id ${scope.chain.newId})` }
 		};
 	}
@@ -7798,7 +7811,8 @@ export class ScrubService implements ScrubVerbs {
 		kind: string,
 		applied: string[],
 		failed: RestoreFailure[],
-		context: ScrubAudit
+		context: ScrubAudit,
+		notes: string[]
 	): Promise<void> {
 		const kinds = chain.snapshot?.kinds ?? {};
 		// Every failed item is RECORDED (finding: a default_branch 422, a label/milestone
@@ -7822,7 +7836,7 @@ export class ScrubService implements ScrubVerbs {
 		};
 		// Every item's write is paced (design #291 §3): the restore is a burst of writes
 		// against the org, one op at a time.
-		if (kind === "labels") return this.restoreLabels(chain, applied, failed);
+		if (kind === "labels") return this.restoreLabels(chain, applied, failed, context);
 		if (kind === "milestones") return this.restoreMilestones(chain, applied, failed);
 		if (kind === "default_branch") {
 			const branch = kinds.default_branch;
@@ -7973,14 +7987,12 @@ export class ScrubService implements ScrubVerbs {
 				let waitTimer: number | undefined;
 				let preventSelfReview: boolean | undefined;
 				let reviewers: Array<{ type: "User" | "Team"; id: number }> | undefined;
-				let hadReviewers = false;
 				const dropped: string[] = [];
 				for (const rule of rules) {
 					if (rule.type === "wait_timer" && typeof rule.wait_timer === "number") waitTimer = rule.wait_timer;
 					if (rule.type === "required_reviewers") {
 						// prevent_self_review rides the required_reviewers rule.
 						if (rule.prevent_self_review === true) preventSelfReview = true;
-						if (Array.isArray(rule.reviewers) && rule.reviewers.length > 0) hadReviewers = true;
 						if (Array.isArray(rule.reviewers)) {
 							const mapped: Array<{ type: "User" | "Team"; id: number }> = [];
 							for (const r of rule.reviewers) {
@@ -8004,61 +8016,54 @@ export class ScrubService implements ScrubVerbs {
 					dpb && typeof dpb.protected_branches === "boolean" && typeof dpb.custom_branch_policies === "boolean"
 						? { protected_branches: dpb.protected_branches, custom_branch_policies: dpb.custom_branch_policies }
 						: undefined;
-				await this.pacer.acquire();
-				try {
-					await this.gh.createEnvironment(chain.oldName, name, {
-						...(waitTimer !== undefined ? { wait_timer: waitTimer } : {}),
-						...(preventSelfReview ? { prevent_self_review: true } : {}),
-						...(reviewers !== undefined ? { reviewers } : {}),
-						...(deploymentBranchPolicy !== undefined ? { deployment_branch_policy: deploymentBranchPolicy } : {})
-					});
-				} catch (err) {
-					recordFailure(name, err);
-					continue;
-				}
-				// Reviewers that could not be mapped are listed in manual.md; the environment
-				// counts as applied only when every reviewer the snapshot held was applied.
-				if (dropped.length > 0)
-					this.manualLine(
-						context.scrubId ?? "",
-						chain.oldName,
-						`environment ${name}: ${dropped.length} required reviewer(s) could not be mapped (${dropped.join(", ")}) and are NOT protecting it — re-add them by hand or have root waive the item`
-					);
-				if (hadReviewers && reviewers === undefined) {
-					// NONE of the snapshot's reviewers resolve: the environment is NOT done —
-					// only root can waive it (a mapping failure, never the agent's waive).
-					recordMappingFailure(failed, name);
-					continue;
-				}
-				applied.push(name);
-				// The environment's variables and branch policies are part of the item: they
-				// restore through their own endpoints, and the completeness rule counts them.
-				const envVarsOuter = snapshotBlock("environment variables", env.variables);
-				const envVarRows = snapshotRows("environment variables", envVarsOuter.variables);
-				for (const v of envVarRows) {
-					const varName = String(v.name ?? "");
-					if (!varName) continue;
-					const item = `${name}/var/${varName}`;
-					await this.pacer.acquire();
-					try {
-						await this.gh.createEnvironmentVariable(chain.oldName, name, { name: varName, value: String(v.value ?? "") });
-						applied.push(item);
-					} catch (err) {
-						recordFailure(item, err);
-					}
-				}
+				// The environment's variables and branch policies are items of their own, sent through their own
+				// endpoints; one the chain already has as restored isn't sent again.
+				const envVarRows = snapshotRows("environment variables", snapshotBlock("environment variables", env.variables).variables);
 				const policiesOuter = snapshotBlock("environment branch policies", env.branchPolicies);
 				const policyRows = snapshotRows("environment branch policies", policiesOuter.branch_policies);
+				const done = new Set(chain.restoreKinds.environments ?? []);
+				const parts: Array<{ item: string; send: () => Promise<unknown> }> = [];
+				for (const v of envVarRows) {
+					const varName = String(v.name ?? "");
+					const body = { name: varName, value: String(v.value ?? "") };
+					if (varName)
+						parts.push({ item: `${name}/var/${varName}`, send: () => this.gh.createEnvironmentVariable(chain.oldName, name, body) });
+				}
 				for (const policy of policyRows) {
 					const pattern = String(policy.name ?? "");
-					if (!pattern) continue;
-					const item = `${name}/policy/${pattern}`;
+					// The policy's type (branch|tag) is kept from the snapshot (the docs' create body carries it).
+					const body = { name: pattern, type: policy.type === "tag" ? ("tag" as const) : ("branch" as const) };
+					if (pattern)
+						parts.push({ item: `${name}/policy/${pattern}`, send: () => this.gh.createDeploymentBranchPolicy(chain.oldName, name, body) });
+				}
+				const left = parts.filter((p) => !done.has(p.item));
+				// A waived environment is left alone: sending it again could undo what was added by hand.
+				if (!(chain.waivedItems.environments ?? []).some((w) => w.item === name)) {
 					await this.pacer.acquire();
 					try {
-						// The policy's type (branch|tag) is kept from the snapshot (the docs' create
-						// body carries it).
-						const policyType = policy.type === "tag" ? "tag" : "branch";
-						await this.gh.createDeploymentBranchPolicy(chain.oldName, name, { name: pattern, type: policyType });
+						await this.gh.createEnvironment(chain.oldName, name, {
+							...(waitTimer !== undefined ? { wait_timer: waitTimer } : {}),
+							...(preventSelfReview ? { prevent_self_review: true } : {}),
+							...(reviewers !== undefined ? { reviewers } : {}),
+							...(deploymentBranchPolicy !== undefined ? { deployment_branch_policy: deploymentBranchPolicy } : {})
+						});
+					} catch (err) {
+						// What can't be sent without it fails with it, so each can be tried again or waived (#419).
+						for (const item of [name, ...left.map((p) => p.item)]) recordFailure(item, err);
+						continue;
+					}
+					// With a reviewer missing the environment is less protected than the snapshot: only root can waive it.
+					if (dropped.length > 0) {
+						const line = `environment ${name} on ${chain.oldName}: ${dropped.length} required reviewer(s) could not be mapped (${dropped.join(", ")}) and are NOT protecting it. Add the missing reviewer by hand: https://github.com/${chain.oldName}/settings/environments. Then: ${waiveWords(chain, "environments", name, '--reason "reviewer added by hand"')}`;
+						this.manualLine(context.scrubId ?? "", chain.oldName, line);
+						notes.push(line);
+						recordMappingFailure(failed, name);
+					} else applied.push(name);
+				}
+				for (const { item, send } of left) {
+					await this.pacer.acquire();
+					try {
+						await send();
 						applied.push(item);
 					} catch (err) {
 						recordFailure(item, err);
@@ -8126,19 +8131,18 @@ export class ScrubService implements ScrubVerbs {
 					// A recreated hook stays INACTIVE whenever the snapshot hook had a secret:
 					// firing it without the secret would drop deliveries (design §4c). The
 					// activation is a manual.md step AFTER the secret is re-entered.
-					const hadSecret = typeof hookConfig.secret === "string" && hookConfig.secret.length > 0;
+					const hadSecret = hasSecret(hook);
 					if (hook.active === true && !hadSecret) {
 						await this.pacer.acquire();
 						await this.gh.updateWebhook(chain.oldName, created.id, { active: true });
 					}
 					applied.push(item);
-					this.manualLine(
-						context.scrubId ?? "",
-						chain.oldName,
-						hadSecret
-							? `webhook ${item}: its secret is NOT restored and it stays INACTIVE — re-enter the secret by hand, then switch it on`
-							: `webhook ${item}: its secret is NOT restored — re-enter it by hand`
-					);
+					if (hadSecret)
+						this.manualLine(
+							context.scrubId ?? "",
+							chain.oldName,
+							`webhook ${item}: its secret is NOT restored and it stays INACTIVE — re-enter the secret by hand, then switch it on`
+						);
 				} catch (err) {
 					recordFailure(item, err);
 				}
@@ -9053,26 +9057,30 @@ export class ScrubService implements ScrubVerbs {
 	/** The snapshot's labels that the recreated repo lacks, created one paced call at a time. */
 	// The created names accumulate into `applied` as they land, so a failure mid-walk
 	// records what was created before it (the caller's catch reads the same array).
-	private async restoreLabels(chain: ChainRecord, applied: string[], failed: RestoreFailure[]): Promise<void> {
+	private async restoreLabels(chain: ChainRecord, applied: string[], failed: RestoreFailure[], context: ScrubAudit): Promise<void> {
 		const snapshotLabels = snapshotRows("labels", chain.snapshot?.kinds.labels);
 		const listed = await this.listRead(chain, "labels", failed, () => this.gh.labels(chain.oldName));
 		if (!listed) return;
-		const have = new Set(listed.map((l) => l.name.toLowerCase()));
+		const have = new Map(listed.map((l) => [l.name.toLowerCase(), l]));
 		for (const label of snapshotLabels) {
 			const name = typeof label.name === "string" ? label.name : "";
-			if (have.has(name.toLowerCase())) {
-				// Already there (every new repo carries GitHub's default labels): the item is
-				// satisfied — record it applied, or the completeness rule deadlocks on it.
+			const color = typeof label.color === "string" ? label.color : undefined;
+			const description = typeof label.description === "string" ? label.description : undefined;
+			// A new repo carries GitHub's default labels: one with the snapshot's name can still differ.
+			const live = have.get(name.toLowerCase());
+			const liveColor = typeof live?.color === "string" ? live.color : undefined;
+			const colorDiffers = color !== undefined && liveColor !== undefined && color.toLowerCase() !== liveColor.toLowerCase();
+			if (live && live.name === name && !colorDiffers && (live.description ?? "") === (description ?? "")) {
+				if ((color === undefined) !== (liveColor === undefined))
+					this.manualLine(context.scrubId ?? "", chain.oldName, `label ${name}: its colour was not compared, check it by hand`);
 				applied.push(name);
 				continue;
 			}
 			await this.pacer.acquire();
 			try {
-				await this.gh.createLabel(chain.oldName, {
-					name,
-					...(typeof label.color === "string" ? { color: label.color } : {}),
-					...(typeof label.description === "string" ? { description: label.description } : {})
-				});
+				const look = color === undefined ? {} : { color };
+				if (live) await this.gh.updateLabel(chain.oldName, live.name, { new_name: name, ...look, description: description ?? "" });
+				else await this.gh.createLabel(chain.oldName, { name, ...look, ...(description === undefined ? {} : { description }) });
 				applied.push(name);
 			} catch (err) {
 				// A create error is a RECORDED failure (finding: deadlocks), never a wedge —
