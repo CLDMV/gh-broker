@@ -166,6 +166,7 @@ import { furtherSessionText } from "./session-text.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
 import { batchList, comesBack, handLines, listBlocks, type Sources } from "./inventory.ts";
 import { errMessage, errStatus, isRecord, isRecordArray, iso } from "./narrow.ts";
+import { ackShortText, holdingExtraText, oldSnapshot, oldSnapshotText, provenanceRefusal } from "./stops.ts";
 import {
 	changedNames,
 	approvedChange,
@@ -1159,15 +1160,6 @@ const CANCEL_MIDWAY = "cancel came while it was being drawn";
 
 /** The way on after an ended session, for a call that works by a reservation. */
 const REOPEN = "a continuation session first, then reserve again";
-
-/** The way on when the registry shows a package the ack, or the list to be acked, doesn't name. `haltedAt` is the
- * repo whose chain a failed batch draw halts: root's resume comes before the reservation there. */
-const ackWayOn = (which: "an" | "a new", haltedAt?: string): string => {
-	const what = `${which} npm_ack naming every package with provenance`;
-	return haltedAt === undefined
-		? `Reserve ${what}`
-		: `Its chain is halted now: root first runs ${resumeCommand(haltedAt, "batch-refused")}, then reserve ${what}`;
-};
 
 /** What the open draw reads before its compare-and-set. */
 interface OpenReads {
@@ -2499,7 +2491,7 @@ export class ScrubService implements ScrubVerbs {
 			const looked = await this.lookBeforeDelete("reserve", { scrub, chain }, context, "Nothing was reserved.");
 			if (looked.waits !== undefined) throw new ScrubRefusal(looked.waits, { scrub: context });
 			chain = looked.chain;
-			if (this.oldSnapshot(chain)) throw new ScrubRefusal(this.oldSnapshotText(fullName), { scrub: context });
+			if (oldSnapshot(chain)) throw new ScrubRefusal(oldSnapshotText(fullName), { scrub: context });
 		}
 		// npm_ack: the packages argument and the registry check (design #291 §6).
 		let packages: string[] = [];
@@ -2549,7 +2541,10 @@ export class ScrubService implements ScrubVerbs {
 			const recordedBefore = this.recordedInHolding(scrub);
 			const holdingBefore = await this.readOrRefuse("the holding repo's issue count", { scrub: context }, () => github.holdingIssues());
 			if (holdingBefore > recordedBefore)
-				throw new ScrubRefusal(`${this.holdingExtraText(holdingBefore, recordedBefore, scrub)} Nothing was reserved.`, { scrub: context });
+				throw new ScrubRefusal(
+					`${holdingExtraText(holdingBefore, recordedBefore, scrub, this.holdingName(), this.now())} Nothing was reserved.`,
+					{ scrub: context }
+				);
 		}
 		// The destruction set, read by the broker.
 		let pulls: PullsWord | undefined;
@@ -2908,8 +2903,8 @@ export class ScrubService implements ScrubVerbs {
 							`item ${i + 1}: the chain at ${fullName} has an attempted delete — a crashed delete's retry needs a §3b reservation, not a batch. Nothing was reserved.`,
 							{ scrub: { action: "reserve", scrubId, chain: chain.oldName } }
 						);
-					if (step === "delete" && this.oldSnapshot(chain))
-						throw new ScrubRefusal(`item ${i + 1}: ${this.oldSnapshotText(fullName)}`, {
+					if (step === "delete" && oldSnapshot(chain))
+						throw new ScrubRefusal(`item ${i + 1}: ${oldSnapshotText(fullName)}`, {
 							scrub: { action: "reserve", scrubId, chain: chain.oldName }
 						});
 					// H6 (M5's id switch dropped the per-step backstop): the live repo at the
@@ -3336,7 +3331,7 @@ export class ScrubService implements ScrubVerbs {
 			if (r.step === "npm_ack") {
 				const provenance = await itemRead("the npm provenance", () => github.npmProvenance(item.name));
 				const leftOut = changedNames(stillApproved(approved, { provenance }));
-				if (leftOut.length > 0) return refuse(`item ${i + 1}: ${this.ackShortText(item.name, leftOut)}`);
+				if (leftOut.length > 0) return refuse(`item ${i + 1}: ${ackShortText(item.name, leftOut)}`);
 			}
 			const found = said && unsaid(approved, said);
 			const notSaid = this.toVoid(r, found, context, `item ${i + 1} (${item.name}): `);
@@ -3878,10 +3873,10 @@ export class ScrubService implements ScrubVerbs {
 			const recordedCount = this.recordedInHolding(pre.state.scrubs[grant.scrubId]);
 			if (holdingCount > recordedCount)
 				throw new ScrubRefusal(
-					`${this.holdingExtraText(holdingCount, recordedCount, pre.state.scrubs[grant.scrubId])} The item stays ready.`,
+					`${holdingExtraText(holdingCount, recordedCount, pre.state.scrubs[grant.scrubId], this.holdingName(), this.now())} The item stays ready.`,
 					{ scrub: context }
 				);
-			const provWhy = this.provenanceRefusal(
+			const provWhy = provenanceRefusal(
 				await drawRead("the npm provenance", () => github.npmProvenance(item.name)),
 				item.name,
 				chain,
@@ -3921,7 +3916,7 @@ export class ScrubService implements ScrubVerbs {
 			const provenance = await drawRead("the npm provenance", () => github.npmProvenance(item.name));
 			const covered = stillApproved(approved, { provenance });
 			const leftOut = changedNames(covered);
-			if (leftOut.length > 0) return await bucket4(this.ackShortText(item.name, leftOut, item.name));
+			if (leftOut.length > 0) return await bucket4(ackShortText(item.name, leftOut, item.name));
 			// Checked before the CAS: an ack that covers what the registry shows now acks nothing more.
 			if (ackCovers(chain.npmAck, provenance)) return await bucket4(`the npm ack at ${item.name} is already recorded — nothing to ack`);
 		}
@@ -4393,7 +4388,7 @@ export class ScrubService implements ScrubVerbs {
 			const waiting = deleteWaits(chain2, this.now(), "Nothing was deleted");
 			if (waiting) return refuseSave(waiting);
 			const recordedSave = Math.max(recordedBefore, this.recordedInHolding(scrub2));
-			if (holdingNow > recordedSave) return refuseSave(this.holdingExtraText(holdingNow, recordedSave, scrub2));
+			if (holdingNow > recordedSave) return refuseSave(holdingExtraText(holdingNow, recordedSave, scrub2, this.holdingName(), this.now()));
 			if (chain2.delete.attempted !== a.saw)
 				return refuseSave("the chain's delete is already attempted — the attempted write refuses a second record");
 			if (!this.startSessionLive(state, chain2, a.start.session)) {
@@ -4616,7 +4611,7 @@ export class ScrubService implements ScrubVerbs {
 		const provenance = await github.npmProvenance(item.name);
 		const covered = stillApproved(approvedItem(grant.step, item), { provenance });
 		const leftOut = changedNames(covered);
-		if (leftOut.length > 0) throw new ScrubRefusal(this.ackShortText(item.name, leftOut), { scrub: context });
+		if (leftOut.length > 0) throw new ScrubRefusal(ackShortText(item.name, leftOut), { scrub: context });
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scrub = state.scrubs[grant.scrubId];
@@ -5541,27 +5536,6 @@ export class ScrubService implements ScrubVerbs {
 			waived: actionsWaived(chain),
 			note: publicNote(at.identity)
 		});
-	}
-
-	/** The refusal for an approved ack list that no longer names every package with provenance. */
-	private ackShortText(fullName: string, leftOut: string[], haltedAt?: string): string {
-		return `${fullName}'s ack list leaves out ${leftOut.join(", ")} — provenance appeared where the reserve rendered none. ${ackWayOn("a new", haltedAt)}.`;
-	}
-
-	/** M3: the §5 check 5, live: re-read npm provenance at the name; a provenance-attested
-	 * repo deletes only with a recorded ack whose packages cover every live one. Returns
-	 * the refusal reason, or null to allow. */
-	private provenanceRefusal(
-		live: { provenance: boolean; packages: string[] },
-		fullName: string,
-		chain: ChainRecord,
-		haltedAt?: string
-	): string | null {
-		if (!live.provenance) return null;
-		const ack = chain.npmAck;
-		if (ackCovers(ack, live)) return null;
-		if (ack === null) return `${fullName} has npm provenance and no recorded npm_ack. ${ackWayOn("an", haltedAt)}`;
-		return `${fullName}'s npm ack does not cover ${packagesLeftOut(ack.packages, live).join(", ")} — packages attested after the ack need a new one. ${ackWayOn("a new", haltedAt)}`;
 	}
 
 	/** M1: the ONE halt gate — the primary halt or any accumulated one halts the chain.
@@ -6616,21 +6590,6 @@ export class ScrubService implements ScrubVerbs {
 		return count;
 	}
 
-	/** The refusal for a holding repo with more issues than the scrub recorded (#408): one may be a transfer that finished late. */
-	private holdingExtraText(holding: number, recorded: number, scrub: ScrubRecord | undefined): string {
-		// An open DELETE of any chain of the scrub: moving an issue back by hand could put it into a repo about to go.
-		const open = (scrub?.chains ?? [])
-			.flatMap((c) => {
-				const deletes = openDeletes(c, this.now());
-				return deletes ? [{ name: c.oldName, deletes }] : [];
-			})
-			.map(
-				({ name, deletes }) =>
-					` A delete of ${name} was sent at ${deletes.first} and GitHub didn't confirm it. Don't transfer anything back to it before ${iso(deletes.release)}.`
-			);
-		return `The holding repo has ${holding} issues, but only ${recorded} are recorded. One may be a transfer that finished late, so nothing was deleted. Find it in https://github.com/${this.holdingName()}/issues. Its timeline names the repo it came from. Transfer it back there, then run issue_transfer_out for that repo.${open.join("")}`;
-	}
-
 	/** What a repo that vanished during a move back adds when a DELETE of its name never got an answer. */
 	private lateDeleteSuffix(chain: ChainRecord): string {
 		const sent = chain.deleteSent?.[0];
@@ -6792,17 +6751,6 @@ export class ScrubService implements ScrubVerbs {
 		const refusal = listed ?? ("refusal" in said ? said.refusal : undefined);
 		if (refusal) throw new ScrubRefusal(`${prefix}${refusal}. Nothing was reserved.`, { scrub: context });
 		return "refusal" in said ? undefined : said.pulls;
-	}
-
-	/** Whether the chain holds a snapshot an older version took (no format number, or a lower
-	 * one): its lists can be short with nothing to show it. A chain with no snapshot at all is
-	 * refused where it is today, at the consume and the draw. */
-	private oldSnapshot(chain: ChainRecord): boolean {
-		return chain.snapshot !== null && (chain.snapshot.format ?? 0) < SNAPSHOT_FORMAT;
-	}
-
-	private oldSnapshotText(fullName: string): string {
-		return `the snapshot at ${fullName} was taken by an older version and can miss settings — run abort until the issues are back (they get new numbers), then open the scrub again. settings_snapshot does not repair it. Nothing was reserved.`;
 	}
 
 	/** The webhooks the restore skips: without a URL (GitHub's schema allows one), or with an address that can't be
@@ -8327,7 +8275,7 @@ export class ScrubService implements ScrubVerbs {
 				"repo_delete: ",
 				"code"
 			);
-			const provWhy = this.provenanceRefusal(npm, fullName, chain);
+			const provWhy = provenanceRefusal(npm, fullName, chain);
 			if (provWhy) return `${provWhy}.`;
 			npmRead = npm;
 			return saidWhy(r, chain);
@@ -8552,7 +8500,7 @@ export class ScrubService implements ScrubVerbs {
 		const approved = approvedOf(r);
 		const covered = stillApproved(approved, { provenance: live });
 		const leftOut = changedNames(covered);
-		if (leftOut.length > 0) return refuse(this.ackShortText(`${r.owner}/${r.repo}`, leftOut));
+		if (leftOut.length > 0) return refuse(ackShortText(`${r.owner}/${r.repo}`, leftOut));
 		// The destruction set has not grown since the reserve (§3b: every consuming call).
 		const destruction = await this.approvalRead(
 			context,
