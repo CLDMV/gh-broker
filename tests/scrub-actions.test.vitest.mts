@@ -3190,7 +3190,7 @@ describe("session_close", () => {
 			/live sessions in 2 chains \(example-org\/repo, other-org\/repo\)/
 		);
 		await expect(h.call(actionArgs({ action: "session_close", repo: "nowhere/repo" }))).rejects.toThrow(
-			/no live session of yours in a chain at nowhere\/repo/
+			/no live session of yours in a chain at the "repo" given/
 		);
 		await expect(h.call(actionArgs({ action: "session_close", repo: "repo" }))).rejects.toThrow(/name it exactly \(owner\/repo\)/);
 		const out = (await h.call(actionArgs({ action: "session_close", repo: "other-org/repo" }))) as { closed: string };
