@@ -808,7 +808,8 @@ export function restartedRecreate(chain: ChainRecord): ChainRecord {
 		onboarding: null,
 		// A note of a switch on is about the recreated repo that is gone.
 		switching: null,
-		settingsDiffAt: null
+		settingsDiffAt: null,
+		settingsDiff: null
 	};
 }
 
