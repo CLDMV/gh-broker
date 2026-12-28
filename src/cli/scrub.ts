@@ -65,7 +65,8 @@ import {
 	recordedNodes,
 	strandedChain,
 	withoutDeleteApprovals,
-	uncheckedNote
+	uncheckedNote,
+	sameChain
 } from "../scrub/reservations.ts";
 import { couldBeFrom, sourcePlace, theTransferred, type ListedIssue, type ScrubGithub } from "../scrub/github.ts";
 import { secondOf } from "../scrub/narrow.ts";
@@ -1679,10 +1680,6 @@ function chainChange(was: ChainRecord, now: ChainRecord | undefined): string | u
 	const gone = Object.values(was.movedOut).some((issue) => !kept.has(issue.originalNumber));
 	return gone ? "records of moved issues missing" : "differs";
 }
-
-/** The record of the same chain in `state`. A later chain of the same repo is another one. */
-const sameChain = (state: ScrubState, scrubId: string, chain: ChainRecord): ChainRecord | undefined =>
-	state.scrubs[scrubId]?.chains.find((c) => c.oldId === chain.oldId && c.nonce === chain.nonce);
 
 /**
  * The notes of switches on that the new state doesn't have, finished and retired chains too (#496, #497). Without
