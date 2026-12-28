@@ -43,7 +43,13 @@ import {
 } from "../core/verbs/scrub/rest.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import { repoIdentity, splitFullName } from "../core/verbs/scrub/repo-id.ts";
-import { readDestructionSet, type PackagesReader } from "../core/verbs/scrub/destruction.ts";
+import {
+	readDestructionSet,
+	readLinkedNow,
+	type LinkedPackages,
+	type PackageLook,
+	type PackagesReader
+} from "../core/verbs/scrub/destruction.ts";
 import { readSnapshot, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import type { LockReason } from "../core/verbs/scrub/lock-reason.ts";
@@ -106,8 +112,11 @@ export interface ScrubGithub {
 	/** The highest issue/PR number (0 when none). Throws on a failed request. */
 	maxIssueNumber(fullName: string): Promise<number>;
 	/** The destruction set (unread fields stay null). `repoId` selects the org secrets whose
-	 * selected-repos list held the repo. Throws on a failed request. */
-	destructionSet(fullName: string, repoId: number): Promise<DestructionSet>;
+	 * selected-repos list held the repo. `look` says what else the packages reader is to look
+	 * up. Throws on a failed request. */
+	destructionSet(fullName: string, repoId: number, look?: PackageLook): Promise<DestructionSet>;
+	/** The linked packages from the lists alone, read anew, or why they are unknown. Throws on a failed request. */
+	linkedNow(fullName: string, repoId: number): Promise<{ known: true; linked: LinkedPackages } | { known: false; why: string }>;
 	/** The whole snapshot (§4b): every kind, the per-issue lock/pin state and the org
 	 * secret-access lists. Throws on any failed or incomplete read. */
 	readSnapshot(fullName: string, repoId: number, opts?: { light?: boolean }): Promise<SnapshotRead>;
@@ -489,9 +498,17 @@ export function scrubGithub(
 			const { owner, repo } = split(fullName);
 			return Math.max(await maxIssueNumber(octokit(), owner, repo, signal()), await maxDiscussionNumber(octokit(), owner, repo, signal()));
 		},
-		destructionSet: (fullName, repoId) => {
+		destructionSet: (fullName, repoId, look) => {
 			const { owner, repo } = split(fullName);
-			return readDestructionSet(octokit(), owner, repo, repoId, { ...signal(), ...(opts.packages ? { packages: opts.packages } : {}) });
+			return readDestructionSet(octokit(), owner, repo, repoId, {
+				...signal(),
+				...(opts.packages ? { packages: opts.packages } : {}),
+				...(look ? { look } : {})
+			});
+		},
+		linkedNow: (fullName, repoId) => {
+			const { owner, repo } = split(fullName);
+			return readLinkedNow(octokit(), owner, repo, repoId, { ...signal(), ...(opts.packages ? { packages: opts.packages } : {}) });
 		},
 		readSnapshot: (fullName, repoId, opts) => {
 			const { owner, repo } = split(fullName);

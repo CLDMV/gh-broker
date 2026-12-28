@@ -107,13 +107,12 @@ export interface SessionRecord {
  */
 export type { DestructionSet, DestructionIdentities } from "../core/verbs/scrub/destruction.ts";
 import {
-	PACKAGE_TYPES,
+	isPackageType,
 	type DestructionSet,
 	type DestructionIdentities,
 	type LinkedPackage,
 	type LookedName,
-	type NameSource,
-	type PackageType
+	type NameSource
 } from "../core/verbs/scrub/destruction.ts";
 import { isLockReason, type LockReason } from "../core/verbs/scrub/lock-reason.ts";
 
@@ -618,7 +617,6 @@ const isNameSource = (v: unknown): v is NameSource => {
 	if (v.source === "repo" || v.source === "open") return true;
 	return (v.source === "file" || v.source === "run") && typeof v.file === "string" && isCount(v.line);
 };
-const isPackageType = (v: unknown): v is PackageType => PACKAGE_TYPES.some((type) => type === v);
 const isLookedName = (v: unknown): v is LookedName =>
 	isObject(v) &&
 	isPackageType(v.type) &&

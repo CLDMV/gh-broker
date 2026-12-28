@@ -35,6 +35,7 @@ import type {
 	SessionRecord
 } from "./types.ts";
 import { effectiveNow } from "./types.ts";
+import type { LinkedPackage } from "../core/verbs/scrub/destruction.ts";
 import { keysOf, secondOf } from "./narrow.ts";
 import { escapeText } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
@@ -476,24 +477,44 @@ export function unknownDestructionText(set: DestructionSet): string | null {
 	return `${set.unread?.[key] ?? "hit the walk cap"} — ${key} is unknown`;
 }
 
-/** Whether the linked packages grew, by id: a new package (also under an old name) or more versions where both
- * sides count them. A rename isn't growth. A set saved without the list at all is: nobody was told about it. A live
- * read without the list has a null count, which the counts judge. */
-export function linkedGrown(before: DestructionSet["linked"], after: DestructionSet["linked"]): boolean {
-	if (!after) return false;
-	if (!before) return true;
-	const known = new Map(before.packages.map((p) => [p.id, p]));
-	return after.packages.some((p) => {
-		const was = known.get(p.id);
-		if (!was) return true;
-		return was.versions !== undefined && p.versions !== undefined && p.versions > was.versions;
+/** A package that an approval doesn't cover, with the versions approved where it is in the approval. */
+export type NewPackage = LinkedPackage & { approved?: number };
+
+/** The packages of `now` that `approved` doesn't cover: a new id (also under an old name), or more versions where
+ * both sides count them. A rename isn't new. An approval without the list covers none; a read without it has a null
+ * count, which the counts judge. */
+export function newPackages(approved: DestructionSet["linked"], now: DestructionSet["linked"]): NewPackage[] {
+	const known = new Map((approved?.packages ?? []).map((p) => [p.id, p]));
+	return (now?.packages ?? []).flatMap((p): NewPackage[] => {
+		const before = known.get(p.id);
+		if (!before) return [p];
+		return before.versions !== undefined && p.versions !== undefined && p.versions > before.versions
+			? [{ ...p, approved: before.versions }]
+			: [];
 	});
 }
 
-export function destructionGrown(before: DestructionSet, after: DestructionSet): boolean {
+/** What a refusal for new packages says, naming each. */
+export const newPackagesText = (grown: readonly NewPackage[]): string =>
+	grown
+		.map((p) => {
+			const named = `${p.type} package ${packageList([p.name])}`;
+			return p.approved === undefined
+				? `${named} isn't in the approval`
+				: `${named} has ${p.versions} versions, the approval says ${p.approved}`;
+		})
+		.join("; ");
+
+export const destructionGrown = (before: DestructionSet, after: DestructionSet): boolean =>
+	otherGrown(before, after) || newPackages(before.linked, after.linked).length > 0;
+
+/** Whether anything but the linked packages grew. */
+export function otherGrown(before: DestructionSet, after: DestructionSet): boolean {
 	for (const key of DESTRUCTION_COUNTS) {
 		// Shown only: growth in these two never fails a consume or a draw.
 		if (key === "stars" || key === "watchers") continue;
+		// The listed packages are compared one by one, by newPackages.
+		if (key === "packages" && after.linked) continue;
 		const a = before[key];
 		const b = after[key];
 		if (a === null || b === null) {
@@ -508,7 +529,6 @@ export function destructionGrown(before: DestructionSet, after: DestructionSet):
 			if (a !== b) return true;
 		} else if (b > a) return true;
 	}
-	if (linkedGrown(before.linked, after.linked)) return true;
 	// Environment secret identities are `<environment>/<name>`, and a secret name never
 	// holds a "/". A recorded entry without one is a bare name from state saved by an older
 	// version: it cannot be compared with the live entries, so it never passes as unchanged

@@ -84,6 +84,18 @@ export interface LinkedPackages {
 /** Every package of one owner, with the id of the repo each is linked to, or why that is unknown. */
 export type OwnerPackages = { known: true; rows: Array<{ entry: LinkedPackage; repo: number | null }> } | { known: false; why: string };
 
+export const isPackageType = (value: unknown): value is PackageType => PACKAGE_TYPES.some((type) => type === value);
+
+/** The names to look up again for a chain: what its open recorded. A package of the lists becomes the broker's own name;
+ * a name of the agent's stays the agent's. */
+export function recordedNames(linked: LinkedPackages | undefined): LookName[] {
+	const listed = (linked?.packages ?? []).flatMap(({ type, name }): LookName[] =>
+		isPackageType(type) ? [{ type, name, from: { by: "broker", source: "open" } }] : []
+	);
+	const agents = (linked?.looked ?? []).flatMap(({ type, name, from }): LookName[] => (from.by === "agent" ? [{ type, name, from }] : []));
+	return [...listed, ...agents];
+}
+
 /** How one call of the tool reads packages; made anew for each call. */
 export interface PackageLook {
 	/** How many repos the call covers. */
@@ -107,8 +119,36 @@ export type PackagesReader = (repo: {
 	last?: boolean;
 }) => Promise<({ known: true; items: LinkedPackage[] } & Pick<LinkedPackages, "looked" | "gaps">) | { known: false; why: string }>;
 
-/** Why the packages are unknown where nothing reads them. */
-const NO_PACKAGES_READER = "got no packages reader";
+/** Who reads the packages of the repository just read, or why nothing can. */
+function packagesOwner(
+	data: { owner?: { type?: unknown; login?: unknown } | null },
+	owner: string,
+	packages: PackagesReader | undefined
+): { packages: PackagesReader; ownerType: "Organization" | "User" } | { why: string } {
+	if (packages === undefined) return { why: "got no packages reader" };
+	const ownerType = data.owner?.type;
+	if (ownerType !== "Organization" && ownerType !== "User") return { why: "got no owner type from the repository" };
+	// A moved repository is answered under its new owner: the old owner's lists would count 0.
+	const login = data.owner?.login;
+	if (typeof login === "string" && login.toLowerCase() !== owner.toLowerCase())
+		return { why: `found that the repository now belongs to another owner than ${owner}` };
+	return { packages, ownerType };
+}
+
+/** The packages linked to a repo from the lists alone, read anew; for the look right before a delete. */
+export async function readLinkedNow(
+	octokit: Octokit,
+	owner: string,
+	repo: string,
+	repoId: number,
+	opts: { signal?: AbortSignal; packages?: PackagesReader } = {}
+): Promise<{ known: true; linked: LinkedPackages } | { known: false; why: string }> {
+	const res = await req(octokit, "GET /repos/{owner}/{repo}", { owner, repo, ...withSignal(opts) });
+	const reader = packagesOwner(res.data, owner, opts.packages);
+	if ("why" in reader) return { known: false, why: reader.why };
+	const read = await reader.packages({ owner, ownerType: reader.ownerType, repoId, names: [], last: true });
+	return read.known ? { known: true, linked: { packages: read.items, looked: [] } } : read;
+}
 
 export interface DestructionSet {
 	forks: number | null;
@@ -397,18 +437,13 @@ export async function readDestructionSet(
 
 	// Packages have their own reader, with its own token and its own time limits. Without
 	// one they are unknown: no path from here gives a count of 0 that wasn't read.
-	const ownerType = d.owner?.type;
-	// A moved repository is answered under its new owner: the old owner's lists would count 0.
-	const login = d.owner?.login;
-	if (opts.packages === undefined) unread.packages = NO_PACKAGES_READER;
-	else if (ownerType !== "Organization" && ownerType !== "User") unread.packages = "got no owner type from the repository";
-	else if (typeof login === "string" && login.toLowerCase() !== owner.toLowerCase())
-		unread.packages = `found that the repository now belongs to another owner than ${owner}`;
+	const reader = packagesOwner(d, owner, opts.packages);
+	if ("why" in reader) unread.packages = reader.why;
 	else {
 		const own: LookName = { type: "container", name: repo.toLowerCase(), from: { by: "broker", source: "repo" } };
-		const read = await opts.packages({
+		const read = await reader.packages({
 			owner,
-			ownerType,
+			ownerType: reader.ownerType,
 			repoId,
 			names: [own, ...(opts.look?.names ?? [])],
 			...(opts.look ? { lists: opts.look.lists } : {})
