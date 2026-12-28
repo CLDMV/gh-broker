@@ -14,7 +14,7 @@
 
 /** The file a scrub's word list is in (#536). */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -22,7 +22,6 @@ import { OtpGate } from "../src/otp/gate.ts";
 import { base32Encode } from "../src/otp/totp.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
 import { createScrub } from "../src/scrub/setup.ts";
-import { withLock } from "../src/lock.ts";
 import { hashToken } from "../src/scrub/reservations.ts";
 import { ScrubStore } from "../src/scrub/store.ts";
 import { chainFixture, iso, T0 } from "./scrub-batch-harness.mjs";
@@ -107,6 +106,7 @@ describe("a saved list (#536)", () => {
 		const t = setup();
 		t.send(LIST);
 		const before = t.chain().words;
+		expect(before).toBeDefined();
 		t.send([...LIST].reverse());
 		expect(t.chain().words).toEqual(before);
 	});
@@ -254,7 +254,7 @@ describe("which delete is the chain's own (#536)", () => {
 
 	it.each([false, true])("a delete taken over isn't: another list voids what waits (approved: %s)", (approved) => {
 		const t = waiting(TAKEN_OVER, false, approved);
-		t.send(["other-name"]);
+		expect(() => t.send(["other-name"])).not.toThrow();
 		expect(t.state().reservation).toBeNull();
 		expect(t.chain().words).toMatchObject({ count: 1, approved: null });
 		expect(t.chain().words.proposed).toBeUndefined();
@@ -298,6 +298,7 @@ describe("the list in force (#536)", () => {
 		const t = sent();
 		t.approve();
 		const approved = t.chain().words.id;
+		expect(approved).toBeDefined();
 		expect(inForce(t)).toBe(approved);
 		t.change(DELETE_SENT);
 		t.send([...LIST, "other-name"]);
@@ -363,10 +364,11 @@ describe("an approved list and its proposal (#536)", () => {
 		expect(new ScrubStore(t.path, () => T0).read().ok).toBe(false);
 	});
 
-	it("a chain that is gone from the state takes no list", () => {
+	it.each(["with its scrub", "from its scrub"])("a chain that is gone %s takes no list", (how) => {
 		const t = setup();
 		const chain = t.chain();
-		t.store.write({ ...t.state(), scrubs: {} });
+		const { scrubs } = t.state();
+		t.store.write({ ...t.state(), scrubs: how === "with its scrub" ? {} : { "scrub-1": { ...scrubs["scrub-1"], chains: [] } } });
 		expect(() => words.takeWords(t.store, t.state(), "scrub-1", chain, { words: LIST }, { now: T0, cooldownUntilMs: T0 })).toThrow(
 			/not on record/
 		);
@@ -421,8 +423,11 @@ describe("the clean-up of lists (#536)", () => {
 		t.send(LIST);
 		writeFileSync(join(t.folder, UNNAMED), "x");
 		vi.spyOn(console, "error").mockImplementation(() => {});
-		withLock(t.path, 0, () => t.store.dropUnusedWords?.());
+		// Held by a process that runs; a lock with this one's own number would count as left behind.
+		symlinkSync("1:other", `${t.path}.lock`);
+		t.store.dropUnusedWords?.();
 		expect(t.files()).toContain(UNNAMED);
+		rmSync(`${t.path}.lock`);
 		t.store.dropUnusedWords?.();
 		expect(t.files()).toHaveLength(words ? 1 : 0);
 	});
