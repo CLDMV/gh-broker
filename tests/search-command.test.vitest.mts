@@ -256,15 +256,15 @@ describe("a search that ends early", () => {
 		expect(existsSync(join(root, "git.log"))).toBe(false);
 	});
 
-	it.each([
-		["a broker without the action", "this scrub action is not one of this broker's scrub actions", "no search_words yet"],
-		["a refusal", "the scrub token is wrong", "the scrub token is wrong\nNothing was sent."]
-	])("says so for %s", async (_what, refused, said) => {
-		refusal = { search_words: refused };
-		const { code, text } = await run();
-		expect(code, text).toBe(1);
-		expect(text).toContain(said);
-	});
+	it.each([["a refusal", "the scrub token is wrong", "the scrub token is wrong\nNothing was sent."]])(
+		"says so for %s",
+		async (_what, refused, said) => {
+			refusal = { search_words: refused };
+			const { code, text } = await run();
+			expect(code, text).toBe(1);
+			expect(text).toContain(said);
+		}
+	);
 
 	it("doesn't quote an answer it can't read", async () => {
 		words = { words: [WORD] };

@@ -9,6 +9,8 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { Octokit } from "@octokit/core";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
@@ -16,7 +18,7 @@ import { runCli } from "../src/cli/cli.ts";
 import { refsOf, type Ref } from "../src/core/verbs/scrub/refs.ts";
 import { Router } from "../src/router.ts";
 import { digestOf } from "../src/scrub/approval.ts";
-import { rulesDigest } from "../src/scrub/git-search.ts";
+import { refsDigest, rulesDigest, searchClone } from "../src/scrub/git-search.ts";
 import { scrubGithub } from "../src/scrub/github.ts";
 import type { ScrubStore } from "../src/scrub/store.ts";
 import { listPrint, readList, takeWords } from "../src/scrub/words-store.ts";
@@ -59,6 +61,19 @@ const ending = (running: Promise<unknown>): Promise<any> =>
 		(value) => value,
 		(err: unknown) => (err as Error).message
 	);
+
+const git = (cwd: string, ...args: string[]): string =>
+	execFileSync("git", ["-c", "user.name=Some One", "-c", "user.email=a@example.com", ...args], {
+		cwd,
+		env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" }
+	}).toString();
+
+/** Marks the chain's own delete as not sent, so that another list takes the approved one's place. */
+function unsend(t: { readState: () => any; record: () => any; store: ScrubStore }): void {
+	const state = t.readState();
+	const chains = [{ ...t.record(), delete: { attempted: null, confirmed: null } }];
+	t.store.write({ ...state, scrubs: { "scrub-1": { ...state.scrubs["scrub-1"], chains } } });
+}
 
 /** Puts a list on the chain and approves it, as the approval will. */
 async function approve(store: ScrubStore, record: () => any, words: string[]): Promise<void> {
@@ -159,10 +174,12 @@ describe("search_words", () => {
 	});
 
 	it.each([
-		["words", [WORD]],
-		["an empty list", [] as string[]]
-	])("refuses a list that isn't approved: %s", async (_name, words) => {
+		["words", [WORD], false],
+		["an empty list", [] as string[], false],
+		["words, before the chain's own delete", [WORD], true]
+	])("refuses a list that isn't approved: %s", async (_name, words, unsent) => {
 		const t = await setup({}, words);
+		if (unsent) unsend(t);
 		const state = t.readState();
 		const held = { ...t.record().words, approved: null, print: null };
 		t.store.write({ ...state, scrubs: { "scrub-1": { ...state.scrubs["scrub-1"]!, chains: [{ ...t.record(), words: held }] } } });
@@ -234,7 +251,7 @@ describe("search_report", () => {
 		["found[0].words", { places: 1, found: [{ ...found, words: 0 }] }],
 		["found[0].words", { places: 1, found: [{ ...found, words: 3 }] }],
 		["wiki", { wiki: "none" }],
-		["wiki", { wiki: { counted: 1 } }],
+		["wiki.counted", { wiki: { counted: 1 } }],
 		[
 			"wiki.refs",
 			{
@@ -282,13 +299,12 @@ describe("search_report", () => {
 		expect(t.record().words.report).toBeUndefined();
 	});
 
-	const UNLISTED =
-		"GitHub's list of refs isn't complete (or didn't come in time), so nobody can say that nothing changed. Nothing was saved.";
+	const UNLISTED = /^GitHub's list of refs couldn't be read \(.+\), so nobody can say that nothing changed\. Nothing was saved\.$/;
 
 	it("refuses when the refs can't be read", async () => {
 		const t = await setup();
 		t.gh.allRefs.mockRejectedValue(new Error("the list was cut"));
-		expect(await t.send()).toBe(UNLISTED);
+		expect(await t.send()).toMatch(UNLISTED);
 	});
 
 	it("refuses when the refs don't come in ten seconds", async () => {
@@ -297,7 +313,7 @@ describe("search_report", () => {
 		t.gh.allRefs.mockImplementation(() => new Promise<Ref[]>(() => {}));
 		const running = t.send();
 		await vi.advanceTimersByTimeAsync(10_000);
-		expect(await running).toBe(UNLISTED);
+		expect(await running).toMatch(UNLISTED);
 	});
 
 	const wikiPart = (refs: readonly Ref[]) => ({
@@ -312,19 +328,24 @@ describe("search_report", () => {
 	const REFUSED = "the wiki is not as the report has it: run gh-broker search again. Nothing was saved.";
 	const ON = { private: true, hasWiki: true };
 	const OFF = { private: true, hasWiki: false };
+	const PUBLIC = { private: false, hasWiki: false };
 	it.each([
-		["searched", "same", ON, "same", " and 0 in the wiki", ""],
-		["searched", "other", ON, REFUSED, "", ""],
-		["searched", "absent", ON, REFUSED, "", ""],
-		["searched", "unread", ON, "unread", "", " The wiki couldn't be read by the broker, so it counts as unread."],
-		["null", "absent", ON, null, "", ""],
-		["null", "absent", OFF, "unsure", "", ""],
-		["null", "absent", { private: false, hasWiki: false }, null, "", ""],
-		["null", "same", ON, REFUSED, "", ""],
-		["null", "unread", ON, "unread", "", " The wiki couldn't be read by the broker, so it counts as unread."],
-		["unsure", "same", OFF, "unsure", "", ""],
-		["unread", "same", ON, "unread", "", ""]
-	] as const)("a wiki reported %s, shown %s (%o)", async (said, seen, repo, verdict, half, note) => {
+		["searched", "same", ON, "same", ", in the wiki: 0"],
+		["searched", "other", ON, REFUSED, ""],
+		["searched", "absent", ON, REFUSED, ""],
+		["searched", "unread", ON, "unread", ", in the wiki: 0"],
+		["null", "absent", ON, null, ""],
+		["null", "absent", OFF, "unsure", ""],
+		["null", "absent", PUBLIC, null, ""],
+		["null", "same", ON, REFUSED, ""],
+		["null", "unread", ON, "unread", ""],
+		["unsure", "absent", OFF, "unsure", ""],
+		["unsure", "absent", PUBLIC, null, ""],
+		["unsure", "same", OFF, "unread", ""],
+		["unsure", "unread", OFF, "unread", ""],
+		["unread", "same", ON, "unread", ""],
+		["unread", "absent", ON, "unread", ""]
+	] as const)("a wiki reported %s, shown %s (%o)", async (said, seen, repo, verdict, half) => {
 		const t = await setup();
 		t.gh.identity.mockResolvedValue({ id: 42, fullName: NAME, ...repo });
 		t.gh.wikiRefs.mockResolvedValue(SEEN[seen]);
@@ -335,9 +356,10 @@ describe("search_report", () => {
 			expect(t.record().words.report).toBeUndefined();
 			return;
 		}
-		expect(got).toBe(`The report is saved: 0 places in the repo${half}. The refs are those GitHub has now.${note}`);
+		const note = verdict === "unread" ? " The wiki counts as unread." : "";
+		expect(got).toBe(`The report is saved. Places in the repo: 0${half}. The refs are those GitHub has now.${note}`);
 		expect(t.saved()).toMatchObject({ wiki: verdict, hasWiki: repo.hasWiki });
-		expect(t.gh.wikiRefs).toHaveBeenCalledTimes(said === "unsure" || said === "unread" ? 0 : 1);
+		expect(t.gh.wikiRefs).toHaveBeenCalledTimes(1);
 	});
 
 	it("keeps the earlier report of the same state when it named more places", async () => {
@@ -345,7 +367,7 @@ describe("search_report", () => {
 		await t.send(t.report(t.places(3)));
 		const first = t.record().words.report?.id;
 		expect(await t.send(t.report(t.places(1)))).toBe(
-			"The report is saved: 1 places in the repo. The refs are those GitHub has now. An earlier report of the same state named 3 places, so that one counts."
+			"This report wasn't saved: an earlier one of the same state counts. Places it named: 3."
 		);
 		expect(t.record().words.report).toMatchObject({ id: first, places: 3, later: 1 });
 		expect(t.saved().report.places).toBe(3);
@@ -364,11 +386,57 @@ describe("search_report", () => {
 		expect(t.saved().report.places).toBe(after);
 	});
 
-	it("counts the wiki's places too", async () => {
+	it.each(["the report", "the broker"])("keeps the report when %s has not read the wiki", async (who) => {
 		const t = await setup();
 		t.gh.wikiRefs.mockResolvedValue({ refs: WIKI });
-		await t.send(t.report({ ...t.places(1), wiki: { ...wikiPart(WIKI), places: 2 } }));
-		expect(t.record().words.report?.places).toBe(3);
+		await t.send(t.report({ ...t.places(3), wiki: { ...wikiPart(WIKI), places: 2 } }));
+		const first = t.record().words.report?.id;
+		if (who === "the broker") t.gh.wikiRefs.mockResolvedValue("unread");
+		const got = await t.send(t.report({ wiki: who === "the report" ? "unread" : wikiPart(WIKI) }));
+		expect(got).toMatch(/^This report wasn't saved/);
+		expect(t.record().words.report).toMatchObject({ id: first, places: 5, later: 0 });
+	});
+
+	it("keeps a report with the wiki unread over a smaller one that read it", async () => {
+		const t = await setup();
+		t.gh.wikiRefs.mockResolvedValue({ refs: WIKI });
+		await t.send(t.report({ ...t.places(3), wiki: "unread" }));
+		await t.send(t.report({ ...t.places(1), wiki: wikiPart(WIKI) }));
+		expect(t.record().words.report).toMatchObject({ places: 3, later: 1 });
+		expect(t.record().words.report.wiki).toBeUndefined();
+	});
+
+	it("refuses when the list is replaced while the refs are read", async () => {
+		const t = await setup();
+		t.gh.allRefs.mockImplementation(async () => {
+			unsend(t);
+			await approve(t.store, t.record, [WORD]);
+			return REFS;
+		});
+		expect(await t.send()).toMatch(/another word list/);
+		expect(t.record().words.report).toBeUndefined();
+		const dir = join(t.dir, "words");
+		for (const file of readdirSync(dir)) expect(JSON.parse(readFileSync(join(dir, file), "utf8"))).toHaveProperty("words");
+	});
+
+	it("refuses a second report while one runs", async () => {
+		const t = await setup();
+		let release!: (refs: Ref[]) => void;
+		t.gh.allRefs.mockImplementationOnce(() => new Promise<Ref[]>((resolve) => (release = resolve)));
+		const first = t.send();
+		await vi.waitFor(() => expect(t.gh.allRefs).toHaveBeenCalled());
+		expect(await t.send()).toMatch(/already in flight/);
+		release(REFS);
+		expect(await first).toMatch(/^The report is saved/);
+	});
+
+	it("takes a report for the approved list while a proposal waits, and keeps the proposal", async () => {
+		const t = await setup();
+		const words = [WORD, OTHER, "qzhost-gamma"];
+		const read = (): any => t.store.read();
+		await t.store.run(() => void takeWords(t.store, read().state, "scrub-1", t.record(), { words }, { now: T0, cooldownUntilMs: T0 }));
+		expect(await t.send()).toMatch(/^The report is saved/);
+		expect(t.record().words).toMatchObject({ proposed: { count: 3 }, report: { places: 0 } });
 	});
 
 	it.each(["refs", "wiki"])("replaces the report when the %s changed", async (changed) => {
@@ -417,10 +485,7 @@ describe("search_report", () => {
 		await t.send();
 		const held = t.record().words.report?.id;
 		expect(held).toMatch(/^[0-9a-f]{32}$/);
-		// Another list takes the old one's place only while the chain's own delete isn't sent.
-		const state = t.readState();
-		const unsent = { ...t.record(), delete: { attempted: null, confirmed: null } };
-		t.store.write({ ...state, scrubs: { "scrub-1": { ...state.scrubs["scrub-1"]!, chains: [unsent] } } });
+		unsend(t);
 		await approve(t.store, t.record, [WORD, OTHER, "qzhost-gamma"]);
 		expect(t.record().words.report).toBeUndefined();
 		expect(readdirSync(join(t.dir, "words")).filter((file) => file.includes(held))).toEqual([]);
@@ -461,7 +526,7 @@ function wikiFetch(answer: (init: RequestInit) => Response | Promise<Response>) 
 	return asked;
 }
 const TYPE = "application/x-git-upload-pack-advertisement";
-const packet = (text: string): string => (text.length + 4).toString(16).padStart(4, "0") + text;
+const packet = (text: string): string => (Buffer.byteLength(text) + 4).toString(16).padStart(4, "0") + text;
 const advertisement = (...refs: string[]): string =>
 	`${packet("# service=git-upload-pack\n")}0000${refs.map((ref) => packet(`${ref}\n`)).join("")}0000`;
 const answered = (body: string, status = 200, type = TYPE): Response => new Response(body, { status, headers: { "content-type": type } });
@@ -475,14 +540,15 @@ async function wikiRefs(limits: { limit?: number; bytes?: number } = {}): Promis
 }
 
 describe("the wiki's refs", () => {
-	const GOOD = advertisement(`${SHA} HEAD\0multi_ack agent=git/2`, `${SHA} refs/heads/master`);
+	const GOOD = advertisement(`${SHA} HEAD\0multi_ack agent=git/2`, `${SHA} refs/heads/master`, `${SHA} refs/heads/a\u00a0b`);
 
 	it("asks github.com over HTTPS, follows no redirect and reads every ref", async () => {
 		const asked = wikiFetch(() => answered(GOOD));
 		expect(await wikiRefs()).toEqual({
 			refs: [
 				{ ref: "HEAD", sha: SHA },
-				{ ref: "refs/heads/master", sha: SHA }
+				{ ref: "refs/heads/master", sha: SHA },
+				{ ref: "refs/heads/a\u00a0b", sha: SHA }
 			]
 		});
 		const [url, init] = asked.mock.calls[0]!;
@@ -514,8 +580,8 @@ describe("the wiki's refs", () => {
 
 	it("reads a body over the limit as unread", async () => {
 		wikiFetch(() => answered(GOOD));
-		expect(await wikiRefs({ bytes: GOOD.length - 1 })).toBe("unread");
-		expect(await wikiRefs({ bytes: GOOD.length })).toMatchObject({ refs: expect.any(Array) });
+		expect(await wikiRefs({ bytes: Buffer.byteLength(GOOD) - 1 })).toBe("unread");
+		expect(await wikiRefs({ bytes: Buffer.byteLength(GOOD) })).toMatchObject({ refs: expect.any(Array) });
 	});
 
 	it("gives up at its time limit", async () => {
@@ -529,24 +595,76 @@ describe("the wiki's refs", () => {
 	});
 });
 
-describe("the repo's refs", () => {
-	it("are GitHub's own list, every ref with its object", async () => {
-		const rows = [{ ref: "refs/heads/main", object: { sha: SHA } }];
-		const fetch = async (): Promise<Response> => new Response(JSON.stringify(rows), { headers: { "content-type": "application/json" } });
-		const gh: any = scrubGithub(() => new Octokit({ request: { fetch } }), "example-org/holding");
-		expect(typeof gh.allRefs).toBe("function");
-		expect(await gh.allRefs(NAME)).toEqual(REFS);
+describe("a wiki's answer that doesn't end", () => {
+	it.each([
+		["comes a byte a second", { limit: 500 }, "0", 1000],
+		["has no end", { bytes: 65_536 }, "0".repeat(8192), 5]
+	])("is given up when it %s, and the connection is closed", async (_name, limits, chunk, every) => {
+		let closed!: () => void;
+		const gone = new Promise<void>((resolve) => (closed = resolve));
+		const server = createServer((_request, response) => {
+			response.writeHead(200, { "content-type": TYPE }).flushHeaders();
+			const timer = setInterval(() => response.write(chunk), every);
+			response.on("close", () => (clearInterval(timer), closed()));
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const real = globalThis.fetch;
+		const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+		vi.stubGlobal("fetch", (_url: string, init: RequestInit) => real(url, init));
+		expect(await wikiRefs(limits)).toBe("unread");
+		await Promise.race([gone, new Promise((_, reject) => setTimeout(reject, 1000, new Error("still open")))]);
+		server.close();
+	});
+});
+
+/** The repo's refs as the daemon reads them, GitHub answering with these rows. */
+async function allRefs(rows: unknown[]): Promise<Ref[]> {
+	const fetch = async (): Promise<Response> => new Response(JSON.stringify(rows), { headers: { "content-type": "application/json" } });
+	const gh: any = scrubGithub(() => new Octokit({ request: { fetch } }), "example-org/holding");
+	expect(typeof gh.allRefs).toBe("function");
+	return gh.allRefs(NAME);
+}
+
+describe("one digest for a clone, the API's rows and git's advertisement", () => {
+	/** `bare` cloned as the command clones, and read both ways the broker reads. */
+	async function readThrice(bare: string) {
+		const dir = join(folder(), "clone");
+		git(tmpdir(), "clone", "--mirror", "--quiet", "--template=", "--", bare, dir);
+		const clone = await searchClone({ dir, list: { id: "x", words: [WORD] } });
+		const listed = git(bare, "for-each-ref", "--format=%(objectname) %(refname)").split("\n").filter(Boolean);
+		const rows = listed.map((line) => ({ ref: line.split(" ")[1], object: { sha: line.split(" ")[0] } }));
+		const said = git(bare, "upload-pack", "--advertise-refs", bare);
+		wikiFetch(() => answered(`${packet("# service=git-upload-pack\n")}0000${said}`));
+		const wiki: any = await wikiRefs();
+		return { clone: clone.refs, api: refsDigest(await allRefs(rows)), wiki: refsDigest(wiki.refs), said };
+	}
+
+	it("with an annotated tag, pull request refs and HEAD", async () => {
+		const work = folder();
+		git(work, "init", "-q", "-b", "main");
+		git(work, "commit", "-q", "--allow-empty", "-m", "start");
+		git(work, "tag", "-a", "v1", "-m", "one");
+		for (const ref of ["refs/pull/1/head", "refs/pull/1/merge"]) git(work, "update-ref", ref, "HEAD");
+		const bare = join(folder(), "bare.git");
+		git(work, "clone", "-q", "--mirror", work, bare);
+		const got = await readThrice(bare);
+		expect(got.said).toMatch(/ HEAD[\s\S]*refs\/tags\/v1\^\{\}/);
+		expect([got.api, got.wiki]).toEqual([got.clone, got.clone]);
+	});
+
+	it("with an empty wiki", async () => {
+		const bare = folder();
+		git(bare, "init", "-q", "--bare", "-b", "main");
+		const got = await readThrice(bare);
+		expect(got.said).toContain("capabilities^{}");
+		expect([got.api, got.wiki]).toEqual([got.clone, got.clone]);
+		expect(got.clone).toBe(refsHash([]));
 	});
 });
 
 describe("the command against the service, over the daemon's socket", () => {
 	it("searches and reports on a connection of its own", async () => {
 		const root = folder();
-		const git = (cwd: string, ...args: string[]): string =>
-			execFileSync("git", ["-c", "user.name=Some One", "-c", "user.email=a@example.com", ...args], {
-				cwd,
-				env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" }
-			}).toString();
 		const remote = (name: string, file: string): Ref[] => {
 			const work = join(root, "work", name);
 			mkdirSync(work, { recursive: true });
@@ -629,7 +747,7 @@ describe("the command against the service, over the daemon's socket", () => {
 		const text = [...out, ...err].join("\n");
 		vi.restoreAllMocks();
 		expect(code, text).toBe(0);
-		expect(text).toContain("The report is saved: 1 places in the repo and 1 in the wiki. The refs are those GitHub has now.");
+		expect(out.at(-1)).toBe("The report is saved. Places in the repo: 1, in the wiki: 1. The refs are those GitHub has now.");
 		expect(record().words.report).toMatchObject({ places: 2 });
 		const rows = written.filter((line) => line.includes('"search_words"'));
 		expect(rows).toHaveLength(1);
