@@ -140,7 +140,9 @@ describe("a transfer back that failed", () => {
 		t.transferNode.mockRejectedValueOnce(new Error("no answer"));
 		await expect(t.abort()).resolves.toMatchObject({ returned: 1, phase: "aborted" });
 		expect(t.issueNodeById).toHaveBeenCalledWith("node-1");
-		expect(t.issueNodeById.mock.invocationCallOrder[0]!).toBeLessThan(t.transferNode.mock.invocationCallOrder[1]!);
+		// Two reads between the requests: the look at where it is, then the read of its lock.
+		const [first, second] = t.transferNode.mock.invocationCallOrder;
+		expect(t.issueNodeById.mock.invocationCallOrder.filter((at) => at > first! && at < second!)).toHaveLength(2);
 		expect(t.transferNode).toHaveBeenCalledTimes(2);
 		expect(t.stored()).toMatchObject({ movedOut: { "node-1": { resolution: "returned" } } });
 		expect((t.stored() as { retry?: string[] }).retry ?? []).toEqual([]);
