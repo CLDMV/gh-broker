@@ -41,7 +41,10 @@ export async function readRefs(at: { owner: string; repo: string }, reads: Reads
 	try {
 		// GitHub sends them all at once, without a Link header.
 		const spec = { id: (row: Record<string, unknown>) => row.ref, linkOnly: true };
-		rows = (await reads.list("GET /repos/{owner}/{repo}/git/matching-refs/{ref}", { ...at, ref: "" }, spec)).rows;
+		// GitHub answers every ref only with the slash at the end (404 without it), and octokit drops a slash an address
+		// ends with. The empty `ref` as a query keeps it.
+		const every = { ...at, ref: "", url: "/repos/{owner}/{repo}/git/matching-refs/{?ref}" };
+		rows = (await reads.list("GET /repos/{owner}/{repo}/git/matching-refs/{ref}", every, spec)).rows;
 	} catch (err) {
 		if (errStatus(err) === 409 && errMessage(err).startsWith("Git Repository is empty")) return [];
 		throw err;
