@@ -47,7 +47,7 @@ export { appendManualLine };
 import { scrubStatePath } from "../scrub/paths.ts";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { chainOver, closeOpenSessions, endChain, endGrants, issuesInHolding } from "../scrub/reservations.ts";
+import { chainOver, closeOpenSessions, endChain, endGrants, issuesInHolding, strandedChain } from "../scrub/reservations.ts";
 import { phaseStep, type ArchiveIdentity } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
@@ -476,21 +476,26 @@ function showSnapshot(rest: string[], config: ConfigLayer, d: ScrubDeps): number
 		.flatMap((s) => s.chains)
 		.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase());
 	const live = matches.filter((c) => c.phase !== "finished" && c.phase !== "aborted");
-	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
+	// With no unfinished chain, the retired ones that left something behind: their settings are restored by hand.
+	const found = live.length > 0 ? live : matches.filter(strandedChain);
+	if (found.length === 0)
+		throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
 	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
-	const chain = live[0]!;
-	if (!chain.snapshot) throw new Error(`the chain at ${chainName} has no snapshot yet — settings_snapshot runs first`);
-	const text = JSON.stringify(
-		{
-			takenAt: chain.snapshot.takenAt,
-			kinds: chain.snapshot.kinds,
-			issueState: chain.snapshot.issueState,
-			orgSecretAccess: chain.snapshot.orgSecretAccess
-		},
-		null,
-		2
-	);
-	for (const line of text.split("\n")) d.log(line);
+	for (const chain of found) {
+		if (!chain.snapshot) throw new Error(`the chain at ${chainName} has no snapshot yet — settings_snapshot runs first`);
+		if (found.length > 1) d.log(`# retired ${chain.abortedAt}, old repo id ${chain.oldId}`);
+		const text = JSON.stringify(
+			{
+				takenAt: chain.snapshot.takenAt,
+				kinds: chain.snapshot.kinds,
+				issueState: chain.snapshot.issueState,
+				orgSecretAccess: chain.snapshot.orgSecretAccess
+			},
+			null,
+			2
+		);
+		for (const line of text.split("\n")) d.log(line);
+	}
 	return 0;
 }
 
@@ -510,13 +515,13 @@ export async function lockClearCommand(rest: string[], config: ConfigLayer, d: S
 	const reading = d.readStore(path);
 	if (reading.status === "corrupt" || reading.status === "gone") throw unreadable(path, reading);
 	const scrub = reading.status === "ok" ? reading.state.scrubs[scrubId] : undefined;
-	// A first, records-shaped gate: an in-holding record IS an issue sitting in holding
-	// (`returned` ones went back to the old repo — they are not here any more).
-	const holding = (scrub?.chains ?? []).flatMap((c) =>
-		Object.entries(c.movedOut)
-			.filter(([, m]) => m.resolution === "in-holding")
-			.map(([nodeId, m]) => `${c.oldName} #${m.originalNumber} (${nodeId})`)
-	);
+	// A first, records-shaped gate, over the unfinished chains: a record of theirs IS an issue in holding.
+	// An ended chain's records are passed over, and the live count below decides for them.
+	const records = (ended: boolean): string[] =>
+		(scrub?.chains ?? [])
+			.filter((c) => chainOver(c) === ended)
+			.flatMap((c) => issuesInHolding(c).map(([nodeId, m]) => `${c.oldName} #${m.originalNumber} (${nodeId})`));
+	const holding = records(false);
 	if (holding.length > 0)
 		throw new Error(
 			`the store still records in-holding issue(s) of this scrub's (${holding.join(", ")}) — lock-clear is refused while holding has issues`
@@ -539,17 +544,20 @@ export async function lockClearCommand(rest: string[], config: ConfigLayer, d: S
 		const on = marker ? ` (the marker on holding is of scrub ${marker.content.scrubId})` : "";
 		throw new Error((scrub ? `scrub ${scrubId} holds no lock on holding` : `no scrub "${scrubId}" in the scrub store`) + on);
 	}
-	if (scrub?.holdingLock && reading.status === "ok") {
+	const passed = records(true).map((r) => `passed over the record of an ended chain, as holding has no issue: ${r}`);
+	if (scrub && reading.status === "ok" && (scrub.holdingLock || passed.length > 0)) {
 		const lock = scrub.holdingLock;
+		const cleared = lock ? [`scrub ${scrubId}: the abandoned holding lock (acquired ${lock.acquiredAt}) was cleared by root`] : [];
 		saveWithLine(
 			d,
 			config,
 			path,
 			{ ...reading.state, scrubs: { ...reading.state.scrubs, [scrubId]: { ...scrub, holdingLock: null } } },
 			seen,
-			`scrub ${scrubId}: the abandoned holding lock (acquired ${lock.acquiredAt}) was cleared by root`
+			[...cleared, ...passed.map((p) => `scrub ${scrubId}: lock-clear ${p}`)]
 		);
-		d.log(`cleared the holding lock of scrub ${scrubId} in the state.`);
+		for (const p of passed) d.log(p);
+		if (lock) d.log(`cleared the holding lock of scrub ${scrubId} in the state.`);
 	}
 	if (!marker) return 0;
 	if (!markerIs) {
@@ -585,33 +593,45 @@ export async function lockClearCommand(rest: string[], config: ConfigLayer, d: S
 	return 0;
 }
 
-/** Where a transfer back of `original` that landed elsewhere put it: its standing `shift` halt says. */
-function landedBack(chain: ChainRecord, original: number): number | undefined {
-	return haltsOf(chain).find((h) => h.kind === "shift" && h.intent === "transfer-back" && h.originalNumber === original)?.landed;
+type Standing = "unsettled" | "rebuilt" | "back" | "maybe-back" | "copied" | "maybe-copied" | "held";
+
+/** Where a transfer back or a rebuild of `original` that landed elsewhere put it: its standing `shift` halt says. */
+function landedOn(chain: ChainRecord, intent: "transfer-back" | "rebuild", original: number): number | undefined {
+	return haltsOf(chain).find((h) => h.kind === "shift" && h.intent === intent && h.originalNumber === original)?.landed;
+}
+
+/** Where one of `issuesInHolding`'s issues stands, by its record, the standing `shift` halts and the claim, and the
+ * number it landed on or was rebuilt as, where known. */
+function standing(chain: ChainRecord, key: string, m: ChainRecord["movedOut"][string]): { as: Standing; number?: number } {
+	const claimed = (intent: string): boolean => chain.claim?.intent === intent && chain.claim.number - chain.offset === m.originalNumber;
+	const landed = landedOn(chain, "transfer-back", m.originalNumber);
+	const copy = landedOn(chain, "rebuild", m.originalNumber);
+	if (key.startsWith("pending:")) return { as: "unsettled" };
+	if (m.resolution === "rebuilt-pending") return { as: "rebuilt", number: copy ?? m.landedNumber };
+	if (landed !== undefined) return { as: "back", number: landed };
+	if (claimed("transfer-back")) return { as: "maybe-back" };
+	if (copy !== undefined) return { as: "copied", number: copy };
+	return { as: claimed("rebuild") ? "maybe-copied" : "held" };
 }
 
 /** What retiring `chain` leaves undone, one line each: the issues by where they are, then the settings and the access to
  * organization secrets and variables. */
 function leftBehind(chain: ChainRecord): string[] {
 	const name = chain.oldName;
-	const claimed = (intent: string, original: number): boolean =>
-		chain.claim?.intent === intent && chain.claim.number - chain.offset === original;
+	const where: Record<Standing, string> = {
+		unsettled: `Sent to the holding repo with no recorded outcome, so there or still in ${name}`,
+		rebuilt: `Rebuilt in ${name}, with the original still in the holding repo`,
+		back: `Already back in ${name}, on another number`,
+		"maybe-back": "In the holding repo or already in the recreated repo, as a transfer back got no answer",
+		copied: `In the holding repo, with a rebuilt copy in ${name} on another number`,
+		"maybe-copied": "In the holding repo, and a rebuilt copy may exist, as a rebuild got no answer",
+		held: "Recorded as in the holding repo, and nothing will move them back"
+	};
 	const places = new Map<string, string[]>();
 	for (const [key, m] of issuesInHolding(chain).sort(([, x], [, y]) => x.originalNumber - y.originalNumber)) {
-		const landed = landedBack(chain, m.originalNumber);
-		const where = key.startsWith("pending:")
-			? `Sent to the holding repo with no recorded outcome, so there or still in ${name}`
-			: m.resolution === "rebuilt-pending"
-				? `Rebuilt in ${name}, with the original still in the holding repo`
-				: landed !== undefined
-					? `Already back in ${name}, on another number`
-					: claimed("transfer-back", m.originalNumber)
-						? "In the holding repo or already in the recreated repo, as a transfer back got no answer"
-						: claimed("rebuild", m.originalNumber)
-							? "In the holding repo, and a rebuilt copy may exist, as a rebuild got no answer"
-							: "Recorded as in the holding repo, and nothing will move them back";
-		const issue = `#${m.originalNumber}${landed === undefined ? "" : ` (landed on #${landed})`}`;
-		places.set(where, [...(places.get(where) ?? []), issue]);
+		const { as, number } = standing(chain, key, m);
+		const more = number === undefined ? "" : as === "back" ? ` (landed on #${number})` : ` (rebuilt as #${number})`;
+		places.set(where[as], [...(places.get(where[as]) ?? []), `#${m.originalNumber}${more}`]);
 	}
 	const lines = [...places].map(([where, issues]) => `${where} (${issues.length}): ${issues.join(" ")}`);
 	if (chain.delete.attempted === null) return lines;
@@ -623,6 +643,56 @@ function leftBehind(chain: ChainRecord): string[] {
 	const access = unsettledAccess(chain);
 	if (access.length > 0) lines.push(`Access to organization secrets and variables not restored or waived: ${access.join(", ")}.`);
 	return lines;
+}
+
+/** The steps root does by hand after a stranding. */
+function handSteps(chain: ChainRecord, scrubId: string, holding: string | undefined): string[] {
+	const name = chain.oldName;
+	const left = issuesInHolding(chain)
+		.sort(([, x], [, y]) => x.originalNumber - y.originalNumber)
+		.map(([key, m]) => ({ original: m.originalNumber, ...standing(chain, key, m) }));
+	const of = (...states: Standing[]) => left.filter((i) => states.includes(i.as));
+	// To move: not one that is back already, and never an original that has a copy, or may have one.
+	const numbers = of("unsettled", "maybe-back", "held").map((i) => i.original);
+	const copied = of("rebuilt", "copied").map((i) => `#${i.original}${i.number === undefined ? "" : ` (as #${i.number})`}`);
+	const unsure = of("maybe-copied").map((i) => `#${i.original}`);
+	const steps: Array<[string, ...string[]]> = [];
+	const deleted = chain.delete.attempted !== null;
+	const missing = `If https://github.com/${name} shows "not found"`;
+	if (deleted && chain.newId === null) {
+		const sure = chain.delete.confirmed !== null && chain.create.attempted === null;
+		steps.push([
+			`${sure ? "Create" : `${missing}, create`} https://github.com/${name} again, as a PRIVATE repo. GitHub doesn't transfer issues from a private repo to a public one.`
+		]);
+	} else if (numbers.length + copied.length + unsure.length > 0)
+		steps.push([
+			`GitHub doesn't transfer issues from a private repo to a public one, so https://github.com/${name} must be private while you move them.${deleted ? ` ${missing}, create it again.` : ""}`
+		]);
+	if (numbers.length > 0) {
+		const link = holding ? `https://github.com/${holding}/issues?q=is:issue+sort:created-asc` : "(scrub.holdingRepo in the config)";
+		steps.push([
+			`Open the holding repo's issues, oldest first: ${link}`,
+			`Take only issues whose timeline says "transferred from ${name}". Move each with "Transfer issue" in its right-hand column.`,
+			`The original numbers, in that order: ${numbers.map((n) => `#${n}`).join(" ")}`,
+			"Issues get the next free number, so numbers only match where nothing is missing before them."
+		]);
+	}
+	if (copied.length > 0)
+		steps.push([
+			`Already rebuilt: ${copied.join(", ")}. While the copy exists, don't move these originals: compare each with its copy, then delete it in the holding repo by hand. If the copy is gone, move the original instead.`
+		]);
+	if (unsure.length > 0)
+		steps.push([
+			`A rebuild got no answer for ${unsure.join(", ")}. Look for its copy in https://github.com/${name} first: if there is one, compare the two, then delete the original in the holding repo by hand; if there is none, move the original with "Transfer issue".`
+		]);
+	if (deleted) steps.push([`Restore the settings by hand. This lists them: sudo gh-broker scrub show-snapshot ${shellQuote(name)}`]);
+	steps.push([
+		`When the holding repo is empty and no other repo of this scrub is unfinished, clear the lock if it is still held: sudo gh-broker scrub lock-clear ${shellQuote(scrubId)}`
+	]);
+	return [
+		...steps.flatMap(([first, ...more], i) => [`${i + 1}. ${first}`, ...more.map((m) => `   ${m}`)]),
+		"A new scrub can open after that."
+	];
 }
 
 /** `sudo gh-broker scrub retire <chain> [--strand <n>]`: abandon a scrub cycle — the chain goes to aborted and the guard
@@ -684,6 +754,7 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	}
 	d.log(`retired ${chainName}: phase aborted. Left behind for good:`);
 	for (const line of left) d.log(`- ${line}`);
+	for (const line of handSteps(chain, scrub.scrubId, config.scrub?.holdingRepo)) d.log(line);
 	return 0;
 }
 
