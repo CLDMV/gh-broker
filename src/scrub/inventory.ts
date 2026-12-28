@@ -133,6 +133,7 @@ const immutable = ({ set }: Sources): Found => set?.stops?.immutable;
 /** An entry over one kind of {@link Sources.saved}. */
 const saved = (kind: string): More => ({ kind, find: ({ saved: names }) => names?.[kind] });
 const noEnvironments = ({ saved: names }: Sources): Found => (names?.environments?.length === 0 ? 0 : undefined);
+const environmentApps = (s: Sources): Found => noEnvironments(s) ?? s.saved?.["rules.environment-apps"];
 const environmentSecrets = (s: Sources): Found => noEnvironments(s) ?? secrets("environment")(s);
 /** What may be there once `find` counts something: its holder is counted, it isn't. */
 const perhaps = (find: (s: Sources) => Found): More => ({ find: uncounted(find), maybe: true });
@@ -311,7 +312,7 @@ export const INVENTORY: readonly Entry[] = [
 	hand("rules.environment-unset", 67, "Part of an environment's protection", "GitHub or this version can't set it back.",
 		{ page: "settings/environments", repo: "plan", ...saved("environments.unset") }),
 	later("rules.environment-apps", 68, "App's rule on an environment", "This version reads the rule but doesn't add it yet.",
-		{ page: "settings/environments", ...saved("rules.environment-apps") }),
+		{ page: "settings/environments", ...saved("rules.environment-apps"), find: environmentApps }),
 	hand("rules.admin-bypass", 69, "\"Administrators may bypass\" off", NO_CALL,
 		{ page: "settings/environments", ...saved("environments.bypass") }),
 	look("rules.environment-pins", 70, "Pinned environments", { find: noEnvironments }),
