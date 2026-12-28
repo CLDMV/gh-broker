@@ -33,7 +33,7 @@ type Moved = ChainRecord["movedOut"];
 type Node = { nodeId: string; number: number; repoDatabaseId: number; lock?: { reason: "resolved" | "spam" | null } };
 
 const inHolding = (originalNumber: number) => ({ originalNumber, resolution: "in-holding" as const, createdAt: AT });
-const landed = (originalNumber: number, resolution: "transferred-back" | "rebuilt-pending" = "transferred-back") => ({
+const landed = (originalNumber: number, resolution: "transferred-back" | "rebuilt-pending" | "rebuilt" = "transferred-back") => ({
 	originalNumber,
 	resolution,
 	landedNumber: originalNumber
@@ -129,13 +129,14 @@ describe("a locked issue on its way out", () => {
 		expect(taken).toHaveLength(3);
 	});
 
-	it("takes its two slots before a first move out is recorded", async () => {
+	// The node read's slot, the unlock's and the transfer's.
+	it("takes all its slots before a first move out is recorded, and none after", async () => {
 		const t = movingOut();
 		const recorded: number[] = [];
 		const service = t.h.service as unknown as { pacer: { acquire: () => Promise<void> } };
 		service.pacer = { acquire: async () => void recorded.push(Object.keys(t.stored().movedOut).length) };
 		await t.act("issue_transfer_out");
-		expect(recorded).toEqual([0, 0]);
+		expect(recorded).toEqual([0, 0, 0]);
 	});
 
 	it("keeps what it is owed when the entry of an unsent move is taken back", async () => {
@@ -211,7 +212,7 @@ describe("a locked issue on its way out", () => {
 describe.each(["abort", "issue_transfer_back"] as const)("a locked issue that %s moves back", (action) => {
 	it("is unlocked in the holding repo, sent, and locked again where it landed", async () => {
 		const t = movingBack(action);
-		await expect(t.act(action)).resolves.toMatchObject({ relocked: 1 });
+		await expect(t.act(action, action === "abort" ? {} : { originalNumber: 1 })).resolves.toMatchObject({ relocked: 1 });
 		expect(t.unlock).toHaveBeenCalledWith(HOLDING, 12);
 		expect(order(t.unlock)).toBeLessThan(order(t.h.github.transferNode));
 		expect(order(t.h.github.transferNode)).toBeLessThan(order(t.lock));
@@ -225,7 +226,7 @@ describe.each(["abort", "issue_transfer_back"] as const)("a locked issue that %s
 				throw Object.assign(new Error("refused"), { status: 422 });
 			})
 		});
-		await expect(t.act(action)).rejects.toThrow();
+		await expect(t.act(action, action === "abort" ? {} : { originalNumber: 1 })).rejects.toThrow();
 		expect(t.lock).not.toHaveBeenCalled();
 		expect(t.stored().unlocked).toEqual({ "1": RESOLVED });
 	});
@@ -236,7 +237,7 @@ describe.each(["abort", "issue_transfer_back"] as const)("a locked issue that %s
 				throw new Error("no lock");
 			})
 		});
-		await expect(t.act(action)).resolves.toMatchObject({ unlocked: [1] });
+		await expect(t.act(action, action === "abort" ? {} : { originalNumber: 1 })).resolves.toMatchObject({ unlocked: [1] });
 		expect(t.stored().unlocked).toMatchObject({ "1": RESOLVED });
 	});
 });
@@ -426,12 +427,10 @@ describe("relink lock and finish", () => {
 			...over
 		});
 
-	it.each(["transferred-back", "rebuilt-pending"] as const)("finish locks a %s issue first", async (resolution) => {
+	it.each(["transferred-back", "rebuilt"] as const)("finish locks a %s issue first", async (resolution) => {
 		const t = setup(done({ movedOut: { "node-1": landed(1, resolution) }, unlocked: { "1": RESOLVED } }));
-		if (resolution === "transferred-back") {
-			await expect(t.act("finish")).resolves.toMatchObject({ phase: "finished", relocked: 1 });
-			expect(t.stored().unlocked).toBeUndefined();
-		} else await t.act("finish").catch(() => undefined);
+		await expect(t.act("finish")).resolves.toMatchObject({ phase: "finished", relocked: 1 });
+		expect(t.stored().unlocked).toBeUndefined();
 		expect(t.lock).toHaveBeenCalledWith(REPO, 1, "resolved");
 	});
 
@@ -517,7 +516,7 @@ describe("what is owed", () => {
 		for (const bad of [{ "1": { reason: "other" } }, { x: { reason: null } }, { "1": { reason: null, number: "3" } }]) {
 			Object.assign(file.scrubs["scrub-1"]!.chains[0]!, { unlocked: bad });
 			writeScrubFile(t.h.statePath, file, { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 });
-			expect(() => readScrubFile(t.h.statePath)).toThrow(/unlocked/);
+			expect(readScrubFile(t.h.statePath)).toMatchObject({ status: "corrupt", why: expect.stringContaining("unlocked") });
 		}
 	});
 });
