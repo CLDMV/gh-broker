@@ -284,7 +284,7 @@ describe("25: the state file's `transfers`, `deleteSent` and `deleteCleared`", (
 
 	it.each([
 		["a transfer time that is not a time", (c: Record<string, unknown>) => (c.transfers = { "node-1": "soon" })],
-		["transfers that is not an object", (c: Record<string, unknown>) => (c.transfers = ["x"])],
+		["transfers that is not an object", (c: Record<string, unknown>) => (c.transfers = [])],
 		["a deleteSent entry that is not a time", (c: Record<string, unknown>) => (c.deleteSent = ["x"])],
 		["a deleteSent that is not a list", (c: Record<string, unknown>) => (c.deleteSent = iso(T0))],
 		["a deleteCleared that is not a time", (c: Record<string, unknown>) => (c.deleteCleared = 5)]

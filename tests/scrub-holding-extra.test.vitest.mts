@@ -105,7 +105,7 @@ describe("the draw, the aborted chains of the scrub, and a record taken off mean
 	it("27: the records of an aborted chain of the same scrub count: two recorded, two in holding, the reserve goes through", async () => {
 		const h = rig([chainFixture(), aborted()]);
 		fn(h.github.holdingIssues).mockResolvedValue(2);
-		await reserve(h);
+		await expect(reserve(h)).resolves.toBeDefined();
 		expect(h.readState().reservation).not.toBeNull();
 	});
 
@@ -136,7 +136,8 @@ describe("the draw, the aborted chains of the scrub, and a record taken off mean
 			});
 			return 2;
 		});
-		await h.call({ action: "repo_delete", reservationId: h.readState().reservation!.id, otp: "123456", ...ARGS });
+		const call = h.call({ action: "repo_delete", reservationId: h.readState().reservation!.id, otp: "123456", ...ARGS });
+		await expect(call).resolves.toBeDefined();
 		expect(fn(h.github.repoDelete)).toHaveBeenCalledTimes(1);
 	});
 });
