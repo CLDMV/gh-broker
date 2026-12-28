@@ -329,7 +329,11 @@ describe("manual.md is built from the table", () => {
 			"App's rule on an environment prod (made_up) — This version reads the rule but doesn't add it yet. (settings/environments)"
 		]);
 		expect(starting(lines, "Part of an environment's protection ")).toHaveLength(1);
-		for (const label of ["Dependabot alerts — ", "Dependabot security updates — ", "Secret scanning and push protection — "])
+		for (const label of [
+			"Dependabot alerts — ",
+			"Dependabot security updates — ",
+			"Secret scanning, push protection, Advanced Security and Code Security — "
+		])
 			expect(starting(lines, label), label).toHaveLength(1);
 		expect(starting(lines, LOOK)[0]).not.toContain("Workflows from forks");
 		expect(new Set(lines).size).toBe(lines.length);
@@ -353,7 +357,20 @@ describe("manual.md is built from the table", () => {
 		expect(starting(lines, "the snapshot holds 1 webhook(s)")).toHaveLength(1);
 		expect(starting(lines, "webhook(s) 13 have no URL")).toHaveLength(1);
 		expect(starting(lines, "Secret of a webhook")).toEqual([]);
-		expect(starting(lines, "Webhook without an address")).toEqual([]);
+		expect(starting(lines, "Webhook without a usable address")).toEqual([]);
+	});
+
+	it("7: an address that can't be read is said apart from a missing one, and never printed", async () => {
+		const { lines } = await single(kinds({ webhooks: [hook(13, { url: "" }), hook(16, { url: "not an address" }), { id: 17 }] }));
+		expect(starting(lines, "webhook(s) ")).toEqual([
+			"webhook(s) 13, 17 have no URL in the snapshot and are not recreated — check them by hand",
+			"webhook(s) 16 have an address in the snapshot that can't be read, and are not recreated — check them by hand"
+		]);
+		expect(lines.join("\n")).not.toContain("not an address");
+		expect(entry("people.webhook-unaddressed")).toMatchObject({
+			label: "Webhook without a usable address",
+			reason: "This version can't create it again."
+		});
 	});
 
 	it("7: a snapshot kind that can't be read leaves the lines without names", async () => {
