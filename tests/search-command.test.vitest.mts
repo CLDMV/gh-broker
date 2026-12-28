@@ -1,11 +1,11 @@
 /** `gh-broker search` with real git and a real socket: what it sends and prints, and that nothing is left behind. */
 
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:net";
+import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli/cli.ts";
 import { makeDeps } from "./helpers/cli-deps.mts";
@@ -21,6 +21,8 @@ let server: Server;
 let calls: Array<Record<string, any>> = [];
 let words: Record<string, unknown> = {};
 let refusal: Record<string, string> = {};
+/** What the broker does on a call or `initialize` instead of answering; true when it has done it. */
+let instead: (what: string, connection: Socket) => boolean = () => false;
 
 const socket = (): string => join(root, "s");
 const lock = (): string => join(root, "lock.json");
@@ -39,6 +41,7 @@ beforeEach(async () => {
 	vi.stubEnv("TMPDIR", join(root, "tmp"));
 	calls = [];
 	refusal = {};
+	instead = () => false;
 	words = { list: "list-1", words: [WORD], private: true, wiki: true };
 	server = createServer((connection) => {
 		let held = "";
@@ -49,6 +52,10 @@ beforeEach(async () => {
 				const { id, method, params } = JSON.parse(held.slice(0, end));
 				held = held.slice(end + 1);
 				if (id === undefined) continue;
+				if (instead(method === "tools/call" ? params.arguments.action : method, connection)) {
+					if (method === "tools/call") calls.push(params.arguments);
+					continue;
+				}
 				let result: unknown = {};
 				if (method === "tools/call") {
 					calls.push(params.arguments);
@@ -110,9 +117,9 @@ describe("a search that is reported", () => {
 		fakeGit();
 		const { code, text } = await run();
 		expect(code, text).toBe(0);
-		expect(calls.map((call) => [call.action, call.scrubToken])).toEqual([
-			["search_words", TOKEN],
-			["search_report", TOKEN]
+		expect(calls.map((call) => [call.action, call.scrubToken, call.repo])).toEqual([
+			["search_words", TOKEN, "example-org/repo"],
+			["search_report", TOKEN, "example-org/repo"]
 		]);
 		expect(report()).toMatchObject({
 			list: "list-1",
@@ -148,17 +155,58 @@ describe("a search that is reported", () => {
 		expect(text).toContain('Found: wiki, file "Home.md"');
 	});
 
+	it("says what the wiki's search passed over", async () => {
+		repo({ "a.md": "plain\n" });
+		remote("remote/repo.wiki.git", { "picture.bin": "\0\u0001" });
+		const { code, text } = await run();
+		expect(code, text).toBe(0);
+		expect(text).toMatch(/Wiki: searched 1 commits, 1 refs and 1 file versions, of which 1 binary/);
+	});
+
 	it.each([
-		[true, true, null],
-		[true, false, "unsure"],
-		[false, false, null]
-	])("reads a wiki that isn't there, private %s and has_wiki %s, as %s", async (isPrivate, wiki, said) => {
+		[true, true, null, "Wiki: none."],
+		[true, false, "unsure", "Wiki: GitHub shows none, but a switched-off one looks the same."],
+		[false, false, null, "Wiki: none."]
+	])("reads a wiki that isn't there, private %s and has_wiki %s, as %s", async (isPrivate, wiki, said, printed) => {
 		repo();
 		words = { ...words, private: isPrivate, wiki };
 		fakeGit("https://github.com/example-org/repo.wiki.git", NOT_THERE);
 		const { code, text } = await run();
 		expect(code, text).toBe(0);
 		expect(report().wiki).toBe(said);
+		expect(text).toContain(printed);
+	});
+
+	it("knows a wiki that isn't there over SSH", async () => {
+		remote("over-ssh/repo.git", { "a.md": "plain\n" });
+		fakeGit("git@github.com:example-org/repo.wiki.git", "echo 'ERROR: Repository not found.' >&2; exit 128");
+		const { code, text } = await run("--ssh");
+		expect(code, text).toBe(0);
+		expect(report().wiki).toBe(null);
+	});
+
+	it("knows a wiki that isn't there when a listed word is in git's answer", async () => {
+		repo({ "a.md": "plain\n" });
+		words = { ...words, words: ["repository"] };
+		fakeGit("https://github.com/example-org/repo.wiki.git", NOT_THERE);
+		const { code, text } = await run();
+		expect(code, text).toBe(0);
+		expect(report().wiki).toBe(null);
+	});
+
+	it("says that a wiki couldn't be read", async () => {
+		repo();
+		const { code, text } = await run();
+		expect(code, text).toBe(0);
+		expect(text).toContain("Wiki: it couldn't be read.");
+	});
+
+	it("lets git write no trace", async () => {
+		repo();
+		vi.stubEnv("GIT_TRACE_PACKET", join(root, "trace"));
+		const { code, text } = await run();
+		expect(code, text).toBe(0);
+		expect(existsSync(join(root, "trace"))).toBe(false);
 	});
 
 	it("escapes what the repo and the broker say", async () => {
@@ -179,6 +227,8 @@ describe("a search that ends early", () => {
 	it("says in its help that a version at several paths is reported once", async () => {
 		const { text } = await run("--help");
 		expect(text).toContain("A file version that is at several paths is reported once, with one of its paths.");
+		expect(text).toContain("delete gh-broker-search-* in your temporary folder yourself");
+		expect(text).toContain("What it can't read is counted in the report.");
 	});
 
 	it("has nothing to do with an empty list", async () => {
@@ -193,7 +243,7 @@ describe("a search that ends early", () => {
 
 	it.each([
 		["a broker without the action", "this scrub action is not one of this broker's scrub actions", "no search_words yet"],
-		["a refusal", "the scrub token is wrong", "the scrub token is wrong\nNothing was searched."]
+		["a refusal", "the scrub token is wrong", "the scrub token is wrong\nNothing was sent."]
 	])("says so for %s", async (_what, refused, said) => {
 		refusal = { search_words: refused };
 		const { code, text } = await run();
@@ -241,18 +291,127 @@ describe("a search that ends early", () => {
 
 	it.each([
 		["SIGINT", 130],
-		["SIGTERM", 143]
+		["SIGTERM", 143],
+		["SIGHUP", 129],
+		["SIGQUIT", 131]
 	] as const)("stops git and removes the clone on %s", async (signal, status) => {
 		repo();
-		fakeGit("clone", `echo $$ > ${root}/pid; sleep 60`);
-		const child = spawn(process.execPath, [BIN, "search", "example-org/repo", "--lock", lock(), "--socket", socket()]);
-		const ended = new Promise<number | null>((resolve) => child.on("close", resolve));
-		let done = false;
-		void ended.then(() => (done = true));
-		while (!done && !(existsSync(join(root, "pid")) && readFileSync(join(root, "pid"), "utf8").endsWith("\n")))
-			await new Promise((resolve) => setTimeout(resolve, 20));
+		fakeGit("clone", SLEEP());
+		const { child, ended } = start();
+		await gitRuns(ended);
 		child.kill(signal);
-		expect(await ended).toBe(status);
+		expect(await ended).toMatchObject({ status, text: expect.stringContaining(`stopped by ${signal}.\nNothing was sent.`) });
 		expect(leftOver()).toEqual([]);
 	});
+
+	it("removes the clone when a second signal comes while it does", async () => {
+		repo();
+		fakeGit("clone", SLEEP());
+		const { child, ended } = start(
+			preload(`import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const real = fs.rmSync;
+fs.rmSync = (...args) => { process.kill(process.pid, "SIGTERM"); return real(...args); };
+syncBuiltinESMExports();`)
+		);
+		await gitRuns(ended);
+		child.kill("SIGINT");
+		expect((await ended).status).toBe(130);
+		expect(leftOver()).toEqual([]);
+	});
+
+	it("stops git and removes the clone on an error nothing catches", async () => {
+		repo();
+		fakeGit("clone", SLEEP());
+		const { ended } = start(
+			preload(`import { existsSync } from "node:fs";
+const timer = setInterval(() => {
+	if (!existsSync(${JSON.stringify(join(root, "pid"))})) return;
+	clearInterval(timer);
+	throw new Error("thrown from an event");
+}, 20);
+timer.unref();`)
+		);
+		expect((await ended).status).not.toBe(0);
+		expect(leftOver()).toEqual([]);
+		const pid = readFileSync(join(root, "pid"), "utf8").trim();
+		await vi.waitFor(() => expect(running(pid)).toBe(false));
+	});
+
+	it("stops at once when the broker goes away during the clone", async () => {
+		repo();
+		fakeGit("clone", SLEEP());
+		let held: Socket | undefined;
+		instead = (_what, connection) => {
+			held = connection;
+			return false;
+		};
+		const running = run();
+		await vi.waitFor(() => expect(existsSync(join(root, "pid"))).toBe(true), { timeout: 10_000 });
+		held?.destroy();
+		const { code, text } = await running;
+		expect(code, text).toBe(1);
+		expect(text).toContain("the broker closed the connection\nNothing was sent.");
+		expect(leftOver()).toEqual([]);
+	});
+
+	const UNKNOWN = "The report was sent, but no answer came, so it isn't known whether it was saved. Run the command again.";
+
+	it("doesn't say nothing was sent when the broker goes away with the report", async () => {
+		repo();
+		instead = (what, connection) => what === "search_report" && Boolean(connection.destroy());
+		const { code, text } = await run();
+		expect(code, text).toBe(1);
+		expect(text).toContain(`the broker closed the connection\n${UNKNOWN}`);
+	});
+
+	it("doesn't say nothing was sent when a signal comes after the report", async () => {
+		repo();
+		instead = (what) => what === "search_report";
+		const { child, ended } = start();
+		await vi.waitFor(() => expect(report()).toBeDefined(), { timeout: 10_000 });
+		child.kill("SIGINT");
+		expect(await ended).toMatchObject({ status: 130, text: expect.stringContaining(`stopped by SIGINT.\n${UNKNOWN}`) });
+	});
+
+	it("ends when the broker refuses to begin", async () => {
+		instead = (what, connection) =>
+			what === "initialize" && connection.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, error: { message: "not now" } })}\n`);
+		const { ended } = start();
+		expect(await ended).toMatchObject({ status: 1, text: expect.stringContaining("not now") });
+	});
 });
+
+const SLEEP = (): string => `echo $$ > ${root}/pid; sleep 60`;
+
+/** The command as a process of its own. */
+function start(before: string[] = []): { child: ChildProcess; ended: Promise<{ status: number | null; text: string }> } {
+	const child = spawn(process.execPath, [...before, BIN, "search", "example-org/repo", "--lock", lock(), "--socket", socket()]);
+	let text = "";
+	for (const stream of [child.stdout, child.stderr]) stream?.on("data", (chunk) => (text += String(chunk)));
+	const ended = new Promise<{ status: number | null; text: string }>((resolve) => child.on("close", (status) => resolve({ status, text })));
+	return { child, ended };
+}
+
+/** Node's arguments that load `code` before the command. */
+function preload(code: string): string[] {
+	writeFileSync(join(root, "preload.mjs"), code);
+	return ["--import", pathToFileURL(join(root, "preload.mjs")).href];
+}
+
+/** Waits until the faked git is in its sleep, or the command has ended. */
+async function gitRuns(ended: Promise<unknown>): Promise<void> {
+	let done = false;
+	void ended.then(() => (done = true));
+	while (!done && !(existsSync(join(root, "pid")) && readFileSync(join(root, "pid"), "utf8").endsWith("\n")))
+		await new Promise((resolve) => setTimeout(resolve, 20));
+}
+
+/** Whether the process is there and not only waiting to be collected. */
+function running(pid: string): boolean {
+	try {
+		return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, "utf8"));
+	} catch {
+		return false;
+	}
+}
