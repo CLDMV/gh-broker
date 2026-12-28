@@ -240,9 +240,12 @@ function unusableState(
 }
 
 /** What `secret_access` did on GitHub, for a record that can't be saved; nothing to say when it did nothing. */
-function grantWords(name: string, granted: number, refused: number): string {
-	if (refused === 0) return granted > 0 ? `the org secrets and variables were granted to ${name}` : "";
-	return granted > 0 ? `some org secrets and variables were granted to ${name}, others were refused` : `the grants to ${name} were refused`;
+function grantWords(name: string, granted: number, refused: number, gone: number): string {
+	if (granted === 0) return refused > 0 ? `the grants to ${name} were refused` : "";
+	const others = [...(refused > 0 ? ["were refused"] : []), ...(gone > 0 ? ["are gone"] : [])].join(" or ");
+	return others
+		? `some org secrets and variables were granted to ${name}, others ${others}`
+		: `the org secrets and variables were granted to ${name}`;
 }
 
 /** The words of a save that failed after GitHub did `did`. A message that says itself the result wasn't saved stays. */
@@ -8280,7 +8283,7 @@ export class ScrubService implements ScrubVerbs {
 			throw err;
 		}
 		const granted = done.filter((d) => !d.gone).length;
-		await save(grantWords(scope.chain.oldName, granted, failed.length));
+		await save(grantWords(scope.chain.oldName, granted, failed.length, done.length - granted));
 		return {
 			result: { granted: done.length, gone: done.filter((d) => d.gone).length, ...(failed.length ? { failed } : {}) },
 			audit: { ...context, target: `${scope.chain.oldName} (id ${scope.chain.newId})` }
