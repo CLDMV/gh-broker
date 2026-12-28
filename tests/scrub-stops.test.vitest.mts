@@ -282,10 +282,13 @@ const octokit = (over: { repo?: Record<string, unknown>; release?: Record<string
 	};
 };
 
+/** Lists that hold no package. */
+const noPackages = async () => ({ known: true as const, items: [], looked: [] });
+
 /** Make the harness's destruction read the real one. */
 const realRead = (h: Harness, over: Parameters<typeof octokit>[0]): void => {
 	(h.github.destructionSet as Mock).mockImplementation((_name: string, id: number) =>
-		readDestructionSet(octokit(over), "example-org", "repo", id)
+		readDestructionSet(octokit(over), "example-org", "repo", id, { packages: noPackages })
 	);
 };
 
