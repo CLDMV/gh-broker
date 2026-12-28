@@ -112,7 +112,7 @@ export const packageNames = (description?: string): Arg<string[]> =>
 	listOf(
 		{
 			...text(),
-			expected: `a name that matches npm's package-name grammar and be at most ${PACKAGE_NAME_MAX} characters`,
+			expected: `a name that must match npm's package-name grammar and be at most ${PACKAGE_NAME_MAX} characters`,
 			is: (v): v is string => typeof v === "string" && isPackageName(v)
 		},
 		description
