@@ -47,6 +47,7 @@ import type { ScrubRepoIds } from "./setup.ts";
 import {
 	effectiveNow,
 	type BatchGrantItem,
+	type BatchStep,
 	type BatchGrantRecord,
 	type BatchItemPayload,
 	type BatchRevocation,
@@ -115,6 +116,7 @@ import {
 	mayBeOf,
 	recordSecond
 } from "./reservations.ts";
+import { furtherSessionText } from "./session-text.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import { answerStatus, errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
 import { cleanHaltText, escapeText, scrubWords, sentence, UPSTREAM_LIMIT } from "../escape-text.ts";
@@ -633,6 +635,15 @@ export function waiveRefusal(
 	if (kind !== "secret_access" && seen.kind === undefined && (seen.status === 404 || seen.status === 422)) return undefined;
 	const why = seen.kind === "read" ? unreadWhy(kind) : seen.kind === "mapping" ? "a mapping failure" : "recorded failure";
 	return `${what} needs ROOT to waive (${why}: status ${seen.status}) — ${run}`;
+}
+
+/** Whether some recorded failure is one restore_waive would take from the agent, and isn't waived yet. */
+function skippable(chain: ChainRecord): boolean {
+	return Object.entries(chain.restoreFailures).some(([kind, list]) =>
+		list.some(
+			(f) => !(chain.waivedItems[kind] ?? []).some((w) => w.item === f.item) && waiveRefusal(chain, kind, f.item, "agent") === undefined
+		)
+	);
 }
 
 /** Why `actions` may not be waived now, or undefined. Both waives ask GitHub first: a call that timed out may have
@@ -1788,7 +1799,29 @@ export class ScrubService implements ScrubVerbs {
 				session,
 				target: `${fullName}${identity ? ` (id ${identity.id})` : ""}`
 			};
-			return { reservation, createdAt, identity, chain, audit };
+			const covering = (step: BatchStep): string | undefined =>
+				state.grants.find(
+					(g) =>
+						g.step === step &&
+						g.scrubId === scrubId &&
+						grantLive(g, now) &&
+						g.items.some((i) => i.status === "ready" && i.id === chain?.oldId)
+				)?.expiresAt;
+			const further =
+				continuation && chain
+					? furtherSessionText({
+							// As the open leaves it: the open moves the phase on where the records already allow it.
+							chain: advance(chain),
+							budgets,
+							liveId: identity?.id,
+							unproven: this.createUnprovenWindow(chain),
+							covered: { delete: covering("delete"), npmAck: covering("npm_ack") },
+							dispatch: this.dispatchEntries,
+							skippable: skippable(advance(chain)),
+							waived: actionsWaived(chain)
+						})
+					: undefined;
+			return { reservation, createdAt, identity, chain, audit, further };
 		});
 
 		// The mutex is released: the wait runs outside it, so other sessions' ops never stall.
@@ -1800,7 +1833,11 @@ export class ScrubService implements ScrubVerbs {
 				// name and id are the user's view (the design's resolution rule).
 				identity: claimed.identity ?? { id: claimed.chain?.oldId ?? 0, fullName: claimed.chain?.oldName ?? "" },
 				budgets,
-				chainPhase: claimed.chain?.phase
+				chainPhase: claimed.chain?.phase,
+				further:
+					claimed.further && claimed.chain
+						? { ...claimed.further, oldId: claimed.chain.oldId, phase: advance(claimed.chain).phase }
+						: undefined
 			}),
 			audit: claimed.audit
 		};
