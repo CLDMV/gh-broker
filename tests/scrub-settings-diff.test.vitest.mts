@@ -258,3 +258,15 @@ describe("what was never compared is never equal", () => {
 		expect(out.settings).toEqual({ "repo.forking": "unread", "repo.topics": "unread" });
 	});
 });
+
+describe("what the delete was sent without", () => {
+	it("is said at finish with its page", async () => {
+		const h = built(SAVED);
+		const state = h.readState();
+		state.scrubs["scrub-1"]!.chains[0]!.unreadAtDelete = ["rules.rulesets"];
+		writeScrubFile(h.statePath, state, { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 });
+		expect(JSON.stringify(await call(h, "finish"))).toContain(
+			"Not read before the delete, put back by hand what was noted: Ruleset (https://github.com/"
+		);
+	});
+});

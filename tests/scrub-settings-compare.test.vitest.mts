@@ -252,21 +252,21 @@ describe("the delete's reserve", () => {
 		const h = setup(settings({ [id]: { value } }));
 		await expect(reserve(h)).rejects.toMatchObject({
 			message: expect.stringContaining(
-				`${label}: GitHub didn't say — call again; this version can't delete while that holds, so the delete is refused. Nothing was reserved.`
+				`${label}: GitHub didn't say. Ask the owner in the chat to look at https://github.com/example-org/repo/`
 			)
 		});
 	});
 
 	it.each([
-		["forbidden", "Administration", "could not be read — grant the scrub token Administration, then call again"],
-		["unsure", "Administration", "GitHub's answer doesn't settle it — grant the scrub token Administration, then call again"],
-		["unsure", undefined, "GitHub's answer doesn't settle it — no permission helps, and this version can't delete while that holds"],
-		["refused", "Administration", "GitHub refused the request — call again; this version can't delete while that holds"]
+		["forbidden", "Administration", "could not be read. Grant the scrub PAT Administration and call again; or ask"],
+		["unsure", "Administration", "GitHub's answer doesn't settle it. Grant the scrub PAT Administration and call again; or ask"],
+		["unsure", undefined, "GitHub's answer doesn't settle it. Ask"],
+		["refused", "Administration", "GitHub refused the request. Ask"]
 	])("refuses a setting that can't be read (%s, %s)", async (why, needs, reason) => {
 		const h = setup();
 		h.live.now = settings({ "people.deploy-keys": { unread: { why, text: "x" }, needs } });
 		await expect(reserve(h)).rejects.toMatchObject({
-			message: expect.stringContaining(`Deploy key: ${reason}, so the delete is refused. Nothing was reserved.`)
+			message: expect.stringContaining(`Deploy key: ${reason} the owner in the chat to look at`)
 		});
 	});
 
