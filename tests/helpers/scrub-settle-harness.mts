@@ -102,7 +102,9 @@ export function settling(over: Partial<ChainRecord> = {}, gh: Partial<ScrubGithu
 			holdingRepo: "example-org/holding"
 		}
 	);
-	const call = async (args: Record<string, unknown>) => (await service.handle({ scrubToken: "tok-1", ...args }, caller)).result;
+	// `session_status` takes no arguments.
+	const token = (action: unknown) => (action === "session_status" ? {} : { scrubToken: "tok-1" });
+	const call = async (args: Record<string, unknown>) => (await service.handle({ ...token(args.action), ...args }, caller)).result;
 	const reserve = (settle: unknown, more: Record<string, unknown> = {}) =>
 		call({
 			action: "reserve",

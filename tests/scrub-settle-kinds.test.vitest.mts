@@ -441,7 +441,7 @@ describe("what refuses a settling", () => {
 
 	it.each([
 		["a first open", { halts: ["foreign"] }, { continuation: false }, "comes only with a continuation"],
-		["nothing named", { halts: [] }, {}, 'is empty: name the halts, or give "lost"'],
+		["nothing named", { halts: [] }, {}, 'is empty: name the halts, or give "lost" or "waive"'],
 		["a halt named twice", { halts: ["foreign", "foreign"] }, {}, "names a halt twice"],
 		["lost with a squat halt", { halts: ["squat"], lost: true }, {}, 'takes no "lost" with a squat halt, which starts over by itself']
 	])("%s in the argument", async (_name, settle, more, why) => {
