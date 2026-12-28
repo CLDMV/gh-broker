@@ -7527,12 +7527,18 @@ export class ScrubService implements ScrubVerbs {
 				// What a private repo shows and the lists kept from before lack isn't set back by the restore, so it is named too.
 				const kept = withKept(scope2.chain, { kinds }, readPublic).kinds;
 				for (const kind of ["environments", "merge"] as const) {
-					const items = (value: unknown): string[] => {
-						if (kind === "merge") return Object.entries(asRecord(value) ?? {}).map(([key, set]) => `${key}=${JSON.stringify(set)}`);
-						return value === undefined ? [] : restoreItemsOf(kind, value);
+					// By name, with what is compared of it: a variable's value is compared and never named.
+					const items = (value: unknown): Map<string, string> => {
+						if (kind === "merge") return new Map(Object.entries(asRecord(value) ?? {}).map(([key, set]) => [key, JSON.stringify(set)]));
+						const held = new Map(value === undefined ? [] : restoreItemsOf(kind, value).map((item): [string, string] => [item, ""]));
+						for (const e of asRecords(value))
+							for (const v of asRecords(asRecord(e.variables)?.variables))
+								held.set(`${String(e.name)}/var/${String(v.name)}`, JSON.stringify(v.value));
+						return held;
 					};
-					const had = new Set(items(kept[kind]));
-					for (const item of items(read.kinds[kind]).filter((i) => !had.has(i))) skip(kind, item.split("=")[0], "not in the saved ones");
+					const had = items(kept[kind]);
+					for (const [item, now] of items(read.kinds[kind]))
+						if (had.get(item) !== now) skip(kind, item, had.has(item) ? "changed" : "not in the saved ones");
 				}
 				accessGranting = {
 					collaborators: asRecords(kinds.collaborators).length,

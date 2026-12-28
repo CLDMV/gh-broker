@@ -25,7 +25,7 @@ import { archiveNotice, readScrubFile } from "../src/scrub/store.ts";
 import { settingsStop } from "../src/scrub/stops.ts";
 import { INVENTORY } from "../src/scrub/inventory.ts";
 import { READ_SETTINGS, settingReads } from "../src/core/verbs/scrub/settings.ts";
-import { answers, AT } from "./helpers/scrub-settings.mts";
+import { answers, AT, failure } from "./helpers/scrub-settings.mts";
 
 afterAll(cleanHarnessDirs);
 
@@ -317,7 +317,8 @@ describe("what a session that moved nothing is told", () => {
 		}
 	});
 
-	it("has root's retire print the settings link", async () => {
+	/** What root's retire prints of an unconfirmed switch, with the repo as `live` says. */
+	const retired = async (live: Live): Promise<string> => {
 		const t = world([early({ private: { approved: iso(T0), asked: iso(T0) } })]);
 		const out: string[] = [];
 		const owner = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
@@ -330,16 +331,26 @@ describe("what a session that moved nothing is told", () => {
 			rename: (from: string, to: string) => renameSync(from, to),
 			audit: () => {},
 			holdingRepoId: async () => 22,
-			identity: async () => ({ id: 11, fullName: REPO, private: true }),
+			identity: async () => ({ id: 11, fullName: REPO, ...live }),
 			issueNodeById: async () => undefined,
 			issuesAt: async () => []
 		};
 		const config = { otp: { statePath: join(t.h.statePath, "..", "otp.json") } } as never;
 		await scrubCommand("retire", [REPO], config, deps as never);
-		const text = out.join("\n");
+		return out.join("\n");
+	};
+
+	it("has root's retire print the settings link", async () => {
+		const text = await retired({ private: true });
 		expect(text).toContain(UNCONFIRMED);
 		expect(text).toContain("It reads as private now.");
 		expect(text).toContain(`Make it public again at https://github.com/${REPO}/settings`);
+	});
+
+	it("has root's retire print no link for a repo that reads as public", async () => {
+		const text = await retired({ private: false });
+		expect(text).toContain("It reads as public now.");
+		expect(text).not.toContain("Make it public again");
 	});
 });
 
@@ -434,19 +445,120 @@ describe("what a later reading saves and says", () => {
 		expect(t.chain().snapshot.switched).toBeDefined();
 	});
 
-	it.each<[string, Record<string, unknown>]>([
-		["single", {}],
-		["batch", { kind: "batch", step: "delete", scrubId: "scrub-1", items: [{ owner: "example-org", repo: "repo" }] }]
-	])("ends a %s approval given in public when the reading is saved", async (_name, args) => {
+	const WHY = "what the switch to private changed was read after this approval";
+
+	/** A delete approved while the repo is public, which somebody then makes private: the next move saves the reading. */
+	const readAfterApproval = async (reserved: (t: ReturnType<typeof world>) => Promise<unknown>) => {
 		const t = world([moved({ private: UNASKED, snapshot: snapshot(PUBLIC, PUB) })], { private: false });
 		t.readSettings.mockResolvedValue(PUBLIC);
-		await (args.kind ? t.act("reserve", args) : t.reserve());
-		t.live.private = true;
-		t.readSettings.mockResolvedValue(PRIVATE);
-		t.allIssues.mockResolvedValue({ count: 2, lowest: 4 });
-		await refusal(t.act("issue_transfer_out"));
-		expect(t.chain().snapshot.switched).toBeDefined();
+		await reserved(t);
+		const switchByHand = async () => {
+			t.live.private = true;
+			t.readSettings.mockResolvedValue(PRIVATE);
+			t.allIssues.mockResolvedValue({ count: 2, lowest: 4 });
+			await refusal(t.act("issue_transfer_out"));
+			expect(t.chain().snapshot.switched).toBeDefined();
+		};
+		return { t, switchByHand };
+	};
+
+	it("ends a single approval given in public when the reading is saved, and refuses its use", async () => {
+		const { t, switchByHand } = await readAfterApproval((world_) => world_.reserve());
+		const id = t.h.readState().reservation!.id;
+		await switchByHand();
 		expect(t.h.readState().reservation).toBeNull();
+		expect(await refusal(t.act("repo_delete", { reservationId: id, otp: "123456" }))).toContain("no reservation is pending");
+	});
+
+	it("ends a batch approval given in public when the reading is saved, and refuses its use", async () => {
+		const items = [{ owner: "example-org", repo: "repo" }];
+		let grantId = "";
+		const { t, switchByHand } = await readAfterApproval(async (world_) => {
+			await world_.act("reserve", { kind: "batch", step: "delete", scrubId: "scrub-1", items });
+			const reservationId = world_.h.readState().reservation!.id;
+			({ grantId } = await world_.act("batch_approve", { reservationId, otp: "123456" }));
+		});
+		await switchByHand();
+		expect(t.h.readState().grants![0]!.items[0]).toMatchObject({ status: "dropped" });
+		expect(await refusal(t.act("batch_draw", { grantId, owner: "example-org", repo: "repo" }))).toContain(WHY);
+	});
+
+	it("reads at the next move after a crash between the switch and the save of its reading", async () => {
+		const before = world([early({ private: { approved: iso(T0) } })], { private: false });
+		before.allIssues.mockResolvedValue({ count: 2, lowest: 4 });
+		let disk: Record<string, unknown> = {};
+		before.makePrivate.mockImplementation(async () => {
+			disk = structuredClone(before.chain());
+			before.live.private = true;
+		});
+		await refusal(before.act("issue_transfer_out"));
+		// The broker starts again from what was saved when the request left.
+		const t = world([{ ...disk, phase: "moved-out" }]);
+		expect(t.chain().private.at).toBeUndefined();
+		expect(await refusal(t.reserve())).toContain(UNREAD_YET);
+		await t.act("issue_transfer_out");
+		expect(await shown(t.reserve())).toContain(CHANGED);
+	});
+
+	it.each([
+		["as the settings are", PUBLIC],
+		["after a change made in public", { ...PUBLIC, [FORKING]: { value: { allow_forking: true } } }]
+	])("lets the delete go on when GitHub refuses a second switch, %s", async (_name, live) => {
+		const holding = { "node-1": { originalNumber: 1, resolution: "in-holding" } };
+		const t = world([moved({ movedOut: holding })], { private: false });
+		t.makePrivate.mockRejectedValue(failure(422, "Visibility change refused"));
+		expect(await refusal(t.act("issue_transfer_out"))).toContain(`GitHub refused to make ${REPO} private`);
+		expect(t.chain().snapshot.switched).toBeUndefined();
+		t.readSettings.mockResolvedValue(live);
+		const first = await refusal(t.reserve());
+		if (live !== PUBLIC) {
+			expect(first).toContain("settings_snapshot");
+			t.readSnapshot.mockResolvedValue(snapshot(live, PUB));
+			await t.act("settings_snapshot");
+			await t.reserve();
+		} else expect(first).toBe("");
+		const id = t.h.readState().reservation!.id;
+		const used = await refusal(t.act("repo_delete", { reservationId: id, otp: "123456" }));
+		expect(used).not.toContain(UNREAD_YET);
+		expect(used).not.toContain("changed since");
+	});
+
+	it("still names who GitHub doesn't name, where the snapshot didn't have the name either", async () => {
+		const excepted = (pattern: string) => ({ value: [{ pattern, bypassForcePushAllowances: [{}] }] });
+		const switched = { at: iso(T0), settings: { ...SWITCHED.settings, [RULES]: excepted("release") } };
+		const t = world([moved({ snapshot: snapshot({ ...PUBLIC, [RULES]: excepted("main") }, { switched }) })]);
+		t.readSettings.mockResolvedValue({ ...PRIVATE, [RULES]: excepted("release") });
+		expect(await refusal(t.reserve())).toContain("somebody GitHub doesn't name");
+	});
+
+	it("tells protection that is there now from none listed after the switch", async () => {
+		const unsure = (found?: true) => ({ unread: { why: "unsure", text: "not settled", ...(found ? { found } : {}) } });
+		const switched = { at: iso(T0), settings: { ...SWITCHED.settings, [RULES]: unsure() } };
+		const t = world([moved({ snapshot: snapshot(PUBLIC, { switched }) })]);
+		t.readSettings.mockResolvedValue({ ...PRIVATE, [RULES]: unsure(true) });
+		expect(await refusal(t.reserve())).toContain("Branch protection");
+		t.readSettings.mockResolvedValue({ ...PRIVATE, [RULES]: unsure() });
+		expect(await refusal(t.reserve())).toBe("");
+	});
+
+	it("counts a scanning that isn't configured as not read, where nothing was taken over", async () => {
+		const id = "security.code-scanning";
+		const t = world([left({ snapshot: null })]);
+		t.readSnapshot.mockResolvedValue(snapshot({ ...PRIVATE, [id]: { value: { state: "not-configured" } } }, PRIV));
+		await t.open();
+		expect(t.chain().snapshot.settings[id]).toMatchObject({ unread: { why: "unsure" } });
+	});
+
+	it("names an environment variable whose value changed after the switch, and never the value", async () => {
+		const env = (value: string) => [{ name: "prod", variables: { variables: [{ name: "REGION", value }] } }];
+		const kinds = { meta: { private: false }, environments: env("north-first") };
+		const t = world([moved({ snapshot: snapshot(PUBLIC, { switched: SWITCHED, kinds }) })]);
+		t.readSnapshot.mockResolvedValue(snapshot(PRIVATE, { kinds: { meta: { private: true }, environments: env("south-later") } }));
+		const text = await shown(t.act("settings_snapshot"));
+		expect(text).toContain("prod/var/REGION (changed)");
+		expect(text).not.toContain("north-first");
+		expect(text).not.toContain("south-later");
+		expect(t.chain().snapshot.kinds.environments).toEqual(env("north-first"));
 	});
 
 	it("names an environment added after the switch, and keeps the saved ones", async () => {
