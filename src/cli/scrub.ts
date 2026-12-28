@@ -65,12 +65,14 @@ import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
 import {
 	actionsOnRefusal,
+	actionsSwitch,
 	advance,
 	requireReadableKinds,
 	restartRefusal,
 	restartedRecreate,
 	settingsLeft,
 	staysUndone,
+	switchLeft,
 	unsettledAccess,
 	waived,
 	waiveRefusal
@@ -764,6 +766,8 @@ function leftBehind(chain: ChainRecord): string[] {
 		places.set(where[as], [...(places.get(where[as]) ?? []), `#${m.originalNumber}${more}`]);
 	}
 	const lines = [...places].map(([where, issues]) => `${where} (${issues.length}): ${issues.join(" ")}`);
+	// Root's command can't switch Actions off: a switch on that was never settled is named.
+	if (actionsSwitch(chain)) lines.push(switchLeft(chain));
 	if (chain.delete.attempted === null) return lines;
 	try {
 		lines.push(`Settings not restored or waived: ${settingsLeft(chain)}.`);
