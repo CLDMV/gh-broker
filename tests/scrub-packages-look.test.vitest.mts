@@ -65,7 +65,7 @@ describe("what a reserve asks the packages reader for (#390)", () => {
 			id: fullName === "example-org/repo" ? 11 : 12,
 			fullName
 		}));
-		const budgets = { "issue.write": 1 };
+		const budgets = { transfersOut: 10 };
 		await h.call({
 			...RESERVE,
 			kind: "batch",
@@ -89,7 +89,7 @@ describe("what a reserve asks the packages reader for (#390)", () => {
 			id: fullName === "example-org/repo" ? 11 : 12,
 			fullName
 		}));
-		const budgets = { "issue.write": 1 };
+		const budgets = { transfersOut: 10 };
 		const reserved = (await h.call({
 			...RESERVE,
 			kind: "batch",
@@ -243,7 +243,7 @@ describe("the packages in an approval (#390)", () => {
 				...RESERVE,
 				kind: "batch",
 				step: "open",
-				items: [{ owner: "example-org", repo: "repo", budgets: { "issue.write": 1 } }]
+				items: [{ owner: "example-org", repo: "repo", budgets: { transfersOut: 10 } }]
 			})
 		);
 		expect(result).toContain("Packages found: npm pkg-1 (private)");
@@ -263,7 +263,7 @@ describe("the packages in an approval (#390)", () => {
 				...RESERVE,
 				kind: "batch",
 				step: "open",
-				items: [{ owner: "example-org", repo: "repo", budgets: { "issue.write": 1 } }]
+				items: [{ owner: "example-org", repo: "repo", budgets: { transfersOut: 10 } }]
 			});
 			return { h, call };
 		};
@@ -280,7 +280,7 @@ describe("the packages in an approval (#390)", () => {
 
 describe("a further session and unknown packages (#390)", () => {
 	const unread = READ_SET({ packages: null, unread: { packages: "got no answer listing" } });
-	const reserveOpen = { ...RESERVE, kind: "open", continuation: true, budgets: { "issue.write": 1 }, owner: "example-org", repo: "repo" };
+	const reserveOpen = { ...RESERVE, kind: "open", continuation: true, budgets: { transfersOut: 10 }, owner: "example-org", repo: "repo" };
 
 	it("leaves the packages out of the unknowns only when asked", () => {
 		const text = (reservations as any).unknownDestructionText;
@@ -291,7 +291,15 @@ describe("a further session and unknown packages (#390)", () => {
 
 	it("is reserved after the confirmed delete", async () => {
 		const h = harness({
-			chains: [chainFixture({ phase: "recreated", delete: { attempted: iso(T0), confirmed: iso(T0) }, sessions: [] })]
+			chains: [
+				chainFixture({
+					phase: "created",
+					newId: 99,
+					delete: { attempted: iso(T0), confirmed: iso(T0) },
+					create: { attempted: iso(T0), confirmed: iso(T0) },
+					sessions: []
+				})
+			]
 		});
 		(h.github.identity as Mock).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
 		(h.github.destructionSet as Mock).mockResolvedValue(unread);
