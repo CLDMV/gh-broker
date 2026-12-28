@@ -257,7 +257,7 @@ import {
 } from "./search.ts";
 import { wordFaults } from "./words.ts";
 import { keepReport, savedList, takeWords, wordsInForce, type WordsFile } from "./words-store.ts";
-import { refsDigest, rulesDigest } from "./git-search.ts";
+import { printable, refsDigest, rulesDigest } from "./git-search.ts";
 import { readReport, wikiVerdict } from "./report.ts";
 
 /** The issues one `abort` call goes past before it stops. */
@@ -10710,19 +10710,19 @@ export class ScrubService implements ScrubVerbs {
 		const unfound = await this.findLanded(scope, chain, ref.id, started + SEARCH_CALL_MS);
 		chain = current();
 
+		const words = { id: ref.id, words: file.words };
 		// The repo's own issues count while it is there, so that one that is new shows up as not searched.
 		const list = async (): Promise<Listed[]> => {
 			if (chain.phase !== "snapshotted" && chain.phase !== "moved-out") return [];
 			const read = await readNow(() => this.gh.issueNodes(chain.oldName));
 			if ("unread" in read)
 				throw refused(
-					`the issues of ${chain.oldName} couldn't be listed (${whyText(read.unread)}), so nothing can be said about which are searched. Call issue_search again.`
+					`the issues of ${chain.oldName} couldn't be listed (${whyText({ ...read.unread, text: printable(words, read.text) })}), so nothing can be said about which are searched. Call issue_search again.`
 				);
 			return read.read;
 		};
 		let listed = await list();
 		const queue = toRead(chain, searchTargets(chain, listed));
-		const words = { id: ref.id, words: file.words };
 		const repoOf = (where: SearchIn): number | null =>
 			where === "holding" ? this.holdingIdFor(action) : where === "new" ? chain.newId : chain.oldId;
 		let paused: Paused | undefined;

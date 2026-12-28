@@ -207,14 +207,17 @@ describe("which issues are read, and where", () => {
 		});
 	});
 
-	it("a repo that can't be listed gives no answer about it", async () => {
+	it.each([
+		["the list was cut", "the list was cut"],
+		[`text with ${WORD}`, "(a line with a listed word)"]
+	])("a repo that can't be listed gives no answer about it: %s", async (message, why) => {
 		const t = setup({ phase: "moved-out", ...NOT_DELETED, movedOut: {} });
-		t.gh.issueNodes.mockRejectedValue(Object.assign(new Error(`text with ${WORD}`), { status: 500 }));
+		t.gh.issueNodes.mockRejectedValue(Object.assign(new Error(message), { status: 500 }));
 		const err: Error = await t.search({ words: [WORD] }).then(
 			() => new Error("ran"),
 			(e) => e
 		);
-		expect(err.message).toMatch(/couldn't be listed \(noanswer\)/);
+		expect(err.message).toContain(`couldn't be listed (${why})`);
 		expect(err.message).not.toContain(WORD);
 	});
 
