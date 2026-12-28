@@ -347,7 +347,7 @@ describe("holding_labels and a milestone of the name with another day", () => {
 			snapshot: snapshot([{ title: "v1", due_on }])
 		});
 	const refused = async (h: Harness): Promise<void> => {
-		await expect(h.call(HOLDING_LABELS)).rejects.toThrow('the holding repo has the milestone "v1" with another due date');
+		await expect(h.call(HOLDING_LABELS)).rejects.toThrow('the holding repo has the milestone "v1" (here ');
 		expect(h.github.createHoldingMilestone).not.toHaveBeenCalled();
 		expect(stored(h).sessions[0]!.remaining.holdingMeta).toBe(2);
 	};
@@ -405,6 +405,89 @@ describe("holding_labels and a milestone of the name with another day", () => {
 
 	it("can't take a date off, so it refuses", async () => {
 		await refused(wanting([row()], [], {}));
+	});
+});
+
+describe("what becomes of the op of a holding_labels that ends early", () => {
+	const made = { name: "bug" };
+	/** A holding repo whose milestone "v1" has another date and an open issue; `second` is its read right before a change. */
+	const inUse = (labels: unknown[] = []) => {
+		const mine = chain({ phase: "snapshotted", movedOut: {}, snapshot: snapshot([{ title: "v1", due_on: DAY }], labels) });
+		const h = harness({ chains: [mine] });
+		const row = { number: 3, title: "v1", due_on: LATER, open_issues: 0, closed_issues: 0 };
+		const used = [{ ...row, open_issues: 1 }];
+		const second = vi.fn(async (): Promise<never> => used as never);
+		let reads = 0;
+		h.github.holdingMilestones = vi.fn(async () => (reads++ === 0 ? ([row] as never) : second()));
+		return { h, second, used: used as never };
+	};
+	const left = (h: Harness): number | undefined => stored(h).sessions[0]!.remaining.holdingMeta;
+	const full = (h: Harness): void =>
+		void vi.spyOn(h.store, "write").mockImplementation(() => {
+			throw new Error("no space left on device");
+		});
+
+	it("a milestone in use, nothing created: the refund is said", async () => {
+		const { h } = inUse();
+		await expect(h.call(HOLDING_LABELS)).rejects.toThrow("0 item(s) were created or changed, and the op is refunded.");
+		expect(left(h)).toBe(2);
+	});
+
+	it("a milestone in use, nothing created: a refund that isn't saved is said", async () => {
+		const { h, second, used } = inUse();
+		second.mockImplementation(async () => {
+			full(h);
+			return used;
+		});
+		await expect(h.call(HOLDING_LABELS)).rejects.toThrow(
+			"0 item(s) were created or changed, and the refund could not be saved (no space left on device), so the op stays counted."
+		);
+		expect(left(h)).toBe(1);
+	});
+
+	it("a milestone in use after a label was created: the op is said to stay spent", async () => {
+		const { h } = inUse([made]);
+		await expect(h.call(HOLDING_LABELS)).rejects.toThrow("1 item(s) were created or changed, so the op stays spent.");
+		expect(left(h)).toBe(1);
+	});
+
+	it("milestones that can't be read again, nothing created: the refund is said", async () => {
+		const { h, second } = inUse();
+		second.mockRejectedValue(new Error("bad gateway"));
+		await expect(h.call(HOLDING_LABELS)).rejects.toThrow("(bad gateway) — 0 item(s) were created, and the op is refunded");
+		expect(left(h)).toBe(2);
+	});
+
+	it("milestones that can't be read again, nothing created: a refund that isn't saved is said", async () => {
+		const { h, second } = inUse();
+		second.mockImplementation(async () => {
+			full(h);
+			throw new Error("bad gateway");
+		});
+		await expect(h.call(HOLDING_LABELS)).rejects.toThrow("so the op stays counted");
+		expect(left(h)).toBe(1);
+	});
+
+	it("a state that can't be read after the op was counted gives the op back", async () => {
+		const { h, second, used } = inUse();
+		second.mockImplementation(async () => {
+			vi.spyOn(h.store, "read").mockReturnValueOnce({ ok: false, since: "", busy: "EMFILE" });
+			return used;
+		});
+		await expect(h.call(HOLDING_LABELS)).rejects.toThrow(
+			/so nothing was changed on GitHub — nothing was created, and the op is refunded; try again/
+		);
+		expect(left(h)).toBe(2);
+	});
+
+	it("a state that can't be read after a label was created says that the op stays spent", async () => {
+		const { h, second, used } = inUse([made]);
+		second.mockImplementation(async () => {
+			vi.spyOn(h.store, "read").mockReturnValueOnce({ ok: false, since: "", busy: "EMFILE" });
+			return used;
+		});
+		await expect(h.call(HOLDING_LABELS)).rejects.toThrow(/that stands.* — 1 item\(s\) were created, so the op stays spent/);
+		expect(left(h)).toBe(1);
 	});
 });
 
