@@ -56,6 +56,7 @@ import {
 	endChain,
 	endGrants,
 	issuesInHolding,
+	paid,
 	recordSecond,
 	claimStale,
 	CLAIM_STALE_MS,
@@ -581,6 +582,10 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 		d.log(`resolved ${key} at ${chainName} as never transferred.`);
 		// Root's word ends the move at once, but the request may still be on its way.
 		d.log(`The move could still arrive in the holding repo. If it does, the count before a delete finds one issue more than recorded.`);
+		if (chain.unlocked?.[String(pending.originalNumber)])
+			d.log(
+				`Issue #${pending.originalNumber} was unlocked by the broker and is still unlocked. The next move action locks it again; this command sent nothing.`
+			);
 		return 0;
 	}
 	const found = await proveAdopted(d, config, read.state, { scrub, chain }, record, adopted, pending, reason !== undefined);
@@ -669,6 +674,8 @@ async function resolveGone(config: ConfigLayer, d: ScrubDeps, read: ChainRead, r
 		after = { ...after, maxNumber: Math.max(chain.maxNumber, number), claim: claimed ? null : claim };
 	}
 	after = withoutTransfer(after, record);
+	// A lost issue is locked nowhere; the copy of a rebuilt one still is owed its lock.
+	if (entry.resolution === "in-holding") after = paid(after, number);
 	saveRootRecord(config, d, read, advance(after), `${chain.oldName}: issue #${number} is recorded as lost by root: ${reason}`);
 	d.log(`recorded issue #${number} at ${chain.oldName} as lost.${uncheckedNote(unchecked)}`);
 	return 0;
@@ -1219,6 +1226,7 @@ function leftBehind(chain: ChainRecord): string[] {
 	const lines = [...places].map(([where, issues]) => `${where} (${issues.length}): ${issues.join(" ")}`);
 	// Root's command can't switch Actions off: a switch on that was never settled is named.
 	if (actionsSwitch(chain)) lines.push(switchLeft(chain));
+	lines.push(...owedLocks(chain));
 	if (chain.delete.attempted === null) return lines;
 	try {
 		lines.push(`Settings not restored or waived: ${settingsLeft(chain)}.`);
@@ -1228,6 +1236,17 @@ function leftBehind(chain: ChainRecord): string[] {
 	const access = unsettledAccess(chain);
 	if (access.length > 0) lines.push(`Access to organization secrets and variables not restored or waived: ${access.join(", ")}.`);
 	return lines;
+}
+
+/** The locks the broker took off and has not put back, for root to set by hand. */
+function owedLocks(chain: ChainRecord): string[] {
+	const owed = Object.entries(chain.unlocked ?? {}).sort(([a], [b]) => Number(a) - Number(b));
+	if (owed.length === 0) return [];
+	const issues = owed.map(
+		([original, debt]) =>
+			`#${original}${debt.number === undefined ? "" : ` (now #${debt.number})`}${debt.reason ? ` (${debt.reason})` : ""}`
+	);
+	return [`Unlocked by the broker and not locked again, so lock by hand where each one is (${issues.length}): ${issues.join(" ")}`];
 }
 
 /** The steps root does by hand after a stranding. */
@@ -1305,7 +1324,8 @@ async function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		: "";
 	const count = issuesInHolding(chain).length;
 	const strands = count > 0 || chain.delete.attempted !== null;
-	const left = strands ? leftBehind(chain) : [];
+	// With nothing stranded there may still be locks to set.
+	const left = strands ? leftBehind(chain) : owedLocks(chain);
 	const command = `sudo gh-broker scrub retire ${shellQuote(chain.oldName)}`;
 	if (!strands && given !== undefined && given !== "0")
 		throw new Error(`retiring ${chain.oldName} leaves nothing behind: run ${command} without --strand. Nothing was changed.`);
@@ -1339,12 +1359,13 @@ async function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 					...unconfirmed,
 					...(lateLine ? [`${chain.oldName}:${lateLine}`] : [])
 				]
-			: [...looked.lines, `${retired}${lateLine ? `.${lateLine}` : ""}`]
+			: [...looked.lines, `${retired}${lateLine ? `.${lateLine}` : ""}`, ...left.map((line) => `${chain.oldName}: ${line}`)]
 	);
 	if (!strands) {
 		d.log(`retired ${chainName}: phase aborted. A later cycle starts with a fresh open.`);
 		const archive = archiveNotice(next);
 		if (archive) d.log(archive.text);
+		for (const line of left) d.log(`- ${line}`);
 		return 0;
 	}
 	d.log(`retired ${chainName}: phase aborted. Left behind for good:`);
@@ -1364,6 +1385,8 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 	const [chainName, kind, item] = args.words as [string, string, string];
 	const read = unfinishedChain(config, d, chainName, "name them apart or waive per scrub");
 	const { chain } = read;
+	// A lock the broker took off is no restore item, and only root may leave it off.
+	if (kind === "lock") return waiveLock(config, d, read, chainName, item, reason);
 	// A snapshot kind that cannot be read stops the waive before anything is saved, as the agent's calls do.
 	requireReadableKinds(chain);
 	const repo = waiveNeedsPrivacy(chain, kind, item) ? await repoPrivacy(chain, () => d.identity(chain.oldName)) : undefined;
@@ -1387,6 +1410,25 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 	});
 	d.log(`waived ${kind} "${item}" on ${chainName} (by root): ${reason}${phase !== chain.phase ? ` — the chain is ${phase}` : ""}`);
 	if (undone !== undefined) d.log(undone);
+	return 0;
+}
+
+/** `waive <chain> lock <number>`: the broker stops owing that issue its lock. */
+function waiveLock(config: ConfigLayer, d: ScrubDeps, read: ChainRead, chainName: string, item: string, reason: string): number {
+	const { chain } = read;
+	const debt = chain.unlocked?.[item];
+	if (!debt) throw new Error(`no lock is owed for issue ${item} at ${chain.oldName}`);
+	const where = `issue #${debt.number ?? item}${debt.reason ? `, reason ${debt.reason}` : ""}`;
+	saveChain(config, d, read, paid(chain, Number(item)), [
+		`${chain.oldName}: the lock of issue #${item} was waived BY ROOT: ${reason}. Lock it by hand: ${where}`
+	]);
+	d.audit({
+		ts: new Date(d.now()).toISOString(),
+		decision: "scrub-waive",
+		by: "root",
+		detail: `${chain.oldName}: lock "${item}" — ${reason}`
+	});
+	d.log(`waived the lock of issue #${item} on ${chainName} (by root): ${reason}. Lock it by hand: ${where}`);
 	return 0;
 }
 
