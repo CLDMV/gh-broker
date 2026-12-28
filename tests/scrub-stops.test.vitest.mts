@@ -180,6 +180,7 @@ describe("a further session is never refused for stops", () => {
 		reads(h, tagged("v1.1.0"));
 		expect(await text(h, FURTHER)).toContain(lost("v1.1.0"));
 		await h.call({ action: "session_open", reservationId: h.readState().reservation!.id, ...CONSUME });
+		h.store.write({ ...h.readState(), cooldownUntilMs: 0 }); // the pause after a code is over
 		await refused(h, DELETE, lost("v1.1.0"));
 	});
 
