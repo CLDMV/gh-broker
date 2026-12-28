@@ -124,10 +124,18 @@ describe("a request that never went out", () => {
 		expectUnsent(h, move);
 	});
 
-	it("says the op stays counted where the chain was halted while the call waited", async () => {
-		const h = back.start();
+	const spent = (h: Harness, move: Move): boolean => (chainOf(h).sessions[0]!.remaining[move.budget] ?? 0) < 3;
+
+	it.each<[string, Move]>([
+		["issue_transfer_out", out],
+		["abort", abort],
+		["issue_transfer_back", back]
+	])("says %s's op stays counted where the chain was halted while the call waited", async (_name, move) => {
+		const h = move.start();
 		const { pacer } = h.service as unknown as { pacer: { acquire: () => Promise<void> } };
 		vi.spyOn(pacer, "acquire").mockImplementation(async () => {
+			// Only once the call has spent its op, which is the wait before the request.
+			if (!spent(h, move)) return;
 			await h.store.run(() => {
 				const read = h.store.read();
 				if (!read.ok) throw new Error("state unreadable");
@@ -137,18 +145,24 @@ describe("a request that never went out", () => {
 				h.store.write({ ...read.state, scrubs: { ...read.state.scrubs, "scrub-1": { ...scrub, chains } } });
 			});
 		});
-		await expect(back.call(h)).rejects.toThrow(/was not sent: .*a test halt.*the op stays counted/);
-		expect(fn(h.github.transferNode)).not.toHaveBeenCalled();
+		await expect(move.call(h)).rejects.toThrow(/was not sent: .*a test halt.*the op stays counted/);
+		expect(fn(move.send(h))).not.toHaveBeenCalled();
 		expect(Object.keys(chainOf(h).transfers ?? {})).toEqual([]);
-		expect(chainOf(h).sessions[0]!.remaining.transfersBack).toBe(2);
+		expect(chainOf(h).movedOut[`pending:${move.node}`]).toBeUndefined();
+		expect(chainOf(h).sessions[0]!.remaining[move.budget]).toBe(2);
 	});
 
-	it("gives the op back where the read of the destination times out", async () => {
-		const h = back.start();
-		fn(h.github.identity)
-			.mockResolvedValueOnce({ id: 42, fullName: NAME, private: true })
-			.mockRejectedValue(new Error("the read timed out"));
-		await expect(back.call(h)).rejects.toThrow(/was not sent: .*the read timed out.*the op is refunded/);
-		expectUnsent(h, back);
+	// A move out reads nothing between its spend and its first request, so it has no such row.
+	it.each<[string, Move, number]>([
+		["abort", abort, 11],
+		["issue_transfer_back", back, 42]
+	])("gives %s its op back where the read of the destination times out", async (_name, move, id) => {
+		const h = move.start();
+		fn(h.github.identity).mockImplementation(async () => {
+			if (spent(h, move)) throw new Error("the read timed out");
+			return { id, fullName: NAME, private: true };
+		});
+		await expect(move.call(h)).rejects.toThrow(/was not sent: .*the read timed out.*the op is refunded/);
+		expectUnsent(h, move);
 	});
 });
