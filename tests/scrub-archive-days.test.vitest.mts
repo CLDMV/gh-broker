@@ -139,7 +139,7 @@ describe("an archive's 30 days, with the recorded time ahead of the clock", () =
 	});
 
 	it("root's retire, which names the day", async () => {
-		const h = world();
+		const h = world({ ...beforeDelete, movedOut: {} });
 		expect(await root(h, "retire", REPO)).toContain(notice(T0 + AHEAD));
 		await goesAfter(h, T0 + AHEAD);
 	});
@@ -165,7 +165,7 @@ describe("abort names the day its archive is deleted", () => {
 
 describe("an archive's 30 days after import --clock", () => {
 	it("start again from the clock for an end stamped later than it, and the new day is named", async () => {
-		const h = world();
+		const h = world({ ...beforeDelete, movedOut: {} });
 		await root(h, "retire", REPO);
 		h.clock.t = T0 + DAY;
 		expect(await root(h, "import", h.statePath, "--clock")).toContain(notice(T0 + DAY));
@@ -186,7 +186,7 @@ describe("an archive's 30 days after import --clock", () => {
 	});
 
 	it("stay as they were for an end the clock has passed", async () => {
-		const h = world();
+		const h = world({ ...beforeDelete, movedOut: {} });
 		await root(h, "retire", REPO);
 		const stamped = h.readState().scrubs["scrub-1"]!.chains[0]!.abortedAt;
 		h.clock.t = T0 + AHEAD + DAY;

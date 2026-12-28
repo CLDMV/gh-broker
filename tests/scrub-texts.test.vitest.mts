@@ -260,7 +260,7 @@ describe("the day the archive is deleted is named (#399)", () => {
 		expect(h.manual()).toContain(NOTICE("2026-12-31"));
 	});
 
-	const retire = async (over: Record<string, unknown>): Promise<string> => {
+	const retire = async (over: Record<string, unknown>, ...more: string[]): Promise<string> => {
 		mkdirSync(ROOT, { recursive: true });
 		const dir = mkdtempSync(join(ROOT, "case-"));
 		const statePath = join(dir, "scrub-state.json");
@@ -273,17 +273,24 @@ describe("the day the archive is deleted is named (#399)", () => {
 			rename: (from: string, to: string) => renameSync(from, to),
 			audit: vi.fn()
 		});
-		expect(await runCli(["scrub", "retire", REPO], d)).toBe(0);
+		expect(await runCli(["scrub", "retire", REPO, ...more], d)).toBe(0);
 		expect(readFileSync(join(dir, "manual.md"), "utf8")).toContain("the chain was retired by root");
 		return out.join("\n");
 	};
 
 	it("retire names it", async () => {
-		expect(await retire({})).toContain(NOTICE("2027-01-22"));
+		const neverSent = {
+			phase: "moved-out",
+			newId: null,
+			movedOut: {},
+			delete: { attempted: null, confirmed: null },
+			create: { attempted: null, confirmed: null }
+		};
+		expect(await retire(neverSent)).toContain(NOTICE("2027-01-22"));
 	});
 
 	it("retire names none for a chain that is kept, its issues still in holding", async () => {
-		const text = await retire({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } });
+		const text = await retire({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } }, "--strand", "1");
 		expect(text).toContain("retired");
 		expect(text).not.toContain("is deleted on");
 	});
