@@ -535,7 +535,7 @@ export function scrubGithub(
 			const read = await readSnapshot(octokit(), owner, repo, repoId, { ...signal(), ...(opts ?? {}) });
 			return opts?.light ? read : { ...read, settings: await readSettingsOf(fullName) };
 		},
-		readSettings: (fullName) => readSettingsOf(fullName),
+		readSettings: readSettingsOf,
 		allIssues: (fullName) => {
 			const { owner, repo } = split(fullName);
 			return allIssuesOf(octokit(), owner, repo, signal());

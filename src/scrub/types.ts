@@ -173,8 +173,6 @@ export interface Said {
 	waits: string[];
 	/** The names in the saved settings, each as `<kind>:<name>`. */
 	list: string[];
-	/** The saved settings as lines without values, see `settingLines`. */
-	settings: string[];
 	locks: number[];
 	stands: Stands;
 }
@@ -200,7 +198,6 @@ const SAID: { [K in keyof Said]: (v: unknown) => v is Said[K] } = {
 	pulls: isNumbers,
 	waits: isTexts,
 	list: isTexts,
-	settings: isTexts,
 	locks: isNumbers,
 	stands: isStands
 };
@@ -533,6 +530,8 @@ export interface BatchGrantItem {
 	pulls?: PullsWord;
 	/** `npm_ack`: the package list checked at reserve (§6). */
 	packages?: string[];
+	/** `delete`: `takenAt` of the settings snapshot the owner was shown. */
+	takenAt?: string;
 	/** The facts behind the item's sentences; absent from a grant an older version saved. */
 	said?: Partial<Said>;
 }
@@ -602,6 +601,8 @@ export interface ReservationCommon {
 	 * own write; a spent reservation is never consumable again.
 	 */
 	spentAt?: string;
+	/** `delete`: `takenAt` of the settings snapshot the owner was shown. */
+	takenAt?: string;
 	/** The facts behind the approval's sentences (a batch's stand on its items). */
 	said?: Partial<Said>;
 }
@@ -1087,12 +1088,17 @@ const APPROVAL_FIELDS: Fields<Optional<BatchItemPayload>> = {
 	npmProvenance: when(isBoolean),
 	npm: parsed(parseNpmNote),
 	pulls: when(isPullsWord),
+	takenAt: when(isText),
 	packages: when(isTexts),
 	said: when(isSaid)
 };
 const ITEM_FIELDS: Fields<Optional<Omit<BatchGrantItem, keyof BatchItemPayload>>> = { reason: when(isText) };
 /** Every reservation's optional fields, and each kind's own. */
-const COMMON_FIELDS: Fields<Optional<ReservationCommon>> = { spentAt: when(isIso), said: APPROVAL_FIELDS.said };
+const COMMON_FIELDS: Fields<Optional<ReservationCommon>> = {
+	spentAt: when(isIso),
+	said: APPROVAL_FIELDS.said,
+	takenAt: APPROVAL_FIELDS.takenAt
+};
 type OwnFields<K extends ReservationKind> = Fields<Optional<Omit<Extract<ScrubReservation, { kind: K }>, keyof ReservationCommon>>>;
 const KIND_FIELDS: { [K in ReservationKind]: OwnFields<K> } = {
 	open: {},

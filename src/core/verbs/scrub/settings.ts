@@ -188,7 +188,7 @@ type At = { owner: string; repo: string };
 export type Permission = "Actions" | "Administration" | "Contents" | "Metadata" | "Pages";
 
 /** What is known of one setting. An empty, off or null value says there is none; a field that is absent says nothing. */
-export type Answer = { value: unknown } | { unavailable: "plan" | "visibility" } | { unread: Unread; needs: Permission };
+export type Answer = { value: unknown } | { unavailable: "plan" | "visibility" } | { unread: Unread; needs?: Permission };
 
 /** An error of GitHub's that is an answer: its status, and how its message starts. */
 interface Absent {
@@ -201,6 +201,8 @@ export interface ReadSetting {
 	/** GitHub has it only for repos of this visibility: the other kind isn't asked. */
 	only?: "public" | "private";
 	needs: Permission;
+	/** Fields of the value without which GitHub didn't say. */
+	required?: readonly string[];
 	absent?: Absent;
 	read(at: At, reads: SettingReads): Promise<unknown>;
 	/** An entry that writes is a {@link Setting}, in {@link SETTINGS}. */
@@ -271,9 +273,10 @@ const each = <R extends "GET /repos/{owner}/{repo}/autolinks" | "GET /repos/{own
 	read: async (at, reads) => (await reads.list(route, at, { ...byId, ...spec })).rows.map((row) => pick(row, must, may))
 });
 
-/** Fields of the repo's answer that GitHub's schema calls optional. */
+/** Fields of the repo's answer that GitHub's schema calls optional. One that is left out keeps the entry from counting as read. */
 const ofRepo = (may: FieldsOf<Data<"GET /repos/{owner}/{repo}">>): ReadSetting => ({
 	needs: "Metadata",
+	required: Object.keys(may),
 	read: async (_at, reads) => pick(await reads.repo(), {}, may)
 });
 const ofGraph = (shape: Shape): ReadSetting => ({ needs: "Metadata", read: async (_at, reads) => pick(await reads.graph(), shape) });
@@ -289,7 +292,7 @@ class Told extends Error {
 }
 
 /** GitHub answered, and the answer doesn't settle the question. */
-const unsure = (text: string): Answer => ({ unread: { why: "unsure", text }, needs: "Administration" });
+const unsure = (text: string, needs?: Permission): Answer => ({ unread: { why: "unsure", text }, ...(needs ? { needs } : {}) });
 
 const RULE_FLAGS = [
 	"allowsDeletions",
@@ -357,8 +360,8 @@ async function branchRules(at: At, reads: SettingReads): Promise<Row[]> {
 }
 
 /**
- * What a repo's branch protection is. An empty list of rules is not believed by itself: GitHub gives one to a private
- * repo whose plan has no protection, and nobody has looked at what it gives there on a plan that has it.
+ * What a repo's branch protection is. A token without the right is refused the list, so an empty one is an answer, but a
+ * private repo whose plan has no protection gets it too: the default branch's own answer tells the two apart.
  */
 export async function protectionOf(at: At, reads: SettingReads): Promise<Answer> {
 	const repo = await reads.repo();
@@ -366,24 +369,21 @@ export async function protectionOf(at: At, reads: SettingReads): Promise<Answer>
 	const rules = await branchRules(at, reads);
 	if (rules.length > 0) return { value: rules };
 	const branch = repo.default_branch;
-	let open = typeof branch !== "string" || branch === "";
-	if (typeof branch === "string" && branch !== "") {
-		try {
-			await reads.get("GET /repos/{owner}/{repo}/branches/{branch}/protection", { ...at, branch });
-		} catch (err) {
-			if (isPrivate && errStatus(err) === 403 && errMessage(err).startsWith("Upgrade to GitHub Pro")) return { unavailable: "plan" };
-			// Octokit puts the documentation's address behind GitHub's message. An empty repo has no default branch to find.
-			const said = errMessage(err).replace(/ - https:\/\/\S+$/, "");
-			if (errStatus(err) !== 404 || (said !== "Branch not protected" && said !== "Branch not found")) throw err;
-			open = true;
-		}
+	// A private repo without a default branch can't be asked about its plan.
+	if (typeof branch !== "string" || branch === "")
+		return isPrivate
+			? unsure("GitHub listed no branch protection rule, which in a private repo doesn't show that there is none")
+			: { value: [] };
+	try {
+		await reads.get("GET /repos/{owner}/{repo}/branches/{branch}/protection", { ...at, branch });
+	} catch (err) {
+		if (isPrivate && errStatus(err) === 403 && errMessage(err).startsWith("Upgrade to GitHub Pro")) return { unavailable: "plan" };
+		// Octokit puts the documentation's address behind GitHub's message. An empty repo has no default branch to find.
+		const said = errMessage(err).replace(/ - https:\/\/\S+$/, "");
+		if (errStatus(err) !== 404 || (said !== "Branch not protected" && said !== "Branch not found")) throw err;
+		return { value: [] };
 	}
-	if (!isPrivate && open) return { value: [] };
-	return unsure(
-		isPrivate
-			? "GitHub listed no branch protection rule, which in a private repo doesn't show that there is none"
-			: "GitHub listed no branch protection rule, yet the default branch answers as protected"
-	);
+	return unsure("GitHub listed no branch protection rule, yet the default branch answers as protected");
 }
 
 /** By inventory id. Read only: none of them restores. An entry moves to {@link SETTINGS} when it gets a write. */
@@ -396,8 +396,10 @@ export const READ_SETTINGS = {
 		read: async (_at, reads) => {
 			const { pull_request_creation_policy: pulls } = pick(await reads.repo(), {}, { pull_request_creation_policy: "string" });
 			const { issueCreationPolicy: issues } = pick(await reads.graph(), { issueCreationPolicy: "text" });
-			// null doesn't say who may open issues: GitHub has ALL for anyone.
-			return { ...(pulls === undefined ? {} : { pulls }), ...(issues === null ? {} : { issues }) };
+			// null doesn't say who may open issues: GitHub has ALL for anyone. It stays where nothing else would, as an
+			// answer of nothing doesn't count as read.
+			if (pulls === undefined) return { issues };
+			return { pulls, ...(issues === null ? {} : { issues }) };
 		}
 	},
 	"repo.sponsor": ofGraph({ hasSponsorshipsEnabled: "boolean" }),
@@ -553,7 +555,7 @@ export const READ_SETTINGS = {
 				const ruleset = pick(data, { name: "string", enforcement: "string" }, may);
 				// GitHub leaves the list out for a token that may not write: that is never "nobody".
 				if (ruleset.bypass_actors === undefined)
-					throw new Told(unsure("GitHub didn't say who may bypass a ruleset; that takes Administration: read and write"));
+					throw new Told(unsure("GitHub didn't say who may bypass a ruleset; that takes Administration: read and write", "Administration"));
 				rulesets.push(ruleset);
 			}
 			return rulesets;

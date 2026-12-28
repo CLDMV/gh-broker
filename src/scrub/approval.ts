@@ -4,7 +4,6 @@ import { isUnread, type Unread } from "../core/verbs/scrub/rest.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import { covers } from "./compare.ts";
 import { savedWord } from "./inventory.ts";
-import { settingsNamed } from "./saved-settings.ts";
 import { namedUpTo } from "../escape-text.ts";
 import { grownFields, issueList, packagesLeftOut, unknownDestructionText, withoutPackages, withSnapshot } from "./reservations.ts";
 import { iso } from "./narrow.ts";
@@ -101,7 +100,6 @@ const UNSAID: Partial<Record<keyof Said, (approved: Partial<Said>, now: Partial<
 	pulls: (approved, now) => `these open pull requests: ${namedUpTo(added(approved.pulls, now.pulls).map(String), NAMED)}`,
 	waits: (approved, now) => `that these environments wait: ${namedUpTo(added(approved.waits, now.waits), NAMED)}`,
 	list: (approved, now) => `these saved settings: ${namedUpTo(added(approved.list, now.list).map(savedWord), NAMED, "; ")}`,
-	settings: (approved, now) => `these settings: ${settingsNamed(added(approved.settings, now.settings))}`,
 	locks: (approved, now) => `that these issues are locked again: ${issueList(added(approved.locks, now.locks), NAMED)}`
 };
 
