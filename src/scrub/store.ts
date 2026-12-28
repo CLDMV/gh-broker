@@ -679,7 +679,8 @@ export function parseArchive(text: string, identity: ArchiveIdentity): ChainArch
 
 /** Whether an archive holds the original with this node id. */
 export function archiveHolds(archive: ChainArchive | undefined, node: string): boolean {
-	return archive?.issues.some((i) => i.nodeId === node) ?? false;
+	// An entry made for a move back was never proof that the original was deleted.
+	return archive?.issues.some((i) => i.nodeId === node && i.movedBack !== true) ?? false;
 }
 
 /** Whether an archive file is the scrub's own: version 2, same scrub id and old repo id. */
