@@ -45,19 +45,23 @@ interface Base {
 	/** public, private: GitHub has it only there. plan: in a private repo only on some plans. */
 	repo?: "public" | "private" | "plan";
 	find?: (s: Sources) => Found;
+	/** The kind of saved setting it is about. */
+	kind?: string;
+	/** Has to be done, or noted down, before the code: an approval shows it under DO FIRST. */
+	before?: true;
 }
 
 /** `back`: this version puts it back. `later`: GitHub could, this version doesn't yet. `look`: this version doesn't
  * read it. */
 export type Entry = Base & ({ result: "first" | "lost" | "hand" | "unknown" | "later"; reason: string } | { result: "back" | "look" });
 
-export type Section = "first" | "lost" | "byHand" | "later" | "unknown" | "back" | "none";
+export type Section = "first" | "lost" | "byHand" | "later" | "unknown" | "back" | "none" | "onlyPublic" | "onlyPrivate";
 export interface Line {
 	entry: Entry;
 	found: Found;
 }
 
-type More = Pick<Base, "page" | "repo" | "find">;
+type More = Pick<Base, "page" | "repo" | "find" | "kind" | "before">;
 const reasoned =
 	(result: "first" | "lost" | "hand" | "unknown" | "later") =>
 	(id: string, row: number, label: string, reason: string, more?: More): Entry => ({ id, row, label, result, reason, ...more });
@@ -95,14 +99,15 @@ const secrets =
 	(scope: keyof NonNullable<DestructionIdentities["secrets"]>) =>
 	({ set }: Sources): Found =>
 		set?.identities?.secrets?.[scope];
-/** An empty list can mean no right to see the drafts. */
-const advisories = ({ set }: Sources): Found =>
-	set?.identities?.securityAdvisories?.length ? set.identities.securityAdvisories : undefined;
+/** A private repo has none that are public; elsewhere an empty list can mean no right to see the drafts. */
+const advisories = ({ set, private: isPrivate }: Sources): Found => {
+	const list = set?.identities?.securityAdvisories;
+	if (list?.length) return list;
+	return isPrivate && list ? 0 : undefined;
+};
 const immutable = ({ set }: Sources): Found => set?.stops?.immutable;
-const saved =
-	(kind: string) =>
-	({ saved: names }: Sources): Found =>
-		names?.[kind];
+/** An entry over one kind of {@link Sources.saved}. */
+const saved = (kind: string): More => ({ kind, find: ({ saved: names }) => names?.[kind] });
 const noEnvironments = ({ saved: names }: Sources): Found => (names?.environments?.length === 0 ? 0 : undefined);
 const environmentSecrets = (s: Sources): Found => noEnvironments(s) ?? secrets("environment")(s);
 /** A repo with it is refused. */
@@ -123,7 +128,8 @@ const ORG_RIGHT = "Setting these again needs a right in the organization that th
 const REWRITTEN = "An issue that has to be written again loses these, and this version doesn't set them there yet.";
 const UNSAVED =
 	"An issue that has to be written again loses these, and this version doesn't save them. Note them down before the delete; they can be set again afterwards.";
-const MOVE_MAY_DROP = "A move may drop or change these, and this version doesn't save them yet.";
+const MOVE_MAY_DROP =
+	"A move may drop or change these, and this version doesn't save them yet. Note them down before the issues are moved.";
 const SWITCHED_OFF = "Scrub switches them off for the move, and this version doesn't switch them on again yet.";
 const SECURITY = { page: "settings/security_analysis" };
 
@@ -131,18 +137,18 @@ const SECURITY = { page: "settings/security_analysis" };
 // prettier-ignore
 export const INVENTORY: readonly Entry[] = [
 	back("repo.name", 1, "Name and owner"),
-	back("repo.settings", 2, "Description, homepage, template switch and sign-off switch"),
+	back("repo.settings", 2, "Description, homepage, template switch and sign-off switch", { kind: "meta" }),
 	hand("repo.visibility", 3, "Visibility", "The new repo is private. If the old one was public or internal, change it after looking at the result.",
 		{ page: "settings" }),
 	look("repo.topics", 4, "Topics"),
-	back("repo.features", 5, "Which features are on"),
+	back("repo.features", 5, "Which features are on", { kind: "features" }),
 	look("repo.pulls-policy", 6, "Who may open pull requests and issues"),
 	look("repo.pulls-switch", 6, "Whether pull requests are on"),
 	look("repo.forking", 6, "Whether forking is allowed"),
 	look("repo.sponsor", 6, "Sponsor button"),
-	back("repo.merge", 7, "Merge settings and default merge messages", { repo: "plan" }),
-	back("repo.default-branch", 8, "Default branch"),
-	back("repo.custom-properties", 9, "Custom property", { find: saved("custom_properties") }),
+	back("repo.merge", 7, "Merge settings and default merge messages", { repo: "plan", kind: "merge" }),
+	back("repo.default-branch", 8, "Default branch", { kind: "default_branch" }),
+	back("repo.custom-properties", 9, "Custom property", { ...saved("custom_properties") }),
 	look("repo.autolinks", 10, "Automatic link"),
 	look("repo.interactions", 11, "Interaction limit", { repo: "public" }),
 	look("repo.pull-cap", 12, "Limit on open pull requests", { repo: "public" }),
@@ -188,16 +194,16 @@ export const INVENTORY: readonly Entry[] = [
 	lost("code.attestations", 28, "Signed build attestations", OLD_COMMITS),
 	back("issues.all", 29, "Issues", { find: ({ issues }) => issues }),
 	back("issues.numbers", 30, "Issue numbers"),
-	back("issues.labels", 31, "Label", { find: saved("labels") }),
-	back("issues.milestones", 31, "Milestone", { find: saved("milestones") }),
+	back("issues.labels", 31, "Label", { ...saved("labels") }),
+	back("issues.milestones", 31, "Milestone", { ...saved("milestones") }),
 	back("issues.marks", 32, "Labels and milestone of a moved issue"),
 	hand("issues.marks-rewritten", 32, "Labels, milestone and closed state of an issue that is written again", UNCHECKED),
 	later("issues.assignees", 33, "Assignees of a rebuilt issue", REWRITTEN),
-	later("issues.type", 34, "Type of an issue", UNSAVED),
-	later("issues.parent", 34, "Parent of an issue that is written again", UNSAVED),
-	later("issues.sub-order", 35, "Order of sub-issues", MOVE_MAY_DROP),
+	later("issues.type", 34, "Type of an issue", UNSAVED, { before: true }),
+	later("issues.parent", 34, "Parent of an issue that is written again", UNSAVED, { before: true }),
+	later("issues.sub-order", 35, "Order of sub-issues", MOVE_MAY_DROP, { before: true }),
 	later("issues.blocked-by", 36, "\"Blocked by\" of an issue that is written again", REWRITTEN),
-	later("issues.relates-to", 36, "\"Relates to\"", MOVE_MAY_DROP),
+	later("issues.relates-to", 36, "\"Relates to\"", MOVE_MAY_DROP, { before: true }),
 	later("issues.fields", 37, "Issue fields of an issue that is written again", REWRITTEN),
 	back("issues.locks", 38, "Locked issues"),
 	hand("issues.pins", 38, "Pinned issues",
@@ -237,21 +243,21 @@ export const INVENTORY: readonly Entry[] = [
 	lost("releases.downloads", 49, "Download counts", GITHUBS_OWN, { find: count("releaseAssets") }),
 	lost("releases.reactions", 49, "Reactions on releases", THEMSELVES, { find: count("releases") }),
 	hand("releases.marketplace", 50, "Listing on the Marketplace", WEBSITE, { find: count("releases") }),
-	hand("packages.linked", 51, "Packages", "What the delete does to each is in the approval of the delete.", { find: packages }),
-	back("people.collaborators", 52, "Collaborator", { find: saved("collaborators") }),
-	back("people.teams", 53, "Team", { find: saved("teams") }),
+	hand("packages.linked", 51, "Packages", "GitHub may delete them with the repo or leave them without a link to it. The approval names each one after 'Packages found'.", { find: packages }),
+	back("people.collaborators", 52, "Collaborator", { ...saved("collaborators") }),
+	back("people.teams", 53, "Team", { ...saved("teams") }),
 	look("people.invitations", 54, "Open invitation"),
 	hand("people.email-invitations", 55, "Invitation sent to an e-mail address", "GitHub's call takes only an account name, not an address.",
 		{ page: "settings/access" }),
 	later("people.deploy-keys", 56, "Deploy key",
-		"This version saves only how many there are: deploy keys are not restored yet. Add them again by hand.",
-		{ page: "settings/keys", find: count("deployKeys") }),
-	back("people.webhooks", 57, "Webhook", { find: saved("webhooks") }),
+		"This version saves only how many there are and doesn't restore them. Note down title, key and whether it may write, and add them again by hand.",
+		{ page: "settings/keys", find: count("deployKeys"), before: true }),
+	back("people.webhooks", 57, "Webhook", { ...saved("webhooks") }),
 	hand("people.webhook-unaddressed", 57, "Webhook without a usable address", "This version can't create it again.",
-		{ page: "settings/hooks", find: saved("webhooks.unaddressed") }),
+		{ page: "settings/hooks", ...saved("webhooks.unaddressed") }),
 	hand("people.webhook-secrets", 58, "Secret of a webhook",
 		"GitHub shows only `********`. The webhook stays switched off until it is entered and you switch it on.",
-		{ page: "settings/hooks", find: saved("webhooks.secret") }),
+		{ page: "settings/hooks", ...saved("webhooks.secret") }),
 	lost("people.deliveries", 59, "Record of webhook deliveries", GITHUBS_OWN),
 	hand("people.apps", 60, "An App limited to chosen repos", "GitHub doesn't say whether this repo is one of them."),
 	hand("people.tokens", 61, "Other people's tokens limited to this repo", "Only their owners can see and change them."),
@@ -260,7 +266,7 @@ export const INVENTORY: readonly Entry[] = [
 	hand("secrets.dependabot", 62, "Dependabot secret", VALUE, { page: "settings/secrets/dependabot", find: secrets("dependabot") }),
 	hand("secrets.codespaces", 62, "Codespaces secret", VALUE, { page: "settings/secrets/codespaces", find: secrets("codespaces") }),
 	hand("secrets.agents", 62, "Secret for agents", VALUE),
-	back("secrets.variables", 63, "Variable of the repo", { find: saved("variables") }),
+	back("secrets.variables", 63, "Variable of the repo", { ...saved("variables") }),
 	back("secrets.environment-variables", 63, "Variables of environments"),
 	look("secrets.agent-variables", 64, "Variable for agents"),
 	back("secrets.org", 65, "Organization secrets and variables for Actions and Dependabot shared with the repo"),
@@ -268,13 +274,13 @@ export const INVENTORY: readonly Entry[] = [
 		ORG_RIGHT),
 	hand("secrets.org-agents", 66, "An organization secret or variable for agents",
 		ORG_RIGHT),
-	back("rules.environments", 67, "Environment", { repo: "plan", find: saved("environments") }),
+	back("rules.environments", 67, "Environment", { repo: "plan", ...saved("environments") }),
 	hand("rules.environment-unset", 67, "Part of an environment's protection", "GitHub or this version can't set it back.",
-		{ page: "settings/environments", repo: "plan", find: saved("environments.unset") }),
+		{ page: "settings/environments", repo: "plan", ...saved("environments.unset") }),
 	later("rules.environment-apps", 68, "App's rule on an environment", "This version reads the rule but doesn't add it yet.",
-		{ page: "settings/environments", find: saved("environments.apps") }),
+		{ page: "settings/environments", ...saved("environments.apps") }),
 	hand("rules.admin-bypass", 69, "\"Administrators may bypass\" off", NO_CALL,
-		{ page: "settings/environments", find: saved("environments.bypass") }),
+		{ page: "settings/environments", ...saved("environments.bypass") }),
 	look("rules.environment-pins", 70, "Pinned environments", { find: noEnvironments }),
 	look("rules.rulesets", 71, "Ruleset", { repo: "plan" }),
 	look("rules.branch-protection", 72, "Branch protection", { repo: "plan" }),
@@ -321,13 +327,13 @@ export const INVENTORY: readonly Entry[] = [
 	first("security.dismissed-alerts", 93, "Dismissed alerts",
 		"A later scan makes new alerts, and GitHub doesn't say which old one each matches. Note down alert, reason and comment."),
 	first("security.advisories", 94, "Security advisory", "The delete takes its text, and this version doesn't save it. Copy it.",
-		{ repo: "public", find: advisories }),
+		{ find: advisories }),
 	first("security.advisory-comments", 94, "Internal comments of an advisory",
 		"GitHub doesn't show them to a token that may only read, so scrub can't tell whether there are any. Copy them first.",
-		{ repo: "public", find: advisories }),
+		{ find: advisories }),
 	first("security.advisory-fork", 94, "Private fork of an advisory",
 		"This version doesn't save it, and GitHub doesn't document what a delete does to it. Copy unfinished work first.",
-		{ repo: "public", find: advisories }),
+		{ find: advisories }),
 	later("pages.site", 95, "Pages", "This version doesn't switch Pages on yet. Do it once the repo is public.",
 		{ page: "settings/pages", repo: "plan", find: pages }),
 	first("pages.domain", 95, "The Pages domain", "While the site is off, somebody else may be able to claim it. Verify it or take out its DNS entry.",
@@ -335,7 +341,7 @@ export const INVENTORY: readonly Entry[] = [
 	back("repo.archived", 96, "Archived mark", { find: refused }),
 	back("code.sha256", 97, "SHA-256 format", { find: refused }),
 	later("issues.close-reason", 98, "Close reason", REWRITTEN),
-	later("issues.status", 98, "Status of an issue", MOVE_MAY_DROP),
+	later("issues.status", 98, "Status of an issue", MOVE_MAY_DROP, { before: true }),
 	later("issues.hidden-comment", 98, "Hidden comment", REWRITTEN),
 	unknown("issues.artifacts", 99, "An artifact attached to an issue",
 		"GitHub doesn't document whether a move keeps it. It can contain the removed thing."),
@@ -356,15 +362,24 @@ const SECTION: Record<Entry["result"], Exclude<Section, "none">> = {
 	unknown: "unknown",
 	back: "back"
 };
-const ONLY = { public: "(public repos only)", private: "(private repos only)" } as const;
 
 /** In which one section each entry stands. The only place that decides this. */
 export function sorted(sources: Sources): Record<Section, Line[]> {
-	const sections: Record<Section, Line[]> = { first: [], lost: [], byHand: [], later: [], unknown: [], back: [], none: [] };
+	const sections: Record<Section, Line[]> = {
+		first: [],
+		lost: [],
+		byHand: [],
+		later: [],
+		unknown: [],
+		back: [],
+		none: [],
+		onlyPublic: [],
+		onlyPrivate: []
+	};
 	for (const entry of INVENTORY) {
 		const only = entry.repo === "plan" ? undefined : entry.repo;
 		if (only && sources.private === (only === "public")) {
-			sections.none.push({ entry: { ...entry, label: `${entry.label} ${ONLY[only]}` }, found: undefined });
+			sections[only === "public" ? "onlyPublic" : "onlyPrivate"].push({ entry, found: undefined });
 			continue;
 		}
 		const found = entry.find?.(sources);
@@ -388,27 +403,45 @@ export function lineText({ entry, found }: Line, repo?: string): string[] {
 const told = ({ entry, found }: Line): boolean => entry.row !== 0 || found !== undefined;
 const isLook = ({ entry }: Line): boolean => entry.result === "look";
 
+/** What has no entries of its own to tell, by why it isn't there. */
+const ABSENT = {
+	none: "CHECKED, AND THERE IS NONE",
+	onlyPublic: "ONLY IN PUBLIC REPOS, so not here",
+	onlyPrivate: "ONLY IN PRIVATE REPOS, so not here"
+} as const;
 /** A list's sections, in the order an approval shows them. */
-const SHOWN = ["first", "lost", "byHand", "unknown", "back", "none"] as const;
+const SHOWN = ["first", "lost", "byHand", "unknown", "back", "none", "onlyPublic", "onlyPrivate"] as const;
 type Shown = Record<(typeof SHOWN)[number], Line[]>;
+type Headed = Exclude<keyof Shown, keyof typeof ABSENT>;
 
-/** {@link sorted} as an approval shows it: what only a later version brings back, and what this one doesn't read, is
- * done by hand. */
+/** Whose approval the list is in, and whether it gives numbers for the names that come back. */
+export interface How {
+	step: "open" | "delete";
+	counted?: boolean;
+}
+
+/** {@link sorted} as an approval shows it: what only a later version brings back is done by hand, and what has to be
+ * done or noted down before the code, or isn't read, stands first. */
 function shown(sources: Sources): Shown {
 	const s = sorted(sources);
+	const hand = [...s.byHand, ...s.later];
 	return {
-		first: s.first.filter((line) => !isLook(line)),
+		first: [...s.first.filter((line) => !isLook(line)), ...hand.filter(({ entry }) => entry.before), ...s.first.filter(isLook)],
 		lost: s.lost,
-		byHand: [...s.first.filter(isLook), ...s.byHand, ...s.later],
+		byHand: hand.filter(({ entry }) => !entry.before),
 		unknown: s.unknown.filter(told),
 		back: s.back,
-		none: s.none
+		none: s.none,
+		onlyPublic: s.onlyPublic,
+		onlyPrivate: s.onlyPrivate
 	};
 }
 
-/** An entry with its names or count in brackets. */
-const item = ({ entry, found }: Line): string =>
-	found === undefined ? entry.label : `${entry.label} (${Array.isArray(found) ? found.join(", ") : found})`;
+/** An entry, with its count or names inside `around`. */
+const item = ({ entry, found }: Line, [open, close]: readonly [string, string], separator = "; "): string =>
+	found === undefined ? entry.label : `${entry.label}${open}${Array.isArray(found) ? found.join(separator) : found}${close}`;
+const BRACKETS = [" (", ")"] as const;
+const COLON = [": ", ""] as const;
 
 /** A line for each reason: the reason, then every entry it holds for. A link they all share stands once, at the end.
  * `headed` is the page the section's heading links already. */
@@ -423,85 +456,91 @@ function byReason(lines: Line[], repo: string, headed: string | undefined): stri
 	return [...groups].map(([reason, group]) => {
 		const [shared = "", ...others] = new Set(group.map(page));
 		const once = others.length === 0;
-		const items = group.map((line) => (once || !page(line) ? item(line) : `${item(line)} ${page(line)}`));
+		const items = group.map((line) => {
+			const text = item(line, BRACKETS, ", ");
+			return once || !page(line) ? text : `${text} ${page(line)}`;
+		});
 		return `${reason.replace(/\.$/, "")}: ${items.join("; ")}${once && shared ? ` — ${shared}` : ""}`;
 	});
 }
 
-/** An entry with all its names on one line. */
-const named = ({ entry, found }: Line): string =>
-	found === undefined ? entry.label : `${entry.label}: ${Array.isArray(found) ? found.join(", ") : found}`;
+/** A line with names, below a repo's line in a batch and under COMES BACK. */
+const namesLine = (line: Line, counted: boolean): string =>
+	counted && Array.isArray(line.found) ? `${line.entry.label}: ${line.found.length}, by name in the detail` : item(line, COLON);
 
-const heading = (name: Exclude<keyof Shown, "none">, repo: string): string =>
+const heading = (name: Headed, repo: string, { step }: How): string =>
 	({
-		first: "DO FIRST, before you give the code. Afterwards it is too late",
+		first:
+			step === "open"
+				? "DO FIRST, before the issues are moved and the repo is deleted"
+				: "DO FIRST, before you give the code. Afterwards it is too late",
 		lost: "LOST, and why",
 		byHand: "BY HAND, and why",
 		unknown: `GITHUB DOESN'T SAY. Look yourself: https://github.com/${repo}/settings`,
 		back: "COMES BACK"
 	})[name];
 
-/** One section's lines. What is to be done first is a line each; what this version doesn't read, and what comes back
- * without names, is one line; the rest is a line for each reason. */
-function entryLines(name: Exclude<keyof Shown, "none">, lines: Line[], repo: string): string[] {
+/** One section's lines. What is to be done first is a line each; what has to be noted down, and the rest, is a line for
+ * each reason; what this version doesn't read, and what comes back without names, is one line. */
+function entryLines(name: Headed, lines: Line[], repo: string, { counted = false }: How): string[] {
 	if (name === "back") {
 		const listed = lines.filter((line) => Array.isArray(line.found));
 		const rest = lines.filter((line) => !Array.isArray(line.found));
-		return [...listed.map(named), ...(rest.length > 0 ? [rest.map(named).join(", ")] : [])];
+		return [
+			...listed.map((line) => namesLine(line, counted)),
+			...(rest.length > 0 ? [rest.map((line) => item(line, COLON)).join("; ")] : [])
+		];
 	}
-	if (name === "first") return lines.flatMap((line) => lineText(line, repo));
-	const unread = lines.filter(isLook).map(named);
-	const look = `This version doesn't read these. Look before you give the code, and note down what is there: ${unread.join(", ")}`;
-	const others = byReason(
-		lines.filter((line) => !isLook(line)),
-		repo,
-		name === "unknown" ? "settings" : undefined
-	);
-	return [...(unread.length > 0 ? [look] : []), ...others];
+	const unread = lines.filter(isLook).map((line) => item(line, COLON));
+	const look = `This version doesn't read these. Look before you give the code, and note down what is there: ${unread.join("; ")}`;
+	const read = lines.filter((line) => !isLook(line));
+	const each = name === "first" ? read.filter(({ entry }) => !entry.before) : [];
+	return [
+		...each.flatMap((line) => lineText(line, repo)),
+		...byReason(
+			read.filter((line) => !each.includes(line)),
+			repo,
+			name === "unknown" ? "settings" : undefined
+		),
+		...(unread.length > 0 ? [look] : [])
+	];
 }
 
+const absent = (name: string): name is keyof typeof ABSENT => Object.hasOwn(ABSENT, name);
+
 /** The headed blocks of a list; a section without a line is left out. */
-function headed(sections: Shown, repo: string): Blocks {
+function headed(sections: Shown, repo: string, how: How): Blocks {
 	const blocks: Blocks = {};
 	for (const name of SHOWN) {
 		const lines = sections[name];
 		if (lines.length === 0) continue;
-		if (name === "none") blocks.none = [`CHECKED, AND THERE IS NONE: ${lines.map((line) => line.entry.label).join(", ")}`];
-		else blocks[name] = [heading(name, repo), ...entryLines(name, lines, repo).map((line) => `- ${line}`)];
+		if (absent(name)) blocks[name] = [`${ABSENT[name]}: ${lines.map((line) => line.entry.label).join("; ")}`];
+		else blocks[name] = [heading(name, repo, how), ...entryLines(name, lines, repo, how).map((line) => `- ${line}`)];
 	}
 	return blocks;
 }
 
+const UNLOOKED = "What couldn't be looked at is listed too, whether the repo has it or not.";
 const UNSAVED_YET = " The settings are saved when the session opens, so their names aren't here yet.";
 
 /** The list in one repo's approval. */
-export function listBlocks(repo: string, sources: Sources): Blocks {
-	const sections = shown(sources);
-	// Items, not lines: a name counts as one.
-	const counted = (name: "first" | "lost" | "byHand" | "unknown", title: string): string[] => {
-		const items = sections[name].reduce((sum, { found }) => sum + (Array.isArray(found) ? found.length : 1), 0);
-		return items > 0 ? [`${title}: ${items}.`] : [];
-	};
-	const counts = [
-		...counted("first", "DO FIRST"),
-		...counted("lost", "LOST"),
-		...counted("byHand", "BY HAND"),
-		...counted("unknown", "GITHUB DOESN'T SAY")
-	];
-	const head = `The list. ${counts.join(" ")} What couldn't be looked at is listed too, whether the repo has it or not.`;
-	return { head: [`${head}${sources.saved ? "" : UNSAVED_YET}`], ...headed(sections, repo) };
+export function listBlocks(repo: string, sources: Sources, how: How): Blocks {
+	const head = `The list. ${UNLOOKED}${sources.saved ? "" : UNSAVED_YET}`;
+	return { head: [head], ...headed(shown(sources), repo, how) };
 }
 
 /** The list in a batch's approval: below each repo's line what has names in that repo, and once for all of them every
  * entry with its reason, in the first section any repo gives it. */
-export function batchList(all: Sources[]): { under: Blocks[]; common: string[] } {
+export function batchList(all: Sources[], how: How): { under: Blocks[]; common: string[] } {
 	const repos = all.map(shown);
 	const under = repos.map((repo) => ({
-		head: SHOWN.flatMap((name) => repo[name])
-			.filter(({ found }) => Array.isArray(found) && found.length > 0)
-			.map((line) => `- ${named(line)}`)
+		head: SHOWN.flatMap((name) =>
+			repo[name]
+				.filter(({ found }) => Array.isArray(found) && found.length > 0)
+				.map((line) => `- ${namesLine(line, name === "back" && how.counted === true)}`)
+		)
 	}));
-	const once: Shown = { first: [], lost: [], byHand: [], unknown: [], back: [], none: [] };
+	const once: Shown = { first: [], lost: [], byHand: [], unknown: [], back: [], none: [], onlyPublic: [], onlyPrivate: [] };
 	const placed = new Set<string>();
 	for (const name of SHOWN)
 		for (const repo of repos)
@@ -510,9 +549,21 @@ export function batchList(all: Sources[]): { under: Blocks[]; common: string[] }
 				placed.add(entry.id);
 				once[name].push({ entry, found: undefined });
 			}
-	const blocks = headed(once, "<repo>");
-	const first = `For every repo above:${all.every((sources) => sources.saved) ? "" : UNSAVED_YET}`;
-	return { under, common: [first, ...SHOWN.flatMap((name) => blocks[name] ?? [])] };
+	const blocks = headed(once, "<repo>", how);
+	const unsaved = all.every((sources) => sources.saved) ? "" : UNSAVED_YET;
+	const common = ["For the repos above, each as far as it has them:", `${UNLOOKED}${unsaved}`];
+	return { under, common: [...common, ...SHOWN.flatMap((name) => blocks[name] ?? [])] };
+}
+
+/** The names that come back, by what they are: an approval's detail has them when its text only has their number. */
+export const comesBack = (sources: Sources): Record<string, string[]> =>
+	Object.fromEntries(sorted(sources).back.flatMap(({ entry, found }) => (Array.isArray(found) ? [[entry.label, found]] : [])));
+
+/** A saved setting as `<kind>:<name>`, in the table's words. */
+export function savedWord(saved: string): string {
+	const at = saved.indexOf(":");
+	const kind = saved.slice(0, at);
+	return `${INVENTORY.find((entry) => entry.kind === kind)?.label ?? kind} ${saved.slice(at + 1)}`;
 }
 
 /** The lines for manual.md: what is left to do afterwards, and one line for what this version doesn't read. */

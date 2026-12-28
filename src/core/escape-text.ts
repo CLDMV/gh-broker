@@ -18,6 +18,12 @@
 // eslint-disable-next-line no-control-regex -- escaping control characters is the point
 const UNSAFE_CHARS = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
 
+/** The first `most` of `names`, escaped, and how many there are besides. */
+export function namedUpTo(names: readonly string[], most: number, separator = ", "): string {
+	const more = names.length - most;
+	return `${names.slice(0, most).map(escapeText).join(separator)}${more > 0 ? ` and ${more} more` : ""}`;
+}
+
 /** `text` with each of those characters written as \uXXXX; escaping twice changes nothing more. */
 export function escapeText(text: string): string {
 	return text.replace(UNSAFE_CHARS, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);

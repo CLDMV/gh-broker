@@ -13,9 +13,9 @@
  *
  */
 
-import { escapeText } from "./core/escape-text.ts";
+import { escapeText, namedUpTo } from "./core/escape-text.ts";
 
-export { escapeText };
+export { escapeText, namedUpTo };
 
 /** A scrub command to copy, a `\\uXXXX`, or one character: the pieces a text is cut between. */
 const UNITS = /sudo gh-broker scrub [a-z-]+(?: [\w./<>-]{1,140}){0,4}|\\u[0-9a-f]{4}|[\s\S]/gu;

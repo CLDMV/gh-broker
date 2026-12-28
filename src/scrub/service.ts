@@ -164,7 +164,7 @@ import {
 import { archiveHolds } from "./store.ts";
 import { furtherSessionText } from "./session-text.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
-import { batchList, handLines, listBlocks, type Sources } from "./inventory.ts";
+import { batchList, comesBack, handLines, listBlocks, type Sources } from "./inventory.ts";
 import { errMessage, errStatus, isRecord, isRecordArray, iso } from "./narrow.ts";
 import {
 	changedNames,
@@ -2082,8 +2082,12 @@ export class ScrubService implements ScrubVerbs {
 				said: saidOf({ open: { identity, stands: further?.stands, silent: further?.silent ?? false } })
 			};
 			// A further session's text says where the scrub stands: it has no list and names no packages.
-			const blocks = continuation || !identity ? undefined : [listBlocks(identity.fullName, listSources(destruction, identity.private))];
-			if (blocks) this.refuseTooLong(blocks, [destruction], false, { scrub: { action: "reserve", target: fullName } });
+			const list =
+				continuation || !identity
+					? undefined
+					: this.fitList(identity.fullName, listSources(destruction, identity.private), "open", undefined, {
+							scrub: { action: "reserve", target: fullName }
+						});
 			this.store.write({ ...state, reservation });
 			const audit: ScrubAudit = {
 				action: "reserve",
@@ -2092,7 +2096,7 @@ export class ScrubService implements ScrubVerbs {
 				session,
 				target: `${fullName}${identity ? ` (id ${identity.id})` : ""}`
 			};
-			return { reservation, createdAt, identity, chain, audit, further, blocks };
+			return { reservation, createdAt, identity, chain, audit, further, list };
 		});
 
 		// The mutex is released: the wait runs outside it, so other sessions' ops never stall.
@@ -2106,7 +2110,7 @@ export class ScrubService implements ScrubVerbs {
 				budgets,
 				chainPhase: claimed.chain?.phase,
 				recorded: [recordedFor("open", claimed.chain)],
-				blocks: claimed.blocks,
+				...claimed.list,
 				further:
 					claimed.further && claimed.chain
 						? { ...claimed.further, oldId: claimed.chain.oldId, phase: advance(claimed.chain).phase }
@@ -2137,12 +2141,51 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** The one limit on an approval's text, asked before anything is reserved. */
-	private refuseTooLong(blocks: Blocks[], sets: ReadonlyArray<DestructionSet>, batch: boolean, context: { scrub: ScrubAudit }): void {
+	private refuseTooLong(
+		blocks: Blocks[],
+		sets: ReadonlyArray<DestructionSet>,
+		way: { batch: boolean; chain?: ChainRecord | undefined },
+		context: { scrub: ScrubAudit }
+	): void {
+		try {
+			blockLines(blocks, packagesTexts(sets, way));
+		} catch (err) {
+			const why = errMessage(err);
+			if (way.batch) throw new ScrubRefusal(`${why} Split the batch.`, context);
+			if (!way.chain) throw new ScrubRefusal(why, context);
+			// A retake is refused once a delete was sent.
+			const on =
+				way.chain.delete.attempted === null
+					? " Remove entries, take settings_snapshot again and reserve again, or run abort."
+					: `${retireWay(way.chain).slice(1)}.`;
+			throw new ScrubRefusal(`${why}${on}`, context);
+		}
+	}
+
+	/** Whether the approval's text is within the limit. */
+	private fits(blocks: Blocks[], sets: ReadonlyArray<DestructionSet>, batch: boolean): boolean {
 		try {
 			blockLines(blocks, packagesTexts(sets, { batch }));
-		} catch (err) {
-			throw new ScrubRefusal(`${errMessage(err)}${batch ? " Split the batch." : ""}`, context);
+			return true;
+		} catch {
+			return false;
 		}
+	}
+
+	/** One repo's list with the names that come back, or else with their number; refused when that is still too long. */
+	private fitList(
+		repo: string,
+		sources: Sources,
+		step: "open" | "delete",
+		chain: ChainRecord | undefined,
+		context: { scrub: ScrubAudit }
+	): { blocks: Blocks[]; comesBack?: unknown } {
+		const set = sources.set ? [sources.set] : [];
+		const full = [listBlocks(repo, sources, { step })];
+		if (this.fits(full, set, false)) return { blocks: full };
+		const blocks = [listBlocks(repo, sources, { step, counted: true })];
+		this.refuseTooLong(blocks, set, { batch: false, chain }, context);
+		return { blocks, comesBack: comesBack(sources) };
 	}
 
 	/** Whether this scrub's chain at the repo has its delete confirmed: no package is left to lose then. */
@@ -2571,8 +2614,10 @@ export class ScrubService implements ScrubVerbs {
 							said: this.reserveDeleteSaid({ provenance, note: npmNote }, pulls?.open ?? [], chain2, "", context)
 						}
 					: { ...base, kind: "npm_ack", packages };
-			const blocks = kind === "delete" ? [listBlocks(fullName, listSources(destruction, identity.private, chain2))] : [];
-			this.refuseTooLong(blocks, [destruction], false, { scrub: { action: "reserve", target: fullName } });
+			const refused = { scrub: { action: "reserve" as const, target: fullName } };
+			let list: { blocks: Blocks[]; comesBack?: unknown } | undefined;
+			if (kind === "delete") list = this.fitList(fullName, listSources(destruction, identity.private, chain2), "delete", chain2, refused);
+			else this.refuseTooLong([], [destruction], { batch: false }, refused);
 			if (kind === "delete") this.queueTable(scrub.scrubId, chain2, destruction);
 			// The Trusted Publisher check is human work (design §4c, Manual): the delete reserve is
 			// where provenance is first known, so the manual line is saved with the reservation —
@@ -2602,7 +2647,7 @@ export class ScrubService implements ScrubVerbs {
 			});
 			const audit: ScrubAudit = { ...context, session, target: `${fullName} (id ${identity.id})` };
 			const recorded = [recordedFor(kind, chain2)];
-			return { reservation, createdAt, identity, audit, provenance, kind, chainName: fullName, recorded, blocks };
+			return { reservation, createdAt, identity, audit, provenance, kind, chainName: fullName, recorded, list };
 		});
 		// Nothing more is saved, so the chain's entry is not kept for the wait.
 		for (const release of held.splice(0)) release();
@@ -2613,7 +2658,7 @@ export class ScrubService implements ScrubVerbs {
 				identity: claimed.identity,
 				waits: () => claimed.reservation.said?.waits,
 				recorded: claimed.recorded,
-				blocks: claimed.blocks
+				...claimed.list
 			}),
 			audit: claimed.audit
 		};
@@ -3079,11 +3124,17 @@ export class ScrubService implements ScrubVerbs {
 				scrubId,
 				items
 			};
-			const list =
-				step === "npm_ack"
-					? undefined
-					: batchList(payloads.map((p) => listSources(p.destructionSet, isPrivate.get(p.id), step === "delete" ? chainOf(p) : undefined)));
-			this.refuseTooLong(list?.under ?? [], sets, true, { scrub: { action: "reserve" } });
+			let list: ReturnType<typeof batchList> | undefined;
+			let back: Record<string, unknown> | undefined;
+			if (step !== "npm_ack") {
+				const sources = payloads.map((p) => listSources(p.destructionSet, isPrivate.get(p.id), step === "delete" ? chainOf(p) : undefined));
+				list = batchList(sources, { step });
+				if (!this.fits(list.under, sets, true)) {
+					list = batchList(sources, { step, counted: true });
+					back = Object.fromEntries(payloads.map((p, i) => [p.name, comesBack(sources[i] ?? {})]));
+				}
+			}
+			this.refuseTooLong(list?.under ?? [], sets, { batch: true }, { scrub: { action: "reserve" } });
 			if (step === "delete")
 				for (const p of payloads) {
 					const chain = chainOf(p);
@@ -3103,7 +3154,7 @@ export class ScrubService implements ScrubVerbs {
 				const chain = chainOf(p);
 				return chain !== undefined && !this.startSessionLive(state, chain, chain.sessions.at(-1));
 			});
-			return { reservation, createdAt, audit, recorded, list, idle: idle.map((p) => p.name) };
+			return { reservation, createdAt, audit, recorded, list, back, idle: idle.map((p) => p.name) };
 		});
 		// The mutex is released: the wait runs outside it (§3b).
 		await this.sleep(Math.max(0, claimed.createdAt - this.now()));
@@ -3115,7 +3166,8 @@ export class ScrubService implements ScrubVerbs {
 			notes,
 			recorded: claimed.recorded,
 			blocks: claimed.list?.under,
-			common: claimed.list?.common
+			common: claimed.list?.common,
+			comesBack: claimed.back
 		});
 		if (claimed.idle.length > 0)
 			result.detail.note = `no live session at ${claimed.idle.join(", ")}. After batch_approve, open a continuation session there before the draw: a draw without a live session drops the item and halts the chain`;

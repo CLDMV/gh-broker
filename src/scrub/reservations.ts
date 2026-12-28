@@ -47,7 +47,7 @@ import type { LinkedPackage, LinkedPackages, LookedName } from "../core/verbs/sc
 import { sentName } from "../core/verbs/scrub/destruction.ts";
 import type { PullState } from "../core/verbs/scrub/snapshot.ts";
 import { keysOf, secondOf } from "./narrow.ts";
-import { escapeText } from "../escape-text.ts";
+import { escapeText, namedUpTo } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
 
 /** One step, in ms. */
@@ -294,11 +294,11 @@ function snapshotLocked(chain: ChainRecord | undefined): number[] {
 }
 
 /** Issue numbers as a list, in order. */
-export const issueList = (numbers: readonly number[]): string =>
-	[...numbers]
-		.sort((a, b) => a - b)
-		.map((n) => `#${n}`)
-		.join(", ");
+export const issueList = (numbers: readonly number[], most = numbers.length): string =>
+	namedUpTo(
+		[...numbers].sort((a, b) => a - b).map((n) => `#${n}`),
+		most
+	);
 
 /** The numbers of the issues a delete's approval says are locked again. */
 const lockedAgain = (chain: ChainRecord | undefined): number[] => [
@@ -1137,7 +1137,7 @@ export function publicNote(identity: { private?: boolean; fork?: boolean } | und
 		: " This repo is public: abort can bring issues back only after you make it private, which erases its stars and watchers and detaches its public forks.";
 }
 
-const BLOCKS = ["settled", "words", "head", "first", "lost", "byHand", "unknown", "back", "none"] as const;
+const BLOCKS = ["settled", "words", "head", "first", "lost", "byHand", "unknown", "back", "none", "onlyPublic", "onlyPrivate"] as const;
 export type Blocks = Partial<Record<(typeof BLOCKS)[number], string[]>>;
 const BLOCK_CHARS = 40_000;
 
@@ -1173,13 +1173,16 @@ export function reserveResult(input: {
 	blocks?: Blocks[] | undefined;
 	/** A batch's lines for all its repos. */
 	common?: string[] | undefined;
+	/** The names the text only counts, for the detail. */
+	comesBack?: unknown;
 }): { summary: string[]; detail: Record<string, unknown> } {
 	const { reservation, identity } = input;
 	const blocks = blockLines(input.blocks ?? []);
 	const detail: Record<string, unknown> = {
 		kind: reservation.kind,
 		reservation: { id: reservation.id, createdAt: reservation.createdAt, expiresAt: reservation.expiresAt },
-		session: reservation.session
+		session: reservation.session,
+		...(input.comesBack ? { comesBack: input.comesBack } : {})
 	};
 	if (reservation.kind === "batch") {
 		// The batch reserve result (§3c): the step, the count and the instruction first,
@@ -1253,7 +1256,7 @@ export function reserveResult(input: {
 	const waiting = reservation.kind === "delete" ? waitingSentence(input.waits?.(identity.id) ?? []) : "";
 	const pulls = reservation.kind === "delete" ? pullsLine(reservation.pulls) : "";
 	const line2 = `${acked}${destructionSummary(reservation.destructionSet)}${unchecked}${openLine}${pulls}${waiting}`;
-	const line3 = `Give ONE code from the gh-broker SCRUB authenticator entry, only in reply to this call, before ${pacificStamp(reservation.expiresAt)}.`;
+	const line3 = `Give ONE code from the gh-broker SCRUB authenticator entry, only in reply to this call, before ${pacificStamp(reservation.expiresAt)}${input.blocks?.[0]?.head ? ", and only after reading the list below" : ""}.`;
 	detail.repo = identity.fullName;
 	detail.repoId = identity.id;
 	detail.destructionSet = reservation.destructionSet;

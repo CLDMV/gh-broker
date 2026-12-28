@@ -23,7 +23,7 @@ import type { Octokit } from "@octokit/core";
 import { req, withSignal } from "./rest.ts";
 import { errStatus } from "./rest.ts";
 import type { DestructionSet } from "./destruction.ts";
-import { escapeText } from "../../escape-text.ts";
+import { namedUpTo } from "../../escape-text.ts";
 
 /** Split "owner/name" (or return undefined when the shape is wrong). */
 export function splitFullName(fullName: string): { owner: string; repo: string } | undefined {
@@ -61,9 +61,8 @@ export interface StopsRead {
 
 /** The one sentence about immutable tags, for the refusal (which names `most` of them) and the approval texts (all). */
 export const immutableTagsText = (tags: readonly string[], most = tags.length): string => {
-	const named = tags.slice(0, most).map(escapeText).join(", ");
-	const rest = tags.length > most ? ` and ${tags.length - most} more (${tags.length} in all)` : "";
-	return `Tags ${named}${rest} can never be used again under this repo name. Whoever installs one of them can't any more.`;
+	const all = tags.length > most ? ` (${tags.length} in all)` : "";
+	return `Tags ${namedUpTo(tags, most)}${all} can never be used again under this repo name. Whoever installs one of them can't any more.`;
 };
 
 function refuseStops(fullName: string, { set, step, chain, accepted }: StopsRead): string | undefined {

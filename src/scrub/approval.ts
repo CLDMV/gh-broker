@@ -3,6 +3,8 @@
 import { isUnread, type Unread } from "../core/verbs/scrub/rest.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import { covers } from "./compare.ts";
+import { savedWord } from "./inventory.ts";
+import { namedUpTo } from "../escape-text.ts";
 import { grownFields, issueList, packagesLeftOut, unknownDestructionText, withoutPackages, withSnapshot } from "./reservations.ts";
 import { iso } from "./narrow.ts";
 import {
@@ -85,6 +87,9 @@ const READ_AGAIN = "Reserve again and read the new text.";
 
 const added = <T>(before: T[] | undefined, after: T[] | undefined): T[] => (after ?? []).filter((x) => !before?.includes(x));
 
+/** How many new names a refusal gives. */
+const NAMED = 10;
+
 const UNSAID: Partial<Record<keyof Said, (approved: Partial<Said>, now: Partial<Said>) => string>> = {
 	abort: (approved) =>
 		approved.abort?.length === 0 ? "that the repo is public" : "what abort can still do for this public repo as it is now",
@@ -92,10 +97,10 @@ const UNSAID: Partial<Record<keyof Said, (approved: Partial<Said>, now: Partial<
 		added(approved.npm, now.npm).includes("attested")
 			? "that the root package has npm provenance"
 			: "what npm now answers for the root package",
-	pulls: (approved, now) => `these open pull requests: ${added(approved.pulls, now.pulls).join(", ")}`,
-	waits: (approved, now) => `that these environments wait: ${added(approved.waits, now.waits).join(", ")}`,
-	list: (approved, now) => `these saved settings: ${added(approved.list, now.list).join(", ")}`,
-	locks: (approved, now) => `that these issues are locked again: ${issueList(added(approved.locks, now.locks))}`
+	pulls: (approved, now) => `these open pull requests: ${namedUpTo(added(approved.pulls, now.pulls).map(String), NAMED)}`,
+	waits: (approved, now) => `that these environments wait: ${namedUpTo(added(approved.waits, now.waits), NAMED)}`,
+	list: (approved, now) => `these saved settings: ${namedUpTo(added(approved.list, now.list).map(savedWord), NAMED, "; ")}`,
+	locks: (approved, now) => `that these issues are locked again: ${issueList(added(approved.locks, now.locks), NAMED)}`
 };
 
 /** What can't be worked out any more, said for the lines that can be unread. */
