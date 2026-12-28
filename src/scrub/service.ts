@@ -1521,7 +1521,7 @@ export class ScrubService implements ScrubVerbs {
 							dispatch: this.dispatchEntries,
 							skippable: skippable(advance(chain)),
 							waived: actionsWaived(chain),
-							note: publicNote(identity, chain.oldId)
+							note: publicNote(identity)
 						})
 					: undefined;
 			return { reservation, createdAt, identity, chain, audit, further };
@@ -2152,7 +2152,7 @@ export class ScrubService implements ScrubVerbs {
 					scrub: { action: "reserve" }
 				});
 			const identity = await github.identity(fullName);
-			notes[i] = publicNote(identity, identity?.id);
+			notes[i] = publicNote(identity);
 			if (!identity)
 				throw new ScrubRefusal(
 					`item ${i + 1}: no repo at ${fullName} (or the scrub credential cannot see it). The whole batch is refused — the code covers the list the user read. Nothing was reserved.`,

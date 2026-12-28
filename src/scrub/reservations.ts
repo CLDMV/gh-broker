@@ -575,11 +575,11 @@ export function shortConnection(connectionId: string): string {
 }
 
 /**
- * What a public original means for `abort`: said only about the original itself, `oldId`, and only when GitHub says it
- * is public. Another repo at the name is left unmentioned.
+ * What a public original means for `abort`, said only when GitHub says it is public. Every place that prints it has
+ * the original: another repo at the name is refused before.
  */
-export function publicNote(identity: { id: number; private?: boolean; fork?: boolean } | undefined, oldId: number | undefined): string {
-	if (identity?.private !== false || identity.id !== oldId) return "";
+export function publicNote(identity: { private?: boolean; fork?: boolean } | undefined): string {
+	if (identity?.private !== false) return "";
 	return identity.fork
 		? " This repo is a public fork, which can't be made private: once an issue is moved out, abort can't bring it back."
 		: " This repo is public: abort can bring issues back only after you make it private, which erases its stars and watchers and detaches its public forks.";
@@ -647,7 +647,7 @@ export function reserveResult(input: {
 		: `SCRUB ${kind} ${identity.fullName} (id ${identity.id}) — ${who}`;
 	const openLine =
 		reservation.kind === "open"
-			? " point of no return: the first issue transfer out. Abort renumbers returned issues." + publicNote(identity, identity.id)
+			? " point of no return: the first issue transfer out. Abort renumbers returned issues." + publicNote(identity)
 			: "";
 	const acked =
 		reservation.kind === "npm_ack"
