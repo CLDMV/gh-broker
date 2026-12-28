@@ -225,6 +225,11 @@ describe("not available here", () => {
 		expect(other.got[id]).toMatchObject({ unread: { why: "refused" } });
 	});
 
+	it("hands on an entry's own answer, where an empty list of protection rules proves nothing", async () => {
+		const { got } = await read(repoIs({ private: true }));
+		expect(got["rules.branch-protection"]).toMatchObject({ unread: { why: "unsure" }, needs: "Administration" });
+	});
+
 	it("takes switched-off Dependabot alerts for off, and any other 404 for unread", async () => {
 		const route = `${R}/vulnerability-alerts`;
 		const off = await read({ [route]: failure(404, "Vulnerability alerts are disabled.") });
