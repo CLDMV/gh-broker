@@ -243,6 +243,11 @@ describe("what was never compared is never equal", () => {
 		expect(out).toMatchObject({ settings: { [id]: "unread" }, hand: [text] });
 	});
 
+	it("a saved preview picture that the new repo lacks differs", async () => {
+		const h = built({ "repo.social-preview": { value: { url: "https://example.com/a" } } }, { "repo.social-preview": { value: null } });
+		expect((await call(h, "settings_diff")).settings).toEqual({ "repo.social-preview": "differs" });
+	});
+
 	it("the same reason on both sides is equal", async () => {
 		const both = { "rules.rulesets": { unavailable: "plan" } };
 		expect((await call(built(both, both), "settings_diff")).settings).toEqual({ "rules.rulesets": "match" });

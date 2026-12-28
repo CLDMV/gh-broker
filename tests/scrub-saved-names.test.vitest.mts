@@ -16,7 +16,7 @@
 /** What the approval's list and manual.md say of the settings the snapshot saved: their names, never their values. */
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { READ_SET, T0, chainFixture, cleanHarnessDirs, harness, iso } from "./scrub-batch-harness.mts";
 import { listBlocks, savedWord } from "../src/scrub/inventory.ts";
@@ -201,21 +201,9 @@ describe("manual.md", () => {
 		expect(await manual(SAVED)).toContain("Ruleset protect main");
 	});
 
-	const PROTECTED = { "rules.branch-protection": { value: [{ pattern: "release/*" }, { pattern: "fix/secretword" }] } };
-
-	it("masks a pattern that holds a listed word", async () => {
-		const text = await manual(PROTECTED, (h) => void listWords(h));
-		expect(text).toContain("Branch protection release/*");
-		expect(text).toContain("Branch protection Branch protection entry 2");
-		expect(text).not.toContain("secretword");
-	});
-
-	it("masks every name when the word list is gone", async () => {
-		const text = await manual(PROTECTED, (h) => {
-			listWords(h);
-			rmSync(join(dirname(h.statePath), "words"), { recursive: true });
-		});
-		expect(text).toContain("Branch protection Branch protection entry 1");
+	it("gives branch protection as a number, without the patterns", async () => {
+		const text = await manual({ "rules.branch-protection": { value: [{ pattern: "release/*" }, { pattern: "fix/other" }] } });
+		expect(text).toContain("Branch protection: 2 (`scrub show-snapshot` lists them)");
 		expect(text).not.toContain("release/*");
 	});
 
@@ -229,18 +217,19 @@ describe("manual.md", () => {
 });
 
 describe("show-snapshot", () => {
-	it("prints the saved settings, a name with a listed word masked", async () => {
+	it("prints a retired chain's saved settings in full, though it had a word list", async () => {
 		const settings = { "rules.branch-protection": { value: [{ pattern: "fix/secretword" }, { pattern: "release/*" }] } };
 		const h = harness({ chains: [chainFixture({ snapshot: snapshot(settings) })] });
 		listWords(h);
+		const state = h.readState();
+		Object.assign(state.scrubs["scrub-1"]!.chains[0]!, { phase: "aborted", abortedAt: iso(T0), stranded: { at: iso(T0), count: 1 } });
 		const { d, out } = makeDeps({
 			readConfig: () => ({ otp: { statePath: join(dirname(h.statePath), "otp-state.json") } }),
 			now: () => T0,
-			readStore: () => readScrubFile(h.statePath)
+			readStore: () => ({ ...readScrubFile(h.statePath), state })
 		});
 		await runCli(["scrub", "show-snapshot", "example-org/repo"], d);
+		expect(out.join("\n")).toContain("fix/secretword");
 		expect(out.join("\n")).toContain("release/*");
-		expect(out.join("\n")).toContain("[holds a listed word]");
-		expect(out.join("\n")).not.toContain("secretword");
 	});
 });
