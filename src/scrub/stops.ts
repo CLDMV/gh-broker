@@ -22,7 +22,17 @@ import { deleteWaits } from "./moves.ts";
 import { iso } from "./narrow.ts";
 import { haltsOf, phaseRefusal, resumeCommand } from "./phases.ts";
 import { shownByList } from "./reads.ts";
-import { ackCovers, grantLive, newPackages, packagesLeftOut, pullListRefusal, rootRecords, sessionIsLive } from "./reservations.ts";
+import { settingsChanged, settingsUnread, tooManySettings, type SavedSettings } from "./saved-settings.ts";
+import {
+	ackCovers,
+	grantLive,
+	newPackages,
+	packagesLeftOut,
+	pullListRefusal,
+	retireWay,
+	rootRecords,
+	sessionIsLive
+} from "./reservations.ts";
 import {
 	SNAPSHOT_FORMAT,
 	type BatchGrantRecord,
@@ -94,6 +104,31 @@ export function oldSnapshot(chain: ChainRecord): boolean {
 
 export function oldSnapshotText(fullName: string): string {
 	return `the snapshot at ${fullName} was taken by an older version and can miss settings — run abort until the issues are back (they get new numbers), then open the scrub again. settings_snapshot does not repair it. Nothing was reserved.`;
+}
+
+/** A snapshot an older version took has no settings, so nothing says what the delete would lose of them. */
+export function noSettings(chain: ChainRecord): boolean {
+	return chain.snapshot !== null && chain.snapshot.settings === undefined;
+}
+
+/** How to go on: a retake is refused once a delete was sent. */
+export function retakeWay(chain: ChainRecord, take: string, then: string): string {
+	return chain.delete.attempted === null ? `${take}settings_snapshot again${then}` : retireWay(chain);
+}
+
+/** What follows a refusal over the saved settings: take them again, or where a delete was sent, say so. */
+function settingsWay(chain: ChainRecord, take: string): string {
+	if (chain.delete.attempted === null) return `${take}settings_snapshot again yourself, then reserve again: the owner has nothing to do`;
+	return retireWay(chain, "A delete was already sent and the repo is still there, so no new snapshot can be taken. To go on");
+}
+
+export const noSettingsText = (chain: ChainRecord): string =>
+	`the snapshot at ${chain.oldName} has no saved settings${settingsWay(chain, " — take ")}`;
+
+/** The reserve's refusal over settings that aren't the saved ones any more. */
+export function settingsChangedText(chain: ChainRecord, now: SavedSettings): string | undefined {
+	const changed = chain.snapshot?.settings && settingsChanged(chain.snapshot.settings, now);
+	return changed && `${changed}${settingsWay(chain, ". Run ")}`;
 }
 
 /** M1: the ONE halt gate — the primary halt or any accumulated one halts the chain.
@@ -262,6 +297,10 @@ export const STOPS = {
 	sameSession: row(sameSessionLive, "repo_delete lock", "draw cas", "send save"),
 	noSnapshot: row(noSnapshot, "repo_delete", "draw"),
 	oldSnapshot: row(oldSnapshot, "reserve", "batch reserve"),
+	noSettings: row(noSettings, "reserve", "batch reserve", "repo_delete", "draw"),
+	settingsUnread: row(settingsUnread, "reserve", "batch reserve", "repo_delete", "draw"),
+	settingsChanged: row(settingsChangedText, "reserve", "batch reserve"),
+	tooManySettings: row(tooManySettings, "reserve", "batch reserve"),
 	confirmed: row(confirmed, "reserve", "repo_delete"),
 	attempted: row(attempted, "batch reserve", "draw"),
 	attemptedSince: row(attemptedSince, "repo_delete lock", "send save"),

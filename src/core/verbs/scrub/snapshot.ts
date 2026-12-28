@@ -29,6 +29,7 @@
  * settings_diff only, by a later slice.
  */
 
+import type { Answer } from "./settings.ts";
 import type { Octokit } from "@octokit/core";
 import {
 	gql,
@@ -75,6 +76,8 @@ export function issueRows(octokit: Octokit, owner: string, repo: string, signal:
 }
 
 export interface SnapshotRead {
+	/** The repo's settings and the names of its branches and tags; the client adds them, a light read has none. */
+	settings?: Record<string, Answer>;
 	kinds: {
 		meta: unknown;
 		features: unknown;

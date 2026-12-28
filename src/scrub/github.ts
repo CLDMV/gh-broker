@@ -50,7 +50,7 @@ import {
 	type PackageLook,
 	type PackagesReader
 } from "../core/verbs/scrub/destruction.ts";
-import type { SettingWriter } from "../core/verbs/scrub/settings.ts";
+import { savedSettings, settingReads, type Answer, type SettingWriter } from "../core/verbs/scrub/settings.ts";
 import { readSnapshot, issueRows, pullsIn, type PullState, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import type { LockReason } from "../core/verbs/scrub/lock-reason.ts";
@@ -127,6 +127,8 @@ export interface ScrubGithub extends SettingWriter {
 	/** The whole snapshot (§4b): every kind, the per-issue lock/pin state and the org
 	 * secret-access lists. Throws on any failed or incomplete read. */
 	readSnapshot(fullName: string, repoId: number, opts?: { light?: boolean }): Promise<SnapshotRead>;
+	/** The settings as {@link readSnapshot} saves them, read now. */
+	readSettings(fullName: string): Promise<Record<string, Answer>>;
 	/** The issue count over EVERY issue (open and closed — a scrub that leaves closed
 	 * issues behind would destroy them), PRs excluded, and the lowest issue's number (a
 	 * transfer-out picks it). Throws on a failed or over-cap read. */
@@ -502,6 +504,10 @@ export function scrubGithub(
 		if (!given) return limit && { signal: limit };
 		return { signal: limit ? AbortSignal.any([given, limit]) : given };
 	};
+	const readSettingsOf = (fullName: string): Promise<Record<string, Answer>> => {
+		const at = split(fullName);
+		return savedSettings(at, settingReads(octokit(), at, signal()));
+	};
 	return {
 		identity: (fullName) => {
 			const parsed = split(fullName);
@@ -524,10 +530,12 @@ export function scrubGithub(
 			const { owner, repo } = split(fullName);
 			return readLinkedNow(octokit(), owner, repo, repoId, { ...signal(), ...(opts.packages ? { packages: opts.packages } : {}) });
 		},
-		readSnapshot: (fullName, repoId, opts) => {
+		readSnapshot: async (fullName, repoId, opts) => {
 			const { owner, repo } = split(fullName);
-			return readSnapshot(octokit(), owner, repo, repoId, { ...signal(), ...(opts ?? {}) });
+			const read = await readSnapshot(octokit(), owner, repo, repoId, { ...signal(), ...(opts ?? {}) });
+			return opts?.light ? read : { ...read, settings: await readSettingsOf(fullName) };
 		},
+		readSettings: (fullName) => readSettingsOf(fullName),
 		allIssues: (fullName) => {
 			const { owner, repo } = split(fullName);
 			return allIssuesOf(octokit(), owner, repo, signal());

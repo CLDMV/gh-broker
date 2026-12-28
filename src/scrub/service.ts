@@ -157,6 +157,7 @@ import { actionsOnRefusal, unreadWhy, waived, waiveRefusal, waiveWords, type Rep
 
 export { restartedRecreate } from "./settle.ts";
 import { errMessage, errStatus, isRecord, isRecordArray, iso, secondOf } from "./narrow.ts";
+import { settingLines, type SavedSettings } from "./saved-settings.ts";
 import {
 	ackShortText,
 	createUnprovenWindow,
@@ -165,7 +166,9 @@ import {
 	oldSnapshotText,
 	isChainOf,
 	sameSessionLive,
-	stopOf
+	stopOf,
+	noSettingsText,
+	retakeWay
 } from "./stops.ts";
 import {
 	changedNames,
@@ -601,11 +604,6 @@ function listSources(set: DestructionSet, isPrivate: boolean | undefined, chain?
 		...(saved ? { saved } : {}),
 		...(chain ? { issues: Object.keys(chain.movedOut).length } : {})
 	};
-}
-
-/** How to go on when a delete is refused over its snapshot: a retake is refused once a delete was sent. */
-function retakeWay(chain: ChainRecord, take: string, then: string): string {
-	return chain.delete.attempted === null ? `${take}settings_snapshot again${then}` : retireWay(chain);
 }
 
 const NPM_LINE = "the repo has npm provenance — check the npm Trusted Publisher registration by hand";
@@ -2379,6 +2377,7 @@ export class ScrubService implements ScrubVerbs {
 		}
 		// The destruction set, read by the broker.
 		let pulls: PullsWord | undefined;
+		let settings: string[] | undefined;
 		let destruction: DestructionSet;
 		try {
 			destruction = await github.destructionSet(
@@ -2395,7 +2394,15 @@ export class ScrubService implements ScrubVerbs {
 		this.refuseUnknownDestruction(destruction, "scrub reserve: ", { scrub: { action: "reserve", target: fullName } });
 		const stopped = kind === "delete" && stopOf("repoKind", "reserve")(identity, { set: destruction, step: "delete", chain, accepted });
 		if (stopped) throw new ScrubRefusal(`${stopped} Nothing was reserved.`, { scrub: context });
-		if (kind === "delete") pulls = await this.pullsForReserve(github, chain, fullName, destruction, word, "", context);
+		if (kind === "delete") {
+			pulls = await this.pullsForReserve(github, chain, fullName, destruction, word, "", context);
+			settings = await this.settingsForReserve(github, chain, fullName, "", context, {
+				missing: stopOf("noSettings", "reserve"),
+				unread: stopOf("settingsUnread", "reserve"),
+				changed: stopOf("settingsChanged", "reserve"),
+				many: stopOf("tooManySettings", "reserve")
+			});
+		}
 		const tokenHash = hashToken(token);
 		const claimed = await this.store.run(() => {
 			let state = this.mustRead();
@@ -2446,7 +2453,7 @@ export class ScrubService implements ScrubVerbs {
 							npmProvenance: provenance,
 							...(npmNote !== undefined ? { npm: { note: npmNote } } : {}),
 							...(pulls ? { pulls } : {}),
-							said: this.reserveDeleteSaid({ provenance, note: npmNote }, pulls?.open ?? [], chain2, "", context)
+							said: this.reserveDeleteSaid({ provenance, note: npmNote }, pulls?.open ?? [], chain2, settings, "", context)
 						}
 					: { ...base, kind: "npm_ack", packages };
 			const refused = { scrub: { action: "reserve" as const, target: fullName } };
@@ -2630,6 +2637,7 @@ export class ScrubService implements ScrubVerbs {
 		const payloads: BatchItemPayload[] = [];
 		// By repo id, for the list.
 		const isPrivate = new Map<number, boolean | undefined>();
+		const settingsById = new Map<number, string[] | undefined>();
 		const notes: string[] = [];
 		const seenIds = new Set<number>();
 		// The owner-type recordings (M5), collected during the loop and written after it:
@@ -2808,6 +2816,13 @@ export class ScrubService implements ScrubVerbs {
 			if (step === "delete" && destruction) {
 				const chain = found.find((f) => f.scrubId === scrubId)?.chain;
 				pulls = await this.pullsForReserve(github, chain, fullName, destruction, entry.pulls, itemPrefix, itemContext.scrub);
+				const settings = await this.settingsForReserve(github, chain, fullName, itemPrefix, itemContext.scrub, {
+					missing: stopOf("noSettings", "batch reserve"),
+					unread: stopOf("settingsUnread", "batch reserve"),
+					changed: stopOf("settingsChanged", "batch reserve"),
+					many: stopOf("tooManySettings", "batch reserve")
+				});
+				settingsById.set(identity.id, settings);
 			}
 			if (step === "npm_ack" && entry.packages) {
 				const provenance = await this.readOrRefuse("the npm provenance", itemContext, () => github.npmProvenance(fullName), itemPrefix);
@@ -2938,6 +2953,7 @@ export class ScrubService implements ScrubVerbs {
 								{ provenance: p.npmProvenance === true, note: p.npm?.note },
 								p.pulls?.open ?? [],
 								chainOf(p),
+								settingsById.get(p.id),
 								`item ${i + 1}: ${p.name}: `,
 								{ action: "reserve" }
 							)
@@ -3150,11 +3166,13 @@ export class ScrubService implements ScrubVerbs {
 				const npm = await itemRead("the npm provenance", () => github.npmProvenance(item.name));
 				const pulls = await itemRead("the list of pull requests", () => this.readPulls(github, item.name, pullCount));
 				const open = openPulls(pulls);
-				said = this.deleteSaid(npm, open, chain);
+				// The settings aren't read here: the draw reads them and compares.
+				const settings = approved.facts.said?.settings;
+				said = this.deleteSaid(npm, open, chain, settings);
 				// Asked again in the section: the chain may gain something while the other items are read.
 				saidAgain.push({
 					item: `item ${i + 1} (${item.name}): `,
-					again: (chains) => stopOf("unsaid", "batch approve")(approved, this.deleteSaid(npm, open, chainAmong(chains)))
+					again: (chains) => stopOf("unsaid", "batch approve")(approved, this.deleteSaid(npm, open, chainAmong(chains), settings))
 				});
 			}
 			if (r.step === "npm_ack") {
@@ -3775,11 +3793,17 @@ export class ScrubService implements ScrubVerbs {
 				pulls = await drawRead("the list of pull requests", () => this.readPulls(github, item.name, count));
 				const pullsWhy = stopOf("pulls", "draw")(chain, count, pulls);
 				if (pullsWhy) return await bucket4(`${item.name}: ${pullsWhy}`);
-				// The names in the saved settings: nothing was sent, so no chain halts.
-				const list = item.said?.list;
-				const other = list && stopOf("unsaid", "draw")({ ...approved, facts: { said: { list } } }, { list: listNow(chain) });
+				// The settings and their names: nothing was sent, so no chain halts.
+				if (chain && stopOf("noSettings", "draw")(chain)) return await bucket4(`${item.name}: ${noSettingsText(chain)}`, false);
+				const settings = await drawRead("the repo's settings", () => github.readSettings(item.name));
+				const { list, settings: lines } = item.said ?? {};
+				const said = { ...(list ? { list } : {}), ...(lines ? { settings: lines } : {}) };
+				const now = { list: listNow(chain), settings: settingLines(settings) };
+				const other = stopOf("unsaid", "draw")({ ...approved, facts: { said } }, now);
 				if (other?.keeps) return stays(`${item.name}: ${other.text}`);
 				if (other) return await bucket4(`${item.name}: ${other.text}`, false);
+				const unread = stopOf("settingsUnread", "draw")(settings);
+				if (unread) return stays(`${item.name}: ${unread}`);
 			}
 		}
 		if (grant.step === "open") {
@@ -5198,8 +5222,14 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** The facts behind a delete approval's sentences, for its reserve and for the call that uses it. */
-	private deleteSaid(npm: { provenance: boolean; note?: string | undefined }, pulls: number[], chain: ChainRecord | undefined) {
-		const facts = { npm: { attested: npm.provenance, note: npm.note }, pulls, waits: this.waitsFor(chain), list: listNow(chain), chain };
+	private deleteSaid(
+		npm: { provenance: boolean; note?: string | undefined },
+		pulls: number[],
+		chain: ChainRecord | undefined,
+		settings: string[] | undefined
+	) {
+		const attested = { attested: npm.provenance, note: npm.note };
+		const facts = { npm: attested, pulls, waits: this.waitsFor(chain), list: listNow(chain), settings, chain };
 		return saidOf({ delete: facts });
 	}
 
@@ -5209,6 +5239,7 @@ export class ScrubService implements ScrubVerbs {
 		npm: { provenance: boolean; note?: string | undefined },
 		pulls: number[],
 		chain: ChainRecord | undefined,
+		settings: string[] | undefined,
 		item: string,
 		context: ScrubAudit
 	): Partial<Said> {
@@ -5218,7 +5249,7 @@ export class ScrubService implements ScrubVerbs {
 			const way = retakeWay(chain, ". Take ", ", then reserve again");
 			throw new ScrubRefusal(`${item}${why}${way}. Nothing was reserved.`, { scrub: context });
 		}
-		return this.deleteSaid(npm, pulls, chain);
+		return this.deleteSaid(npm, pulls, chain, settings);
 	}
 
 	/** At a delete's reserve the repo is read anew: what manual.md left out at the open and is there now is added. */
@@ -6390,7 +6421,7 @@ export class ScrubService implements ScrubVerbs {
 	private recordSnapshot(
 		scrubId: string,
 		chain: ChainRecord,
-		read: Pick<ChainSnapshot, "kinds" | "issueState" | "orgSecretAccess" | "pulls">,
+		read: Pick<ChainSnapshot, "kinds" | "issueState" | "orgSecretAccess" | "pulls" | "settings">,
 		takenAt: number,
 		format: number | undefined
 	): ChainSnapshot {
@@ -6398,6 +6429,7 @@ export class ScrubService implements ScrubVerbs {
 			takenAt: iso(takenAt),
 			...(format !== undefined ? { format } : {}),
 			kinds: read.kinds,
+			...(read.settings ? { settings: read.settings } : {}),
 			issueState: read.issueState,
 			...(read.pulls ? { pulls: read.pulls } : {}),
 			orgSecretAccess: read.orgSecretAccess
@@ -6427,6 +6459,34 @@ export class ScrubService implements ScrubVerbs {
 	/** The pull requests read now; an empty list without a read when GitHub counts none. */
 	private async readPulls(github: ScrubGithub, fullName: string, count: number): Promise<Record<string, PullState>> {
 		return count === 0 ? {} : await github.pullStates(fullName);
+	}
+
+	/** The delete reserve's look at the settings, single and batch: they have to be the saved ones, all read. Without a
+	 * snapshot there is nothing to compare, and the delete is refused at its code. */
+	private async settingsForReserve(
+		github: ScrubGithub,
+		chain: ChainRecord | undefined,
+		fullName: string,
+		prefix: string,
+		context: ScrubAudit,
+		ask: {
+			missing: ReturnType<typeof stopOf<"noSettings">>;
+			unread: ReturnType<typeof stopOf<"settingsUnread">>;
+			changed: ReturnType<typeof stopOf<"settingsChanged">>;
+			many: ReturnType<typeof stopOf<"tooManySettings">>;
+		}
+	): Promise<string[] | undefined> {
+		if (!chain?.snapshot) return undefined;
+		const refuse = (why: string): never => {
+			throw new ScrubRefusal(`${prefix}${why}. Nothing was reserved.`, { scrub: context });
+		};
+		if (ask.missing(chain)) refuse(noSettingsText(chain));
+		const now = await this.readOrRefuse("the repo's settings", { scrub: context }, () => github.readSettings(fullName), prefix);
+		const why = ask.unread(now) ?? ask.changed(chain, now);
+		if (why) refuse(why);
+		const many = ask.many(now);
+		if (many) refuse(many);
+		return settingLines(now);
 	}
 
 	/** The delete reserve's checks on the pull requests, single and batch: the snapshot lists them all, and the word matches. */
@@ -7007,7 +7067,8 @@ export class ScrubService implements ScrubVerbs {
 			const snapshot = this.recordSnapshot(
 				scope2.scrub.scrubId,
 				scope2.chain,
-				{ kinds, issueState, pulls: read.pulls, orgSecretAccess }, // the access-granting kinds are filtered in place above
+				// The settings are replaced as a whole: none of them is written back yet.
+				{ kinds, settings: read.settings, issueState, pulls: read.pulls, orgSecretAccess }, // the access-granting kinds are filtered in place above
 				this.now(),
 				open ? open.format : SNAPSHOT_FORMAT
 			);
@@ -7954,8 +8015,12 @@ export class ScrubService implements ScrubVerbs {
 		// After the provenance check comes what the approval's sentences said: asked last, so a delete that has landed
 		// is still confirmed below.
 		let npmRead: { provenance: boolean; note?: string | undefined } | undefined;
-		const saidWhy = (now: ScrubReservation, at: ChainRecord): string | undefined =>
-			npmRead && this.toVoid(now, stopOf("unsaid", "repo_delete")(approved, this.deleteSaid(npmRead, openPulls(livePulls), at)), context);
+		let settingsRead: SavedSettings | undefined;
+		const saidWhy = (now: ScrubReservation, at: ChainRecord): string | undefined => {
+			if (!npmRead) return undefined;
+			const said = this.deleteSaid(npmRead, openPulls(livePulls), at, settingsRead && settingLines(settingsRead));
+			return this.toVoid(now, stopOf("unsaid", "repo_delete")(approved, said), context);
+		};
 		const provenanceWhy = async (): Promise<string | undefined> => {
 			const npm = await this.readOrRefuse(
 				"the npm provenance",
@@ -7967,7 +8032,20 @@ export class ScrubService implements ScrubVerbs {
 			const provWhy = stopOf("npm", "repo_delete")(npm, fullName, chain);
 			if (provWhy) return `${provWhy}.`;
 			npmRead = npm;
-			return saidWhy(r, chain);
+			if (stopOf("noSettings", "repo_delete")(chain)) return `${noSettingsText(chain)}.`;
+			settingsRead = await this.readOrRefuse(
+				"the repo's settings",
+				{ scrub: context },
+				() => github.readSettings(fullName),
+				"repo_delete: ",
+				"code"
+			);
+			// What changed ends the approval; only then does what can't be read keep it.
+			const changed = saidWhy(r, chain);
+			if (changed) return changed;
+			const unread = stopOf("settingsUnread", "repo_delete")(settingsRead);
+			if (unread) this.keep(unread, context);
+			return undefined;
 		};
 		if (chain.delete.attempted === null) {
 			const why = await provenanceWhy();

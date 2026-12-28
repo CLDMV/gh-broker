@@ -176,7 +176,7 @@ Create the PAT as a fine-grained PAT with **All repositories** access, and give 
 - **Actions:** artifact counts, reading environments and their branch policies, and the workflow dispatches and their results
 - **Administration:** delete, create and edit the repo, its Actions permissions, its environments' protection rules and branch policies, its collaborators and teams, and its deploy key list
 - **Codespaces secrets:** counted for what a delete loses. GitHub offers no read-only level for it.
-- **Contents:** issue transfers, the lock marker in the holding repo, the release list, commit checks and the root `package.json`
+- **Contents:** issue transfers, the lock marker in the holding repo, the release list, commit checks, the root `package.json` and the names of its branches and tags
 - **Custom properties:** saved and put back
 - **Environments:** environment variables, and counting environment secrets
 - **Issues:** transfers, rebuilds, comments, locks and deletes

@@ -116,6 +116,7 @@ import {
 } from "../core/verbs/scrub/destruction.ts";
 import { isLockReason, type LockReason } from "../core/verbs/scrub/lock-reason.ts";
 import type { PullState } from "../core/verbs/scrub/snapshot.ts";
+import { isSavedSettings, type SavedSettings } from "./saved-settings.ts";
 
 /** The npm ack recorded on a chain (design #291 §6). */
 export interface NpmAckRecord {
@@ -172,6 +173,8 @@ export interface Said {
 	waits: string[];
 	/** The names in the saved settings, each as `<kind>:<name>`. */
 	list: string[];
+	/** The saved settings as lines without values, see `settingLines`. */
+	settings: string[];
 	locks: number[];
 	stands: Stands;
 }
@@ -197,6 +200,7 @@ const SAID: { [K in keyof Said]: (v: unknown) => v is Said[K] } = {
 	pulls: isNumbers,
 	waits: isTexts,
 	list: isTexts,
+	settings: isTexts,
 	locks: isNumbers,
 	stands: isStands
 };
@@ -209,6 +213,8 @@ export interface ChainSnapshot {
 	/** The format number the open stamped; absent on a snapshot an older version took. */
 	format?: number;
 	kinds: Partial<Record<SnapshotKind, unknown>>;
+	/** The repo's settings, by inventory id. Absent on a snapshot an older version took. */
+	settings?: SavedSettings;
 	/** Per-issue lock and pin state, by original number. */
 	issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: LockReason | null }>;
 	/** Every pull request by number. Absent on a snapshot an older version took. */
@@ -716,6 +722,7 @@ const isChainSnapshot = (v: unknown): v is ChainSnapshot =>
 	isIso(v.takenAt) &&
 	(v.format === undefined || (typeof v.format === "number" && Number.isInteger(v.format))) &&
 	isObject(v.kinds) &&
+	(v.settings === undefined || isSavedSettings(v.settings)) &&
 	isIssueState(v.issueState) &&
 	(v.orgSecretAccess === undefined ||
 		(isObject(v.orgSecretAccess) &&

@@ -16,6 +16,7 @@
 /** The settings of a repo, one entry each: those a scrub brings back, and those it so far only reads. */
 
 import type { Octokit } from "@octokit/core";
+import { branchesAndTags, readRefs } from "./refs.ts";
 import {
 	errMessage,
 	errStatus,
@@ -184,7 +185,7 @@ export interface SettingReads extends Reads {
 type At = { owner: string; repo: string };
 
 /** A permission of the scrub token, as docs/scrub.md names it. */
-export type Permission = "Actions" | "Administration" | "Metadata" | "Pages";
+export type Permission = "Actions" | "Administration" | "Contents" | "Metadata" | "Pages";
 
 /** What is known of one setting. An empty, off or null value says there is none; a field that is absent says nothing. */
 export type Answer = { value: unknown } | { unavailable: "plan" | "visibility" } | { unread: Unread; needs: Permission };
@@ -640,5 +641,18 @@ export async function readSettings(at: At, reads: SettingReads): Promise<Record<
 		const skipped = entry.only !== undefined && (entry.only === "private") !== isPrivate;
 		answers[id] = skipped ? { unavailable: "visibility" } : await answerOf(id, entry, at, reads);
 	}
+	return answers;
+}
+
+/** The names of the branches and tags, read like a setting: no entry of the table, a restore never writes them. */
+const REF_NAMES: ReadSetting = {
+	needs: "Contents",
+	read: async (at, reads) => branchesAndTags(await readRefs(at, reads)).map(({ ref }) => ref)
+};
+
+/** Everything a snapshot saves to compare: {@link readSettings} and, as `code.refs`, the names of branches and tags. */
+export async function savedSettings(at: At, reads: SettingReads): Promise<Record<string, Answer>> {
+	const answers = await readSettings(at, reads);
+	answers["code.refs"] = await answerOf("code.refs", REF_NAMES, at, reads);
 	return answers;
 }
