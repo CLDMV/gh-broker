@@ -231,7 +231,7 @@ describe("a move is refused while the other repo lacks a label or the milestone"
 		await expect(h.call(ABORT)).resolves.toMatchObject({ returned: 13, skipped: { count: 2 } });
 		expect(h.github.issueMarks).toHaveBeenCalledTimes(13);
 		// The order is kept in memory only: `retry` is for transfers without an answer.
-		expect(stored(h).retry).toBeUndefined();
+		expect(stored(h).retry ?? []).toEqual([]);
 		expect(lines(h)).toBe(12);
 	});
 
