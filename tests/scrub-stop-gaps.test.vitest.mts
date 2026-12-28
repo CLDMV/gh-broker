@@ -180,3 +180,20 @@ async function saved(h: ReturnType<typeof harness>, change: (state: Record<strin
 		h.store.write(state as never);
 	});
 }
+
+describe.each(["single", "draw"] as const)("%s: npm provenance is read again before the DELETE", (mode) => {
+	const PACKAGES = { provenance: true, packages: ["@example/pkg"] };
+
+	it.each([
+		["a package got provenance", async () => PACKAGES, /npm provenance and no recorded npm_ack.*Nothing was deleted\./],
+		["the read fails", async () => Promise.reject(new Error("read down")), /the npm provenance could not be read/]
+	] as const)("%s after the checks before the code: nothing is sent", async (_name, answer, text) => {
+		const { h, run, started } = await deletion(mode);
+		const mock = fn(h.github.npmProvenance);
+		const real = mock.getMockImplementation()!;
+		mock.mockImplementation(async (...args: unknown[]) => (started() ? answer() : real(...args)));
+		await expect(run()).rejects.toThrow(text);
+		expect(h.github.repoDelete).not.toHaveBeenCalled();
+		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.delete.attempted).toBeNull();
+	});
+});

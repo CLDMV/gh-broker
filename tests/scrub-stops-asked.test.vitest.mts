@@ -500,7 +500,7 @@ unknown     unknown     unknown     unknown/k  unknown/k  -          unknown/rea
 grew        -           -           grew/v     grew/v     -          grew/dropped+h -             -            -            -              -
 package     -           -           -          package/vs package/vs package/drawn  package/drawn package/vs   -            package/drawn  -
 pulls       pulls       pulls       -          pulls/v    -          pulls/dropped+h -            -            -            -              -
-npm         -           -           unsaid/v   npm/v      -          npm/dropped+h  -             -            -            -              -
+npm - - unsaid/v npm/v npm/vs npm/dropped+h npm/drawn npm/vs - npm/drawn -
 rootrecord - - - root/v root/v root/drawn changed/ready root/vs root/vs root/drawn root/drawn
 held        held        held        -          -          -          -              -             -            -            -              -
 revoked     -           -           -          -          -          grant/ready    grant/ready   -            -            grant/drawn    grant/drawn

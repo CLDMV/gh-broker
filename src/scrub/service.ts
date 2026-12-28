@@ -4225,6 +4225,8 @@ export class ScrubService implements ScrubVerbs {
 			if (grown.length > 0)
 				return fail(`${newPackagesText(grown)} — the last check refuses the delete. ${whenUnread(single ? "sent" : "drawn")}`);
 		}
+		// npm once more: a package that got provenance since the check before the code has no ack.
+		const provenance = await lastRead("the npm provenance", () => github.npmProvenance(dest.fullName));
 		// ---- The one save: it checks the ground again and writes `attempted`.
 		const sent = await this.store.run(() => {
 			const state = this.mustRead();
@@ -4282,6 +4284,8 @@ export class ScrubService implements ScrubVerbs {
 				if (back !== undefined) throw new ScrubRefusal(back, { scrub: context });
 				return refuseSave(this.sessionEndedText("the attempted write refuses"));
 			}
+			const provWhy = stopOf("npm", "send save")(provenance, fullName, chain2);
+			if (provWhy) return refuseSave(`${provWhy}. Nothing was deleted.`);
 			if (stopOf("rootRecord", "send save")(chain2, asked)) return refuseSave(ROOT_RECORDED);
 			const attempted = iso(this.now());
 			const retries = a.saw !== null ? (chain2.delete.retries ?? 0) + 1 : chain2.delete.retries;

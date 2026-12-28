@@ -287,7 +287,7 @@ export const STOPS = {
 	setGrew: row(setRefusal, "batch approve", "repo_delete", "draw", "session_open lock"),
 	newPackages: row(newPackages, "send"),
 	pulls: row(pullListRefusal, "repo_delete", "draw"),
-	npm: row(provenanceRefusal, "repo_delete", "draw"),
+	npm: row(provenanceRefusal, "repo_delete", "draw", "send save"),
 	unsaid: row(unsaid, "batch approve", "repo_delete", "draw", "session_open lock"),
 	grantOver: row(grantOver, "draw cas", "send save"),
 	rootRecord: row(rootRecordedSince, "repo_delete lock", "send save"),
