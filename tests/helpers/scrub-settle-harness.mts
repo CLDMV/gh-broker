@@ -18,7 +18,7 @@
  * settling under a code needs. A test file that uses `root` mocks `@octokit/core`.
  */
 
-import { vi } from "vitest";
+import { expect, vi } from "vitest";
 import { mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -116,6 +116,12 @@ export function settling(over: Partial<ChainRecord> = {}, gh: Partial<ScrubGithu
 			...(settle === undefined ? {} : { settle }),
 			...more
 		});
+	/** The text of a reservation that is made; one that is refused fails the row on this line. */
+	const approval = async (settle: unknown): Promise<string> => {
+		const made = reserve(settle);
+		await expect(made).resolves.toBeDefined();
+		return said(await made);
+	};
 	const state = (): ScrubState => readScrubFile(statePath).state;
 	const stored = (): ChainRecord => state().scrubs["scrub-1"]!.chains[0]!;
 	const open = () => call({ action: "session_open", reservationId: state().reservation?.id, otp: "123456", session: "sess-2" });
@@ -146,7 +152,7 @@ export function settling(over: Partial<ChainRecord> = {}, gh: Partial<ScrubGithu
 		const c = scrub.chains[0]!;
 		store.write({ ...now, scrubs: { "scrub-1": { ...scrub, chains: [{ ...c, ...over(c) }] } } });
 	};
-	return { dir, clock, store, gate, github, call, reserve, open, root, change, state, stored };
+	return { dir, clock, store, gate, github, call, reserve, approval, open, root, change, state, stored };
 }
 
 /** The text of an approval. */

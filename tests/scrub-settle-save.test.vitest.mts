@@ -20,7 +20,7 @@
 
 import { describe, it, expect, vi, afterAll } from "vitest";
 import { cleanRestoreDirs } from "./helpers/scrub-restore-harness.mts";
-import { AT, cleanSettleDirs, foreign, halt, halted, said, settling } from "./helpers/scrub-settle-harness.mts";
+import { AT, cleanSettleDirs, foreign, halt, halted, settling } from "./helpers/scrub-settle-harness.mts";
 
 const crash = vi.hoisted(() => ({ at: "" }));
 vi.mock("@octokit/core", () => ({ Octokit: class {} }));
@@ -170,7 +170,7 @@ describe("the issues in holding are read a hundred at a time", () => {
 	/** Every request a reserve and its session_open make of GitHub, and the sizes of the reads of issues. */
 	const requests = async (count: number) => {
 		const h = settling({ movedOut: held(count), maxNumber: count }, { identity: vi.fn(async () => undefined) });
-		const said1 = said(await h.reserve({ lost: true }));
+		const said1 = await h.approval({ lost: true });
 		await h.open();
 		const all = Object.values(h.github).reduce((sum: number, fn) => sum + (vi.isMockFunction(fn) ? fn.mock.calls.length : 0), 0);
 		return { all, sizes: vi.mocked(h.github.issueNodesById).mock.calls.map(([ids]) => ids.length), h, said: said1 };
