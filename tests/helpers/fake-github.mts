@@ -200,6 +200,8 @@ export class FakeGitHub {
 	async listen(): Promise<void> {
 		await new Promise<void>((resolve) => {
 			this.server = createServer((req, res) => void this.serve(req, res));
+			// An idle connection is never closed from this side: a client that is slow to notice would send its next request into it.
+			this.server.keepAliveTimeout = 0;
 			this.server.listen(0, "127.0.0.1", () => {
 				const addr = this.server.address();
 				const port = typeof addr === "object" && addr ? addr.port : 0;
@@ -211,6 +213,7 @@ export class FakeGitHub {
 	}
 
 	close(): Promise<void> {
+		this.server.closeAllConnections();
 		return new Promise((resolve) => this.server.close(() => resolve()));
 	}
 
