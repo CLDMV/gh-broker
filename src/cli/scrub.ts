@@ -46,7 +46,7 @@ export { appendManualLine };
 import { scrubStatePath } from "../scrub/paths.ts";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { chainOver, closeOpenSessions, endGrants } from "../scrub/reservations.ts";
+import { chainOver, closeOpenSessions, endChain, endGrants } from "../scrub/reservations.ts";
 import { asRecord, phaseStep, type ArchiveIdentity, type ChainPhase } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
@@ -595,12 +595,7 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
 	const { scrub, chain } = live[0]!;
 	const retired = {
-		...chain,
-		// The chain's open sessions close with it (round-3 item 3): a retired chain
-		// frees its share of the cap, like abort and finish do.
-		sessions: closeOpenSessions(chain, new Date(d.now()).toISOString()),
-		phase: "aborted" as const,
-		abortedAt: new Date(d.now()).toISOString(),
+		...endChain(chain, "aborted", reading.state, d.now()),
 		claim: null
 	};
 	const chains = scrub.chains.map((c) => (c === chain ? retired : c)); // by identity
@@ -916,19 +911,24 @@ function recordedTime(before: Before, from: ScrubState | undefined, now: number,
 	};
 }
 
-/** The imported records after a repair: what they date later than the clock is closed, or set to its time. */
-function atTheClock(scrubs: ScrubState["scrubs"], now: number): ScrubState["scrubs"] {
+/**
+ * The imported records after a repair: what they date later than the clock is closed, or set to its time. `moved` takes
+ * the chains whose end was set to it: their 30 days start again from there.
+ */
+function atTheClock(scrubs: ScrubState["scrubs"], now: number, moved: ChainRecord[]): ScrubState["scrubs"] {
 	const stamp = new Date(now).toISOString();
 	const late = (at: string | null): boolean => at !== null && Date.parse(at) > now;
 	const repaired = (chain: ChainRecord): ChainRecord => {
 		const closed = closeOpenSessions(chain, stamp);
-		return {
+		const next: ChainRecord = {
 			...chain,
 			sessions: chain.sessions.map((s, i) => (late(s.openedAt) ? closed[i]! : s)),
 			claim: chain.claim && late(chain.claim.at) ? { ...chain.claim, at: stamp } : chain.claim,
 			finishedAt: late(chain.finishedAt) ? stamp : chain.finishedAt,
 			abortedAt: late(chain.abortedAt) ? stamp : chain.abortedAt
 		};
+		if (late(chain.finishedAt) || late(chain.abortedAt)) moved.push(next);
+		return next;
 	};
 	return Object.fromEntries(Object.entries(scrubs).map(([id, s]) => [id, { ...s, chains: s.chains.map(repaired) }]));
 }
@@ -1064,15 +1064,26 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	const queued = [...(before.state?.manual ?? []), ...(reading.state.manual ?? [])].filter(
 		(e, i, all) => all.findIndex((o) => o.id === e.id) === i
 	);
+	const moved: ChainRecord[] = [];
 	const imported: ScrubState = { ...reading.state };
 	delete imported.manual;
 	delete imported.clockSet;
+	const scrubs = repair ? atTheClock(imported.scrubs, now, moved) : imported.scrubs;
+	// A day named before no longer holds for a chain whose end moved: manual.md, which people work from, gets the new one.
+	const days = moved.flatMap((chain) => {
+		const archive = archiveNotice(chain);
+		return archive ? [{ chain: chain.oldName, text: archive.text }] : [];
+	});
+	const lines = [
+		...queued,
+		...days.map((day) => ({ id: randomBytes(8).toString("hex"), line: `${day.chain}: import --clock moved the day. ${day.text}` }))
+	];
 	// Grants were bound to connections that are gone, and the reservation's code to the moment the file was saved.
 	const next: ScrubState = {
 		...imported,
-		...(queued.length > 0 ? { manual: queued } : {}),
+		...(lines.length > 0 ? { manual: lines } : {}),
 		...recordedTime(before, reading.state, now, repair),
-		scrubs: repair ? atTheClock(imported.scrubs, now) : imported.scrubs,
+		scrubs,
 		reservation: null,
 		grants: endGrants(imported.grants, "import"),
 		cooldownUntilMs: cooldownMs(config, now)
@@ -1084,6 +1095,8 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	if (reading.state.reservation) d.log("the reservation in that file was dropped.");
 	d.log(PICKED_UP);
 	reportTime(d, { path, now, before, next, ahead });
+	for (const day of days) d.log(day.text);
+	if (days.length > 0) flushManual(d, path);
 	reportLost(d, before, next, aside, repair);
 	if (Object.values(reading.state.scrubs).some((s) => s.holdingLock !== null))
 		d.log(
