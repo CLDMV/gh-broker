@@ -210,11 +210,11 @@ describe("a further session after the confirmed delete isn't held up by packages
 	};
 
 	it("unread at the reserve, listed at the open", async () => {
-		expect(await opened(unreadSet(), set([pkg(1)]))).toBe(1);
+		await expect(opened(unreadSet(), set([pkg(1)]))).resolves.toBe(1);
 	});
 
 	it("listed at the reserve, unread at the open", async () => {
-		expect(await opened(set([pkg(1)]), unreadSet())).toBe(1);
+		await expect(opened(set([pkg(1)]), unreadSet())).resolves.toBe(1);
 	});
 });
 
@@ -249,5 +249,6 @@ describe("an agent's name for an image listed under both types (#390)", () => {
 		);
 		expect(text).toContain("container example-image (private, named by the agent)");
 		expect(text).not.toContain("not found");
+		expect(text).not.toContain("by name for example-image");
 	});
 });
