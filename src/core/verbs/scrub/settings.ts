@@ -171,7 +171,7 @@ type At = { owner: string; repo: string };
 /** A permission of the scrub token, as docs/scrub.md names it. */
 export type Permission = "Actions" | "Administration" | "Metadata" | "Pages";
 
-/** What is known of one setting. A value that is empty, off or null says there is none. */
+/** What is known of one setting. An empty, off or null value says there is none; a field that is absent says nothing. */
 export type Answer = { value: unknown } | { unavailable: "plan" | "visibility" } | { unread: Unread; needs: Permission };
 
 /** An error of GitHub's that is an answer: its status, and how its message starts. */
