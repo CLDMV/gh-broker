@@ -64,6 +64,15 @@ export function provenanceRefusal(
 	return `${fullName}'s npm ack does not cover ${packagesLeftOut(ack.packages, live).join(", ")} — packages attested after the ack need a new one. ${ackWayOn("a new", haltedAt)}`;
 }
 
+/** The last looks' refusal of the approved repo under another name, or under another owner. */
+export function movedRepoText(approved: string, live: string): string {
+	const [owner = ""] = live.split("/");
+	const [was = ""] = approved.split("/");
+	return otherName(owner, was)
+		? `the repo now belongs to ${owner}: it is ${live}, and the approval names ${approved} — nothing was deleted. The delete has to be reserved again`
+		: `the repo is now called ${live}, and the approval names ${approved} — nothing was deleted. Reserve the delete again under that name`;
+}
+
 /** The refusal for a holding repo with more issues than the scrub recorded (#408): one may be a transfer that finished late. */
 export function holdingExtraText(
 	holding: number,

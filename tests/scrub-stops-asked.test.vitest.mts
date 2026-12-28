@@ -377,7 +377,7 @@ const CODES: Array<[string, RegExp]> = [
 	["notread", /could not be read as \S+ for the delete/],
 	["reread", /could not be re-read (as \S+ )?at open/],
 	["gone", /no repo at |is gone \(404\)|was gone before this call|gone before the delete/],
-	["renamed", /redirects to/],
+	["renamed", /redirects to|is now called|now belongs to/],
 	["protected", /holding repo or a protected repo/],
 	["otherid", /not the (recorded|reserved|chain's old) id|not the recorded \d|not the reserved \d|neither the chain's old id/],
 	["nochain", /no chain of (this )?scrub/],
@@ -472,7 +472,7 @@ function table(source: string): { columns: string[]; rows: Array<[string, string
 const DELETES = table(`
 stop        R           BR          A          D          L          W              M             S            V            Sd             Vd
 gone gone gone gone/v notread/v gone/vs gone/dropped+h gone/drawn gone/vs - gone/drawn -
-renamed renamed renamed renamed/v notread/v - renamed/dropped+h - - - - -
+renamed renamed renamed renamed/v notread/v renamed/vs renamed/dropped+h renamed/drawn renamed/vs - renamed/drawn -
 otherid otherid otherid otherid/v otherid/v otherid/vs otherid/dropped+h otherid/drawn otherid/vs - otherid/drawn -
 protected   protected   protected   protected/v protected/v -        -              -             -            -            -              -
 nochain     nochain     -           -          nochain/v  phase/k    nochain/dropped phase/ready  phase/vs     phase/vs     phase/drawn    phase/drawn

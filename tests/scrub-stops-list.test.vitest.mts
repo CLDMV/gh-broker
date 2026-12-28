@@ -26,7 +26,7 @@ const LISTED = Object.entries(STOPS).flatMap(([fact, { entries }]) => entries.ma
 
 /** The places that ask a fact twice (before and after a read, or on two paths); every other one asks it once. */
 const TWICE = [
-	...["gone at reserve", "gone at send", "changed at batch approve", "changed at send", "noChain at reserve", "phase at reserve"],
+	...["gone at reserve", "gone at send", "changed at batch approve", "noChain at reserve", "phase at reserve"],
 	...["halted at reserve", "halted at batch approve", "halted at open reserve", "pcHalt at batch approve", "window at batch approve"],
 	...["repoKind at batch reserve", "repoKind at open reserve", "unsaid at batch approve", "unsaid at draw"]
 ];

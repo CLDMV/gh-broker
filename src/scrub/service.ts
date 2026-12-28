@@ -164,6 +164,7 @@ import {
 	isHalted,
 	oldSnapshotText,
 	isChainOf,
+	movedRepoText,
 	sameSessionLive,
 	stopOf
 } from "./stops.ts";
@@ -4144,11 +4145,20 @@ export class ScrubService implements ScrubVerbs {
 			a.saw === null
 				? `the repo (id ${a.repoId}) was gone before this call sent a delete, so this call did not delete it and nothing was recorded. Find out whether the repo was deleted or moved. If that can't be told, ask root to run \`sudo gh-broker scrub retire ${fullName}\`.`
 				: `the repo (id ${a.repoId}) is gone before the delete — the crash recovery confirms it; the next step is repo_create`;
-		const approvedRepo: Parameters<typeof stillApproved>[0] = { kind: "delete", facts: { repo: { id: a.repoId } } };
+		const approvedRepo: Parameters<typeof stillApproved>[0] = { kind: "delete", facts: { repo: { id: a.repoId, name: fullName } } };
+		// Why the repo as just read isn't the one the approval names, or undefined: `otherwise` for anything but its name.
+		const notApproved = (live: RepoIdentity, otherwise: string): string | undefined => {
+			const still = stopOf("changed", "send")(approvedRepo, { repo: repoFact(live) });
+			if (still.is === "same") return undefined;
+			return changedNames(still).join() === "name" ? movedRepoText(fullName, live.fullName) : otherwise;
+		};
 		const tocIdentity = await lastRead("the repo's identity", () => github.identity(fullName));
 		if (stopOf("gone", "send")(tocIdentity)) return fail(goneText());
-		if (stopOf("changed", "send")(approvedRepo, { repo: repoFact(tocIdentity) }).is !== "same")
-			return fail(`the live repo is not the ${idWord} id ${a.repoId} anymore — the TOCTOU re-check refuses the delete`);
+		const moved = notApproved(
+			tocIdentity,
+			`the live repo is not the ${idWord} id ${a.repoId} anymore — the TOCTOU re-check refuses the delete`
+		);
+		if (moved) return fail(moved);
 		const tocIssues = await lastRead("the repo's issues", () => github.allIssues(fullName));
 		if (stopOf("issues", "send")(tocIssues.count))
 			return fail("the repo gained issue(s) since the checks — the TOCTOU re-check refuses the delete");
@@ -4160,12 +4170,13 @@ export class ScrubService implements ScrubVerbs {
 		const tocMax = await lastRead("the repo's highest number", () => github.maxIssueNumber(fullName));
 		if (stopOf("highest", "send")(tocMax, a.maxNumber))
 			return fail(`the repo's highest number grew to ${tocMax} since the reserve — the TOCTOU re-check refuses the delete`);
-		// The DELETE is addressed by the id-resolved CURRENT name: the id is the identity, and the name may
-		// have moved since the checks. If the id is already gone here, the repo was deleted out from under
-		// us — the crash recovery (the reserve) confirms it.
+		// The id and the name once more: the DELETE is addressed to the name this read gives. A rename or a transfer
+		// seen here refuses; one made after this read isn't seen. If the id is already gone, the repo was deleted out
+		// from under us — the crash recovery (the reserve) confirms it.
 		const dest = await lastRead("the repo's current name", () => github.identity(fullName));
-		if (stopOf("gone", "send")(dest) || stopOf("changed", "send")(approvedRepo, { repo: repoFact(dest) }).is !== "same")
-			return fail(goneText());
+		if (stopOf("gone", "send")(dest)) return fail(goneText());
+		const movedSince = notApproved(dest, goneText());
+		if (movedSince) return fail(movedSince);
 		// The lists once more: a package published since the last check is in no approval. A set saved without
 		// the list was refused before this.
 		if (a.approved.linked) {
