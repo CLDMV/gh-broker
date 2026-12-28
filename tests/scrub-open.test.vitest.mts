@@ -420,15 +420,15 @@ describe("session_open consumes a code and opens the chain", () => {
 		expect(h.readState().reservation).toBeNull();
 	});
 
-	it("a walk-capped destruction read refuses and voids the open consume (should-fix 2)", async () => {
+	it("a walk-capped destruction read refuses the open consume and leaves the reservation (should-fix 2)", async () => {
 		const h = harness();
 		const args = await h.reserveThenOpen();
 		// The live re-read capped: pullRequests is unknown — "not grown" cannot be proven,
-		// so the code is not spent and the reservation voids.
+		// so the code is not spent. The reservation stays: nothing is known to have changed.
 		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockResolvedValue(READ_SET({ pullRequests: null }));
 		await expect(h.call(args, h.caller)).rejects.toThrow(/the destruction read hit the walk cap — pullRequests is unknown/);
 		expect(h.gate.authorizeOnce).not.toHaveBeenCalled(); // the cap check runs before the code
-		expect(h.readState().reservation).toBeNull();
+		expect(h.readState().reservation).toMatchObject({ id: args.reservationId });
 	});
 
 	it("the open refuses when the live repo's id is not the reserved one (a name that changed hands)", async () => {
@@ -466,13 +466,13 @@ describe("session_open consumes a code and opens the chain", () => {
 		expect(consumedAtMarkerTime).toBe(true);
 	});
 
-	it("maxNumber is the broker's own read; a failed read voids after the code is spent", async () => {
+	it("maxNumber is the broker's own read; a failed read leaves the reservation, its code not checked", async () => {
 		const h = harness();
 		const args = await h.reserveThenOpen();
 		await expect(h.call(args, h.caller)).resolves.toBeTruthy();
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.maxNumber).toBe(7);
-		// A failed maxNumber read: the code was already spent (it ran first), and the
-		// reservation voids. Past the first consume's cooldown — and past the first
+		// A failed maxNumber read comes before the code, so the reservation stays.
+		// Past the first consume's cooldown — and past the first
 		// session's own expiry, so its hold on the write cap is gone and the second repo's
 		// reserve is not refused (round-2 item 9).
 		h.clock.t = T0 + 30_000 + 4_965_000 + 1;
@@ -488,7 +488,7 @@ describe("session_open consumes a code and opens the chain", () => {
 		(h.github.maxIssueNumber as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("502"));
 		await expect(h.call(args2, h.caller)).rejects.toThrow(/highest issue number could not be read/);
 		expect(h.gate.authorizeOnce).toHaveBeenCalled();
-		expect(h.readState().reservation).toBeNull();
+		expect(h.readState().reservation).toMatchObject({ id: args2.reservationId });
 	});
 
 	it("the session name is part of the binding: missing, wrong or case-differing refuses", async () => {

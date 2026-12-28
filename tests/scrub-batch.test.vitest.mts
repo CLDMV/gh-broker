@@ -787,7 +787,7 @@ describe("the batched reservations (design #291 §3c)", () => {
 			/the destruction read hit the walk cap — pullRequests is unknown/
 		);
 		expect((h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length).toBe(gateCalls); // no code spent
-		expect(h.readState().reservation).toBeNull(); // voided
+		expect(h.readState().reservation).toMatchObject({ id: reservationId }); // still pending
 	});
 
 	it("a batch delete reserve runs the coverage proof per item — an incomplete list refuses the batch", async () => {
@@ -2109,7 +2109,7 @@ describe("the batched reservations (design #291 §3c)", () => {
 		await expect(
 			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
 		).rejects.toThrow(/destruction read hit the walk cap — pullRequests is unknown/);
-		expect(h.readState().grants![0]!.items[0]!.status).toBe("dropped");
+		expect(h.readState().grants![0]!.items[0]!.status).toBe("ready");
 	});
 
 	it("a chain created between the approve and the draw blocks the open draw (SF5)", async () => {
