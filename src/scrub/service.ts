@@ -593,6 +593,8 @@ function retakeWay(chain: ChainRecord, take: string, then: string): string {
 	return chain.delete.attempted === null ? `${take}settings_snapshot again${then}` : retireWay(chain);
 }
 
+const NPM_LINE = "the repo has npm provenance — check the npm Trusted Publisher registration by hand";
+
 /** The lines of the table for a snapshot's manual.md, without what `set` says there is none of. Never throws over a kind that can't be read: the lines then stand
  * without names. */
 function tableLines(snapshot: ChainSnapshot, set: DestructionSet | undefined): string[] {
@@ -2632,8 +2634,7 @@ export class ScrubService implements ScrubVerbs {
 			// The Trusted Publisher check is human work (design §4c, Manual): the delete reserve is
 			// where provenance is first known, so the manual line is saved with the reservation —
 			// not only at the snapshot, whose npmProvenance field is only set by this very reserve.
-			if (kind === "delete" && provenance)
-				this.manualLine(scrub.scrubId, fullName, "the repo has npm provenance — check the npm Trusted Publisher registration by hand");
+			if (kind === "delete" && provenance) this.manualLine(scrub.scrubId, fullName, NPM_LINE, true);
 			this.store.write({
 				...state,
 				reservation,
@@ -6743,27 +6744,21 @@ export class ScrubService implements ScrubVerbs {
 			orgSecretAccess: read.orgSecretAccess
 		};
 		const customRoles = this.customRolesLine(snapshot);
-		if (customRoles) this.manualLine(scrubId, chain.oldName, customRoles);
-		// A later snapshot would write the table's lines again.
-		const table = tableLines(snapshot, chain.destructionSet ?? undefined);
-		for (const line of this.manualItemsLines(snapshot, chain.npmProvenance === true, chain, table))
-			this.manualLine(scrubId, chain.oldName, line, table.includes(line));
+		// Once each: a later snapshot would write them again.
+		if (customRoles) this.manualLine(scrubId, chain.oldName, customRoles, true);
+		for (const line of this.manualItemsLines(snapshot, chain.npmProvenance === true, chain))
+			this.manualLine(scrubId, chain.oldName, line, true);
 		return snapshot;
 	}
 
 	/** The manual.md items the restore never performs (design §4c, Manual): written when
 	 * the snapshot is taken, so the human checklist exists from the start. */
-	private manualItemsLines(
-		snapshot: ChainSnapshot,
-		npmProvenance: boolean,
-		chain: ChainRecord,
-		table = tableLines(snapshot, chain?.destructionSet ?? undefined)
-	): string[] {
+	private manualItemsLines(snapshot: ChainSnapshot, npmProvenance: boolean, chain: ChainRecord): string[] {
 		const hooks = isRecordArray(snapshot.kinds.webhooks) ? snapshot.kinds.webhooks.filter(hasSecret).length : 0;
-		const lines = [...table];
+		const lines = tableLines(snapshot, chain?.destructionSet ?? undefined);
 		if (hooks > 0)
 			lines.push(`the snapshot holds ${hooks} webhook(s) — they are recreated inactive; turn each on by hand when its secret is back`);
-		if (npmProvenance) lines.push("the repo has npm provenance — check the npm Trusted Publisher registration by hand");
+		if (npmProvenance) lines.push(NPM_LINE);
 		lines.push(...this.urllessWebhooksLines(snapshot));
 		const waiting = waitingEnvironments({ snapshot });
 		if (waiting.length > 0) lines.push(waitingLine({ ...chain, snapshot }, waiting));
