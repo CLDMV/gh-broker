@@ -55,6 +55,7 @@ function setup(over: Record<string, unknown> = {}) {
 	/** Approves the list the chain holds, as the delete's code will. */
 	const approve = (): void => {
 		const held = record().words;
+		expect(held, "no list was saved").toBeDefined();
 		const file = readList(h.statePath, "scrub-1", 11, held.id)!;
 		change({ words: { ...held, approved: iso(T0), print: listPrint("nonce-1", file) } });
 	};
@@ -133,7 +134,7 @@ describe("the list that is sent", () => {
 		const t = setup({ phase: "moved-out", ...NOT_DELETED, movedOut: {} });
 		t.listed.push({ number: 1, nodeId: "old-1" });
 		t.seen.set("old-1", { repo: 11 });
-		await t.search({ words: [WORD] });
+		await expect(t.search({ words: [WORD] })).resolves.toMatchObject({ searched: 1 });
 		await t.search({ words: [OTHER] });
 		expect(t.asked()).toEqual(["old-1", "old-1"]);
 	});
@@ -176,7 +177,7 @@ describe("which issues are read, and where", () => {
 		t.seen.set("hold-1", { repo: 2 });
 		t.seen.set("back-2", { repo: 11 });
 		t.seen.set("old-3", { repo: 11 });
-		await expect(t.search({ words: [WORD] })).resolves.toMatchObject({ searched: 3, of: 3, notSearched: [] });
+		await expect(t.search({ words: [WORD] })).resolves.toMatchObject({ searched: 3, of: 3, notSearched: [], unreadable: [] });
 		expect(t.asked()).toEqual(["hold-1", "back-2", "old-3"]);
 	});
 
@@ -185,9 +186,12 @@ describe("which issues are read, and where", () => {
 		t.listed.push({ number: 1, nodeId: "old-1" });
 		t.seen.set("old-1", { repo: 11 });
 		t.gh.issueNodes.mockResolvedValueOnce([...t.listed]).mockResolvedValue([...t.listed, { number: 2, nodeId: "old-2" }]);
-		const got = await t.search({ words: [WORD] });
-		expect(got).toMatchObject({ searched: 1, of: 2, notSearched: [2] });
-		expect(got.text).toMatch(/Call it again/);
+		await expect(t.search({ words: [WORD] })).resolves.toMatchObject({
+			searched: 1,
+			of: 2,
+			notSearched: [2],
+			text: expect.stringMatching(/Call it again/)
+		});
 	});
 
 	it("a repo that can't be listed gives no answer about it", async () => {
@@ -335,6 +339,14 @@ describe("fewer entries than at the last good read", () => {
 				[FEWER, 10 * MINUTE]
 			],
 			true
+		],
+		[
+			"versions, short of ten minutes",
+			[
+				[{ versions: 2 }, 0],
+				[{ versions: 2 }, MINUTE]
+			],
+			false
 		],
 		[
 			"versions, after ten minutes",
