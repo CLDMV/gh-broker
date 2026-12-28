@@ -450,7 +450,8 @@ describe("sudo gh-broker scrub renew", () => {
 				return next;
 			}),
 			githubFetch: gh.fetch,
-			scrubOctokit: async () => new Octokit({ auth: "old-stand-in", request: { fetch: gh.fetch }, log: { ...console, warn: () => {} } }),
+			scrubClients: async () => () =>
+				new Octokit({ auth: "old-stand-in", request: { fetch: gh.fetch }, log: { ...console, warn: () => {} } }),
 			...over.deps
 		});
 		const run = (...args: string[]) => runCli(["scrub", "renew", ...args], d);
@@ -688,7 +689,7 @@ describe("sudo gh-broker scrub renew", () => {
 		expect(await h.run()).toBe(1);
 		release();
 		expect(h.d.restart).not.toHaveBeenCalled();
-		expect(h.out.at(-1)).toMatch(/wasn't restarted: a call of the broker is running.*run: sudo systemctl restart gh-broker$/);
+		expect(h.out.at(-1)).toMatch(/wasn't restarted: a call of the broker is running.*run: "sudo systemctl restart gh-broker"$/);
 	});
 
 	it.each([
@@ -719,7 +720,7 @@ describe("sudo gh-broker scrub renew", () => {
 		});
 		expect(await h.run()).toBe(1);
 		expect(h.err.join("\n")).toMatch(
-			/the new token is stored, but the restart failed \(unit failed\)\. Run: sudo systemctl restart gh-broker/
+			/the new token is stored, but the restart failed \(unit failed\)\. Run: "sudo systemctl restart gh-broker"/
 		);
 	});
 });

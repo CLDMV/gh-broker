@@ -21,6 +21,7 @@
  * only when the scrub that wrote it is over and holding is empty.
  */
 
+import { tokenRefused } from "../core/verbs/scrub/token-refused.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import type { ScrubGithub } from "./github.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
@@ -246,7 +247,8 @@ export class MarkerKeeper {
 		const wait = Math.min(BACKOFF_FIRST_MS * 2 ** (this.failures - 1), BACKOFF_LAST_MS);
 		this.nextTryAt = this.deps.now() + wait;
 		this.blocked = status === 401 || status === 403 || status === 429;
-		const why = `${answered !== undefined ? `GitHub answered ${answered}` : errMessage(err)}; next try in ${minutes(wait)}`;
+		const said = answered !== undefined ? `GitHub answered ${answered}` : errMessage(err);
+		const why = `${tokenRefused(err, "scrub") ?? said}; next try in ${minutes(wait)}`;
 		this.current = { state: "behind", why };
 		console.error(`gh-broker: the SCRUB-LOCK.json marker is not up to date (${errMessage(err)}); next try in ${minutes(wait)}`);
 	}

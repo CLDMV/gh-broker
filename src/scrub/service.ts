@@ -34,6 +34,7 @@
  *   once the startup id check settles; a corrupt store fails closed for scrub.
  */
 
+import { tokenRefused } from "../core/verbs/scrub/token-refused.ts";
 import { recordedNames, type PackageLook } from "../core/verbs/scrub/destruction.ts";
 import { changeable, day, lackedMarks, sameMilestone, sameName } from "./marks.ts";
 import { environmentProblem } from "../core/verbs/scrub/snapshot.ts";
@@ -865,7 +866,8 @@ export function waiveRefusal(
 		return `${what} needs ROOT to waive: switching Actions back off failed. Switch it off at ${actionsSettings(chain.oldName)}, then ${run}`;
 	if (kind !== "secret_access" && seen.kind === undefined && (seen.status === 404 || seen.status === 422)) return undefined;
 	const why = seen.kind === "read" ? unreadWhy(kind) : seen.kind === "mapping" ? "a mapping failure" : "recorded failure";
-	return `${what} needs ROOT to waive (${why}: status ${seen.status}) — ${run}`;
+	const refused = tokenRefused(seen, "scrub");
+	return `${what} needs ROOT to waive (${why}: status ${seen.status}) — ${run}${refused === undefined ? "" : `. When it failed, ${refused}`}`;
 }
 
 /** Whether some recorded failure is one restore_waive would take from the agent, and isn't waived yet. */
@@ -982,7 +984,10 @@ export function staysUndone(chain: ChainRecord, kind: string, item: string): str
 	if (kind === "environments" && givenUpForPrivate(chain, item))
 		return `waived ${kind} "${item}" on ${chain.oldName}: given up because the repo stays private. ${ifPublicLater(chain, item)}`;
 	const left = UNDONE[kind] ?? "It stays unset until someone sets it.";
-	return `waived ${kind} "${item}" on ${chain.oldName} (last failure: ${lastFailure(chain, kind, item)?.status}). ${left}`;
+	const last = lastFailure(chain, kind, item);
+	const refused = tokenRefused(last, "scrub");
+	const then = refused === undefined ? "" : ` When it last failed, ${refused}.`;
+	return `waived ${kind} "${item}" on ${chain.oldName} (last failure: ${last?.status}). ${left}${then}`;
 }
 
 /** The way on from a repo that doesn't read as private; `ways` is what to do about a public one. */
@@ -2113,9 +2118,8 @@ export class ScrubService implements ScrubVerbs {
 
 		// The mutex is released: the wait runs outside it, so other sessions' ops never stall.
 		await this.sleep(Math.max(0, claimed.createdAt - this.now()));
-		const sayTokens = (result: ReturnType<typeof reserveResult>) => this.withTokenLines(result, claimed.reservation);
 		return {
-			result: sayTokens(
+			result: this.withTokenLines(
 				reserveResult({
 					reservation: claimed.reservation,
 					// A continuation after the delete has no live identity: the chain's recorded
@@ -2129,7 +2133,8 @@ export class ScrubService implements ScrubVerbs {
 						claimed.further && claimed.chain
 							? { ...claimed.further, oldId: claimed.chain.oldId, phase: advance(claimed.chain).phase }
 							: undefined
-				})
+				}),
+				claimed.reservation
 			),
 			audit: claimed.audit
 		};
@@ -3199,7 +3204,7 @@ export class ScrubService implements ScrubVerbs {
 				: reservation.kind === "batch" && reservation.step === "open"
 					? reservation.items.reduce((sum, item) => sum + (item.sessionLengthSeconds ?? 0), 0)
 					: undefined;
-		if (seconds !== undefined) result.summary.push(...(this.tokenEnds?.lines(this.now(), seconds) ?? []));
+		if (seconds !== undefined) result.summary.push(...(this.tokenEnds?.lines(this.now(), seconds, reservation.kind === "batch") ?? []));
 		return result;
 	}
 
@@ -9634,10 +9639,11 @@ export class ScrubService implements ScrubVerbs {
 							: f.kind === "read"
 								? `${unreadWhy(kind)}, run settings_restore again`
 								: "only root can waive it";
+				const refused = tokenRefused(f, "scrub");
 				emit(
 					f.status === 0 && f.kind === undefined
 						? `the restore of ${kind} "${f.item}" failed without an HTTP status from GitHub — retry settings_restore`
-						: `the restore of ${kind} "${f.item}" failed with ${f.status} — ${next}`
+						: `the restore of ${kind} "${f.item}" failed with ${f.status} — ${next}${refused === undefined ? "" : `. ${refused}`}`
 				);
 			}
 			restoreFailures[kind] = known;
@@ -10244,7 +10250,9 @@ export class ScrubService implements ScrubVerbs {
 						// nothing else (a whole-org refusal would block unrelated writes).
 						continue;
 					}
-					return refuse(`the sub-issue id lookup failed — the write is refused (design #291 §4c)`);
+					const refused = tokenRefused(err, "scrub");
+					const how = refused === undefined ? "" : `. ${refused}`;
+					return refuse(`the sub-issue id lookup failed — the write is refused (design #291 §4c)${how}`);
 				}
 			}
 			return null;
@@ -10285,8 +10293,10 @@ export class ScrubService implements ScrubVerbs {
 						);
 					}
 					return null; // resolves somewhere safe
-				} catch {
-					return refuse("the node id lookup failed — the write is refused (design #291 §4c)");
+				} catch (err) {
+					const refused = tokenRefused(err, "scrub");
+					const how = refused === undefined ? "" : `. ${refused}`;
+					return refuse(`the node id lookup failed — the write is refused (design #291 §4c)${how}`);
 				}
 			}
 			// No node in the args (minimize_comment's REST form names owner/repo): the name

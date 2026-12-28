@@ -572,9 +572,9 @@ Status reporting lives in the agent's own `session_status` and `pending` actions
 
 ## The end of a token
 
-From 14 days before scrub's token, or the one it reads packages with, ends, `session_status` has a `tokens` field and the approval of an opening says so under it. The date is the one GitHub names in its answers, so for the packages token it is known after the first read of packages. A token that has already ended names no date: every refusal of it (401) says which command renews it.
+From 14 days before scrub's token, or the one it reads packages with, ends, `session_status` has a `tokens` field and the approval of an opening says so under it. The date is the one GitHub names in its answers, so for the packages token it is known after the first read of packages; a date the broker can't read is passed over. A token that has already ended names no date: every refusal of it (401) says which command renews it.
 
-`sudo gh-broker scrub renew` (or `renew packages`) asks for a token regenerated on GitHub. It needs a terminal and refuses while a call of the broker is running. GitHub ends the old token the moment the new one is made, so the command says what will happen and waits for Enter before it asks for that. The value is typed at a hidden prompt, tried against GitHub, and only then stored; after that the service is restarted, which ends open approvals and grants. A value that doesn't work is asked for again, three times in all.
+`sudo gh-broker scrub renew` (or `renew packages`) asks for a token regenerated on GitHub. It needs a terminal and refuses while a call of the broker is running. GitHub ends the old token the moment the new one is made, so the command says what will happen and waits for Enter before it asks for that. The value is typed at a hidden prompt and tried against GitHub. The command then says whose token it is, what it saw and when it ends, and stores it only after Enter; write permissions aren't tested. A packages token has to be of an owner of the holding repo's organization (or of the account itself), and of the login `ghcr` names where image uploads share it. After storing, the service is restarted, which ends open approvals and grants. A value that doesn't work is asked for again, three times in all.
 
 ## Upgrading while a scrub is running
 

@@ -228,31 +228,37 @@ export function realDeps(): CliDeps {
 	/** The configured holding repo, once `scrubGithubForRoot` has checked it is there. */
 	const holdingRepo = (): string => (JSON.parse(readFileSync(configPath(), "utf8")) as ConfigLayer).scrub!.holdingRepo!;
 	async function buildScrubGithubForRoot(): Promise<import("../scrub/github.ts").ScrubGithub> {
-		const { loadSecretStore, credName } = await import("../secrets.ts");
-		const { Octokit } = await import("@octokit/core");
 		const { scrubGithub, parseTimeout } = await import("../scrub/github.ts");
 		const cfg: ConfigLayer = JSON.parse(readFileSync(configPath(), "utf8"));
 		if (!cfg.scrub?.credential || !cfg.scrub?.holdingRepo)
 			throw new Error("config.scrub needs its credential and holdingRepo — the scrub credential is required");
 		const scrub = cfg.scrub as { credential: string; holdingRepo: string };
+		return scrubGithub(await scrubClientsForRoot(cfg), scrub.holdingRepo, {
+			timeoutMs: parseTimeout("GH_BROKER_SCRUB_TIMEOUT_MS", process.env.GH_BROKER_SCRUB_TIMEOUT_MS)
+		});
+	}
+
+	/** Makes clients over the stored scrub credential, which is read once. */
+	async function scrubClientsForRoot(cfg: ConfigLayer): Promise<() => import("@octokit/core").Octokit> {
+		const { loadSecretStore, credName } = await import("../secrets.ts");
+		const { Octokit } = await import("@octokit/core");
+		const credential = cfg.scrub!.credential!;
 		// systemd only sets $CREDENTIALS_DIRECTORY for the service, never for a sudo shell, so
 		// the systemd-creds store can't be loaded here. As root, decrypt the one credential
 		// straight from its .cred file, the way the installer does; the file store reads its
 		// secrets file as usual. The token only ever goes to the Octokit client.
 		let token: string;
 		if ((cfg.secrets?.provider ?? "systemd-creds") === "systemd-creds") {
-			const name = credName(scrub.credential);
+			const name = credName(credential);
 			const credFile = join(dirname(configPath()), "creds", `${name}.cred`);
 			const decrypted = trySystemdCredDecrypt(name, credFile);
 			if (!decrypted) throw new Error(`secrets: the scrub credential "${name}" could not be decrypted from ${credFile}`);
 			token = decrypted;
 		} else {
-			token = loadSecretStore(cfg as never).resolve(scrub.credential);
+			token = loadSecretStore(cfg as never).resolve(credential);
 		}
 		const { watchScrubClient } = await import("../scrub/token-end.ts");
-		return scrubGithub(() => watchScrubClient(new Octokit({ auth: token })), scrub.holdingRepo, {
-			timeoutMs: parseTimeout("GH_BROKER_SCRUB_TIMEOUT_MS", process.env.GH_BROKER_SCRUB_TIMEOUT_MS)
-		});
+		return () => watchScrubClient(new Octokit({ auth: token }));
 	}
 
 	return {
@@ -345,6 +351,7 @@ export function realDeps(): CliDeps {
 			});
 		},
 		restart: restartService,
+		scrubClients: scrubClientsForRoot,
 		promptHidden,
 		// Every tmux command runs AS THE AGENT (uid/gid, its HOME, no $TMUX) — see src/cli/tmux.ts.
 		tmuxSockets: (info) => tmuxSockets(info),

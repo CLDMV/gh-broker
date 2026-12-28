@@ -38,7 +38,7 @@ import { authenticatedLogin } from "../core/verbs/scrub/repo-id.ts";
 import { errStatus, isRecord, readList, recordOf, req } from "../core/verbs/scrub/rest.ts";
 import { packageList } from "./reservations.ts";
 import { limitedClient } from "./request-limit.ts";
-import { renewCommand, type ScrubToken } from "./token-end.ts";
+import { tokenRefused, type ScrubToken } from "../core/verbs/scrub/token-refused.ts";
 
 /** GitHub lists up to 10,000 packages. */
 const LIMIT = 10_000;
@@ -157,8 +157,8 @@ function failed(err: unknown, what: string, token: ScrubToken = "packages"): Unk
 	if (err instanceof Unknown) return err;
 	// A request that got no answer (a timeout, no network) carries a made-up status.
 	const status = recordOf(err)?.response === undefined ? undefined : errStatus(err);
-	if (status === 401)
-		return new Unknown(`found that the ${token} credential is expired or revoked (401); renew it with: ${renewCommand(token)}`);
+	const refused = tokenRefused({ status }, token);
+	if (refused !== undefined) return new Unknown(`found that ${refused}`);
 	return new Unknown(status === undefined ? `got no answer ${what}` : `got status ${status} ${what}`);
 }
 
@@ -166,7 +166,12 @@ type OwnerType = "Organization" | "User";
 
 /** The token's account has to see every package of the owner: an active owner of the
  * organization (asked with the scrub credential), or the personal account itself. */
-async function requireOwner(octokit: Octokit, owner: string, ownerType: OwnerType, deps: PackagesReaderDeps): Promise<void> {
+export async function requireOwner(
+	octokit: Octokit,
+	owner: string,
+	ownerType: OwnerType,
+	deps: Pick<PackagesReaderDeps, "scrubOctokit" | "timeoutMs">
+): Promise<void> {
 	const login = await authenticatedLogin(octokit).catch((err: unknown) => {
 		throw failed(err, "reading the packages credential's login");
 	});

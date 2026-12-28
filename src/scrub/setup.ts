@@ -37,8 +37,8 @@ import { ScrubStore } from "./store.ts";
 import { scrubStatePath } from "./paths.ts";
 import type { ScrubGithub } from "./github.ts";
 import { endGrants, scrubLimits } from "./reservations.ts";
-import { errMessage, errStatus } from "./narrow.ts";
-import { tokenRefused, type TokenEnds } from "./token-end.ts";
+import { errMessage } from "./narrow.ts";
+import type { TokenEnds } from "./token-end.ts";
 
 /**
  * The id seam (design #291 §7): a full name ("owner/repo") to its numeric repo id, or
@@ -253,31 +253,27 @@ export async function createScrub(
 			// credential's own login resolves alongside (design #291 §4c, B3: the marker
 			// adoption needs it).
 			const names = scrubRepoNames(config);
-			// A token that ran out is told apart from a wrong name: the reason below then says how to renew it.
-			let refused = false;
-			const unread = (err: unknown): undefined => {
-				refused ||= errStatus(err) === 401;
-				return undefined;
-			};
 			const [repos, login] = await Promise.all([
 				Promise.all(
 					names.map(async (name): Promise<{ name: string; id: number | undefined }> => {
 						try {
 							return { name, id: await resolveId(name) };
-						} catch (err) {
-							return { name, id: unread(err) };
+						} catch {
+							return { name, id: undefined };
 						}
 					})
 				),
 				(async (): Promise<string | undefined> => {
 					try {
 						return await deps.resolveLogin?.();
-					} catch (err) {
-						return unread(err);
+					} catch {
+						return undefined;
 					}
 				})()
 			]);
-			const renew = refused ? ` ${tokenRefused("scrub")}` : "";
+			// A token that ran out is told apart from a wrong name: the reason below then says how to renew it.
+			const refused = deps.tokenEnds?.refused.get("scrub");
+			const renew = refused === undefined ? "" : ` ${refused}`;
 			const unresolved = repos.filter((r) => r.id === undefined).map((r) => r.name);
 			if (unresolved.length > 0) {
 				state = `these protected/holding repos could not be resolved to repo ids: ${unresolved.join(", ")} — check the names and the scrub credential's access; ${TRIED_AGAIN}${renew}`;
