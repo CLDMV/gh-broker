@@ -347,7 +347,8 @@ describe("several issues", () => {
 		});
 		const got = await g.read("I1", "I2", "I3");
 		expect(g.request).toHaveBeenCalledTimes(1);
-		expect(got.issues.get("I3")).toEqual({ is: "try again", why: `GitHub answered ${status}`, smallest: false });
+		const refused = 'GitHub refused the scrub token as expired or revoked (401); renew it with: "sudo gh-broker scrub renew"';
+		expect(got.issues.get("I3")).toEqual({ is: "try again", why: status === 401 ? refused : `GitHub answered ${status}`, smallest: false });
 	});
 
 	it.each<[string, () => Error]>([

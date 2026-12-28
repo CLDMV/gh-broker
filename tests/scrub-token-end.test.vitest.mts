@@ -26,12 +26,14 @@ import { readDestructionSet } from "../src/core/verbs/scrub/destruction.ts";
 import { issueHistories } from "../src/scrub/history.ts";
 import { MarkerKeeper } from "../src/scrub/marker.ts";
 import { packagesReader } from "../src/scrub/packages.ts";
-import { ScrubService, staysUndone, waiveRefusal } from "../src/scrub/service.ts";
+import { pacificStamp } from "../src/scrub/reservations.ts";
+import { ScrubService } from "../src/scrub/service.ts";
+import { staysUndone, waiveRefusal } from "../src/scrub/settle.ts";
 import { createScrub } from "../src/scrub/setup.ts";
 import { TokenEnds, tokenEnd, watchScrubClient } from "../src/scrub/token-end.ts";
 import { emptyScrubState } from "../src/scrub/types.ts";
 import { makeDeps } from "./helpers/cli-deps.mjs";
-import { chainFixture as openChain, harness, scrubFixture as openScrub } from "./helpers/scrub-advance-open-harness.mjs";
+import { chainFixture as openChain, harness, READ_SET, scrubFixture as openScrub } from "./helpers/scrub-advance-open-harness.mjs";
 import { chainFixture } from "./scrub-batch-harness.mjs";
 
 const ROOT = join(process.cwd(), "tmp", `scrub-token-end-tests-${process.pid}`);
@@ -48,6 +50,8 @@ afterEach(() => {
 const HEADER = "github-authentication-token-expiration";
 const NOW = Date.parse("2026-12-01T12:00:00Z");
 const DAY = 86_400_000;
+/** A moment as a person is told it: in Pacific time. */
+const when = (ms: number): string => pacificStamp(new Date(ms).toISOString());
 /** What is said of a refused token, wherever it is said. */
 const refusedText = (token: "scrub" | "packages" = "scrub"): string =>
 	`GitHub refused the ${token} token as expired or revoked (401); renew it with: "sudo gh-broker scrub renew${token === "packages" ? " packages" : ""}"`;
@@ -119,18 +123,21 @@ describe("what is said about it", () => {
 	it("names the end and the command from 14 days on", () => {
 		const ends = ending(NOW + 14 * DAY);
 		expect(ends.report(NOW)).toStrictEqual([{ token: "scrub", ends: new Date(NOW + 14 * DAY).toISOString() }]);
-		expect(ends.lines(NOW, 900)).toStrictEqual(['The scrub token ends 2026-12-15 12:00 UTC. Renew it with: "sudo gh-broker scrub renew"']);
+		expect(ends.lines(NOW, 900)).toStrictEqual([
+			`The scrub token ends ${when(NOW + 14 * DAY)}. Renew it with: "sudo gh-broker scrub renew"`
+		]);
+		expect(ends.lines(NOW, 900)[0]).toMatch(/ends Dec 15, 2026, 4:00:00\sAM PST\./);
 	});
 
 	it("says that the token ends before the session asked for does", () => {
 		expect(ending(NOW + 600_000, "packages").lines(NOW, 900)).toStrictEqual([
-			'The packages token ends 2026-12-01 12:10 UTC, before this session does. Renew it first: "sudo gh-broker scrub renew packages"'
+			`The packages token ends ${when(NOW + 600_000)}, before this session does. Renew it first: "sudo gh-broker scrub renew packages"`
 		]);
 	});
 
 	it("says that a token has ended", () => {
 		expect(ending(NOW - DAY).lines(NOW, 900)).toStrictEqual([
-			'The scrub token ended 2026-11-30 12:00 UTC. Renew it with: "sudo gh-broker scrub renew"'
+			`The scrub token ended ${when(NOW - DAY)}. Renew it with: "sudo gh-broker scrub renew"`
 		]);
 	});
 
@@ -265,6 +272,8 @@ describe("the service", () => {
 				tokenEnds: ends
 			}
 		);
+		// A first opening is refused unless the read says what would stop its delete.
+		h.github.destructionSet = vi.fn(async () => READ_SET({ stops: { archived: false, format: "sha1", immutable: [] } })) as never;
 		const call = async (args: Record<string, unknown>): Promise<any> => (await service.handle(args, h.caller)).result;
 		return { ...h, call };
 	};
@@ -283,7 +292,7 @@ describe("the service", () => {
 	it("says it under the approval of an opening", async () => {
 		const h = serviceWith(ending(T0 + 6 * DAY + 3_600_000));
 		const { summary } = await h.call(h.reserveArgs());
-		expect(summary.at(-1)).toBe('The scrub token ends 2026-12-07 13:00 UTC. Renew it with: "sudo gh-broker scrub renew"');
+		expect(summary.at(-1)).toBe(`The scrub token ends ${when(T0 + 6 * DAY + 3_600_000)}. Renew it with: "sudo gh-broker scrub renew"`);
 	});
 
 	it("says it under the approval of a batch opening", async () => {
@@ -478,9 +487,13 @@ describe("sudo gh-broker scrub renew", () => {
 	});
 
 	it("says what will happen first, then stores a good token and restarts", async () => {
+		// GitHub names the end on every answer to the token, and the last one read counts.
+		const headers = { [HEADER]: "2027-03-28 12:00:00 UTC" };
 		const h = renewing({
 			answer: (path) =>
-				path === "/user" ? { body: { login: "example-owner" }, headers: { [HEADER]: "2027-03-28 12:00:00 UTC" } } : undefined
+				path === "/user"
+					? { body: { login: "example-owner" }, headers }
+					: { body: { id: 2, full_name: "example-org/scrub-holding" }, headers }
 		});
 		expect(await h.run()).toBe(0);
 		const text = h.shown();
@@ -488,7 +501,7 @@ describe("sudo gh-broker scrub renew", () => {
 			h.out.findIndex((l) => l.startsWith("Open https://github.com/settings/personal-access-tokens "))
 		);
 		expect(text).toMatch(/GitHub ends the old token the moment the new one is made/);
-		expect(h.out).toContain("It ends 2027-03-28 12:00 UTC.");
+		expect(h.out).toContain(`It ends ${when(Date.parse("2027-03-28T12:00:00Z"))}.`);
 		expect(h.d.storeSeed).toHaveBeenCalledWith(h.config, "scrub-pat", VALUE);
 		expect(h.d.restart).toHaveBeenCalledOnce();
 		expect(h.gh.asked.map((a) => a.path)).toStrictEqual(["/user", "/repos/example-org/scrub-holding"]);
