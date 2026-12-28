@@ -22,6 +22,8 @@
 import type { Octokit } from "@octokit/core";
 import { req, withSignal } from "./rest.ts";
 import { errStatus } from "./rest.ts";
+import type { DestructionSet } from "./destruction.ts";
+import { escapeText } from "../../../escape-text.ts";
 
 /** Split "owner/name" (or return undefined when the shape is wrong). */
 export function splitFullName(fullName: string): { owner: string; repo: string } | undefined {
@@ -43,12 +45,47 @@ export interface RepoIdentity {
 	private?: boolean;
 }
 
+/** What a reserve read beyond the identity, and what the call and the chain's open already cover. */
+export interface StopsRead {
+	/** The destruction read just made. */
+	set: DestructionSet;
+	/** A first open or a delete. A further session deletes nothing and isn't judged. */
+	step: "open" | "delete";
+	/** The chain under way, with what its open recorded. */
+	chain?: { destructionSet: DestructionSet | null } | undefined;
+	/** The call named `release.tags` in `accept`. */
+	accepted: boolean;
+}
+
+/** The one sentence about immutable tags, for the refusal (which names `most` of them) and the approval texts (all). */
+export const immutableTagsText = (tags: readonly string[], most = tags.length): string => {
+	const named = tags.slice(0, most).map(escapeText).join(", ");
+	const rest = tags.length > most ? ` and ${tags.length - most} more (${tags.length} in all)` : "";
+	return `Tags ${named}${rest} can never be used again under this repo name. Whoever installs one of them can't any more.`;
+};
+
+function refuseStops(fullName: string, { set, step, chain, accepted }: StopsRead): string | undefined {
+	const { stops } = set;
+	if (!stops) return `${set.gap ?? `The stops of ${fullName} could not be read`}.`;
+	if (step === "open" && stops.archived) return `${fullName} is archived, so its issues can't be moved. Unarchive it first.`;
+	// A delete judges the format only for a chain whose open didn't look at it: a format never changes.
+	if (stops.format === "sha256" && (step === "open" || (chain && !chain.destructionSet?.stops)))
+		return `${fullName} uses SHA-256. Scrub can only recreate a SHA-1 repo, so its code could not be pushed back.${step === "delete" ? " Abort this chain." : ""}`;
+	const approved = chain?.destructionSet?.stops?.immutable ?? [];
+	const fresh = stops.immutable.filter((tag) => !approved.includes(tag));
+	if (fresh.length > 0 && !accepted)
+		return `${fullName} has immutable releases. ${immutableTagsText(fresh, 20)} To go on, reserve with accept: ["release.tags"] (in a batch, on this repo's item).`;
+	return undefined;
+}
+
 /**
- * Why a first open refuses this repo, or undefined when it may go on: `repo_create` can only
- * recreate a repo in an organization, and with Issues off the issue list says nothing.
+ * Why a reserve refuses this repo, or undefined when it may go on. Without `read` it judges the
+ * identity alone, for a first open: `repo_create` can only recreate a repo in an organization, and
+ * with Issues off the issue list says nothing. With `read` it judges what the destruction read found.
  */
-export function refuseRepoKind(identity: RepoIdentity): string | undefined {
+export function refuseRepoKind(identity: RepoIdentity, read?: StopsRead): string | undefined {
 	const { fullName, ownerType, hasIssues } = identity;
+	if (read) return refuseStops(fullName, read);
 	if (ownerType === "User") return `${fullName} belongs to a personal account. Scrub can only recreate a repo in an organization.`;
 	if (hasIssues === false)
 		return `Issues is turned off in ${fullName}. Old issues may still exist, and the delete would destroy them unseen. Turn Issues on, look at what shows up, and reserve again: https://github.com/${fullName}/settings.`;

@@ -10,6 +10,16 @@ This page is the operator's and the user's guide. It covers what scrub does, how
 
 A first open is refused for a repository under a personal account and for one with Issues turned off. An empty issue list counts only while Issues is on: with Issues turned off later, turn it on again and repeat the step.
 
+A first open is also refused for an archived repository, whose issues can't be moved, and for a SHA-256 repository, because scrub can only create a SHA-1 one.
+
+**Immutable releases.** GitHub never lets the tag of an immutable release be used again under the same repository name, so after the delete and recreate that tag can't be pushed, and whoever installs it by tag can't any more. A `reserve` for a first open refuses such a repository and names the first 20 tags and how many there are, unless the call names `accept: ["release.tags"]`. In a batch, each item carries its own `accept`, and one outside `items` is refused. The approval text lists every tag. `release.tags` is the only name there is: another one is refused, and naming it for a repository without immutable releases changes nothing. A release that turns immutable between a reservation and its use counts as the destruction set having grown.
+
+GitHub also retires a tag when only its immutable release was deleted. Scrub can't see that: the release is no longer in the list. If such a tag is still in the repository, it can't be pushed after the recreate.
+
+A continuation is not refused for any of this, because it deletes nothing; its text lists the tags, or says that they couldn't be read. The delete's `reserve` reads the releases again and stops for tags the chain's open didn't have, which need `accept` in that call. It also refuses a SHA-256 repository whose chain was opened by a version that didn't look at the format: abort that chain.
+
+If whether the repository is archived, its object format or a release's immutable mark can't be read, a first open and a delete reserve nothing, and the refusal says what was missing. When that happens at the use of a code, the call fails like any other failed read: `repo_delete` leaves the reservation pending and a draw leaves the item ready, while `session_open` and `batch_approve` void the reservation.
+
 A scrub chain runs through fixed phases:
 
 1. **open → snapshotted** — the agent calls `reserve`, the user gives one code, and the broker reads and records everything it is about to destroy (the _destruction set_: forks, PRs, discussions, wiki, projects, releases and their assets, packages, Pages, Actions artifacts, security advisories, and the counts of repo/environment/Dependabot/Codespaces secrets whose values are lost for good, deploy keys, stars, watchers). The session opens with that acknowledgement on record. The scrub's first `session_open` also takes the **holding lock**, so no other scrub can use the holding repo. The scrub keeps it until the holding repo is empty and every one of its chains has ended.
