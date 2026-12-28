@@ -6779,7 +6779,7 @@ export class ScrubService implements ScrubVerbs {
 			try {
 				// Queued before the write, so that the same save holds them.
 				for (const line of manual)
-					this.manualLine(section1.record.scrubId, opened.oldName, `${line} (settled by the owner in reservation ${openR2.id})`);
+					this.store.queue(`${section1.record.scrubId} ${line} (settled by the owner in reservation ${openR2.id})`);
 				this.store.write({
 					...state,
 					reservation: null,
