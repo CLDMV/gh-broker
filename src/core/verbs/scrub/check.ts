@@ -52,7 +52,7 @@ const digits = (value: unknown): string | undefined => {
 
 /**
  * Where the call's own token or code stands a second time, in words that hold nothing of the call: the argument's name
- * if the list has it, and the place of an entry in a list. It walks with a list of its own, so no nesting is too deep.
+ * if the list has it, and the place of an entry in a list. No nesting is too deep for it.
  */
 function secretPlace(entry: ScrubEntry, raw: Record<string, unknown>): { place: string; secret: string } | undefined {
 	const token = typeof raw.scrubToken === "string" && raw.scrubToken !== "" ? raw.scrubToken : undefined;
@@ -159,8 +159,6 @@ interface Held {
 	forms: Args;
 	required: readonly string[];
 	allowed: readonly string[];
-	/** The names that may be said back: those the list has. */
-	known: Args;
 	action: string;
 	/** The action with the choice made, and that choice alone. */
 	label: string;
@@ -179,7 +177,7 @@ function firstFault(value: Record<string, unknown>, held: Held): string | undefi
 	if ("unknown" in fault) {
 		const why = held.refuses && Object.hasOwn(held.refuses, fault.unknown) ? held.refuses[fault.unknown] : undefined;
 		if (why !== undefined) return `scrub ${why}`;
-		return Object.hasOwn(held.known, fault.unknown)
+		return Object.hasOwn(forms, fault.unknown)
 			? `${at} doesn't take "${fault.unknown}"${held.chosen}`
 			: `${item === undefined ? action : at} doesn't take one of the ${item === undefined ? "arguments" : "fields"} given; it takes ${quoted(allowed)}`;
 	}
@@ -200,7 +198,7 @@ function refusal(entry: ScrubEntry, raw: Record<string, unknown>): string | unde
 	const list = objects === undefined ? undefined : forms[objects];
 	const shallow: Args = list && objects !== undefined ? { ...forms, [objects]: { ...list, is: aList, fault: undefined } } : forms;
 	const { [SCRUB_ACTION_ARG]: _action, ...rest } = raw;
-	const said = firstFault(rest, { forms: shallow, required, allowed, known: entry.args, action, label, chosen: "", refuses });
+	const said = firstFault(rest, { forms: shallow, required, allowed, action, label, chosen: "", refuses });
 	if (said !== undefined || !inner || objects === undefined) return said;
 	const pick = chosen(inner, raw);
 	if (!pick) return needsChoice(label, inner);
@@ -211,7 +209,6 @@ function refusal(entry: ScrubEntry, raw: Record<string, unknown>): string | unde
 		forms: fields,
 		required: needed,
 		allowed: allows,
-		known: fields,
 		action,
 		label,
 		chosen: ` with ${inner.by} "${pick.value}"`

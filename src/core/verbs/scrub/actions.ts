@@ -83,10 +83,15 @@ const LOSSES = ["release.tags"] as const;
 const ONLY_LOSS = `is a list of names, and the only one is ${quoted(LOSSES)}`;
 
 /** The losses a call takes on; a batch names them per item. */
-const losses = (description: string): Arg<string[]> => ({
-	...listOf(oneOf(LOSSES), description),
-	fault: (_value, name, item) => `${item === undefined ? "" : `items[${item}]: `}"${name}" ${ONLY_LOSS}`
-});
+const losses = (description: string): Arg<string[]> => {
+	const one = oneOf(LOSSES);
+	return {
+		...listOf(one, description),
+		// An empty list takes on nothing.
+		is: (v): v is string[] => Array.isArray(v) && v.every((entry) => one.is(entry)),
+		fault: (_value, name, item) => `${item === undefined ? "" : `items[${item}]: `}"${name}" ${ONLY_LOSS}`
+	};
+};
 
 /** A dispatch's inputs. Their names are the caller's, so a refusal gives none but the broker's own `dry_run`. */
 const inputTexts = (description: string): Arg<Record<string, string>> => ({

@@ -1307,7 +1307,7 @@ describe("cancel", () => {
 		await h.call(h.reserveArgs(), h.caller);
 		const reservation = h.readState().reservation!;
 		await expect(h.call({ action: "cancel", reservationId: "nope", scrubToken: "tok-1" }, h.caller)).rejects.toThrow(
-			/no pending reservation with id nope/
+			/no pending reservation with this id/
 		);
 		await expect(h.call({ action: "cancel", reservationId: reservation.id, scrubToken: "wrong" }, h.caller)).rejects.toThrow(
 			/scrub token does not match/

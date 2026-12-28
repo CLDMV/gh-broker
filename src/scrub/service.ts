@@ -1830,9 +1830,9 @@ export class ScrubService implements ScrubVerbs {
 				if (!mineEntry)
 					throw new ScrubRefusal(
 						found.length === 0
-							? `no unfinished chain of scrub ${scrubId} at ${fullName} — a continuation names an existing chain`
-							: `the unfinished chain at ${fullName} belongs to scrub ${found[0]?.scrubId}, not ${scrubId}`,
-						{ scrub: { action: "reserve", target: fullName } }
+							? "no unfinished chain of this scrub — a continuation names an existing chain"
+							: `the unfinished chain at ${found[0]?.chain.oldName} belongs to scrub ${found[0]?.scrubId}, not to the one in "scrubId"`,
+						{ scrub: { action: "reserve", target: identity?.fullName } }
 					);
 				// One unfinished chain per repo (design §3, N10) makes this unreachable; a
 				// second one would make the continuation's target ambiguous — refuse, never
@@ -2675,7 +2675,7 @@ export class ScrubService implements ScrubVerbs {
 				const others = found.filter((f) => f.scrubId !== scrubId);
 				if (others.length > 0)
 					throw new ScrubRefusal(
-						`item ${i + 1}: the chain at ${fullName} belongs to scrub ${others[0]?.scrubId}, not ${scrubId} — every item belongs to one scrub. Nothing was reserved.`,
+						`item ${i + 1}: the chain at ${fullName} belongs to scrub ${others[0]?.scrubId}, not ${existingScrub ? scrubId : 'the one in "scrubId"'} — every item belongs to one scrub. Nothing was reserved.`,
 						{ scrub: { action: "reserve" } }
 					);
 				const chain = found.find((f) => f.scrubId === scrubId)?.chain;
