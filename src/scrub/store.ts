@@ -483,7 +483,7 @@ export class ScrubStore {
 	/** Removes word lists nothing names any more: at the start, for what a crash left. */
 	dropUnusedWords(): void {
 		try {
-			lockedState(this.path, 500, () => {
+			this.locked(() => {
 				const read = this.read();
 				if (read.ok) dropUnusedWords(this.path, read.state);
 			});
