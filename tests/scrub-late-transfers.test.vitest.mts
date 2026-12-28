@@ -25,6 +25,7 @@ afterAll(() => cleanHarnessDirs());
 
 const fn = (x: unknown): ReturnType<typeof vi.fn> => x as ReturnType<typeof vi.fn>;
 const ARGS = { session: "sess-1", scrubToken: "tok-1" };
+const TOKEN = { scrubToken: "tok-1" };
 const MINUTE = 60_000;
 type Harness = ReturnType<typeof harness>;
 const chainOf = (h: Harness) => h.readState().scrubs["scrub-1"]!.chains[0]!;
@@ -63,14 +64,14 @@ describe("the chain's move to moved-out after the last transfer", () => {
 			if (args[0].scrubs["scrub-1"]!.chains[0]!.phase === "moved-out") throw new Error("disk full");
 			return write(...args);
 		});
-		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).resolves.toMatchObject({
+		await expect(h.call({ action: "issue_transfer_out", ...TOKEN })).resolves.toMatchObject({
 			transferred: 4,
 			phase: "snapshotted",
 			note: "The issue is moved, but the chain's move to moved-out was not saved (disk full). The next issue_transfer_out saves it."
 		});
 		expect(chainOf(h).phase).toBe("snapshotted");
 		refused.mockRestore();
-		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).resolves.toMatchObject({ phase: "moved-out" });
+		await expect(h.call({ action: "issue_transfer_out", ...TOKEN })).resolves.toMatchObject({ phase: "moved-out" });
 		expect(chainOf(h).phase).toBe("moved-out");
 	});
 });
@@ -80,7 +81,7 @@ describe("a transfer to holding that got no answer", () => {
 		const h = harness({ chains: [outChain()] });
 		transferHangs(h);
 		stillInOldRepo(h);
-		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
+		await expect(h.call({ action: "issue_transfer_out", ...TOKEN })).rejects.toThrow();
 		expect(fn(h.github.transferIssueToHolding)).toHaveBeenCalledTimes(2);
 		expect(chainOf(h).movedOut["pending:node-4"]).toBeDefined();
 		expect(Object.keys(chainOf(h).transfers ?? {})).toEqual(["node-4"]);
@@ -90,11 +91,11 @@ describe("a transfer to holding that got no answer", () => {
 		const h = harness({ chains: [outChain()] });
 		transferHangs(h);
 		stillInOldRepo(h);
-		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
+		await expect(h.call({ action: "issue_transfer_out", ...TOKEN })).rejects.toThrow();
 		expect(Object.keys(chainOf(h).transfers ?? {})).toEqual(["node-4"]);
 		fn(h.github.transferIssueToHolding).mockResolvedValue({ nodeId: "node-4-holding", number: 1 });
 		h.clock.t += 20 * MINUTE;
-		await h.call({ action: "issue_transfer_out", ...ARGS });
+		await h.call({ action: "issue_transfer_out", ...TOKEN });
 		expect(chainOf(h).movedOut["pending:node-4"]).toBeUndefined();
 		expect(chainOf(h).movedOut["node-4-holding"]).toMatchObject({ originalNumber: 4, resolution: "in-holding" });
 		expect(chainOf(h).transfers ?? {}).toEqual({});
@@ -104,7 +105,7 @@ describe("a transfer to holding that got no answer", () => {
 		const h = harness({ chains: [outChain({ transfers: { "node-old": iso(T0 - 10 * MINUTE) } })] });
 		transferHangs(h);
 		stillInOldRepo(h);
-		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
+		await expect(h.call({ action: "issue_transfer_out", ...TOKEN })).rejects.toThrow();
 		expect(Object.keys(chainOf(h).transfers ?? {}).sort()).toEqual(["node-4", "node-old"]);
 	});
 
@@ -112,12 +113,12 @@ describe("a transfer to holding that got no answer", () => {
 		const h = harness({ chains: [outChain()] });
 		transferHangs(h);
 		stillInOldRepo(h);
-		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
+		await expect(h.call({ action: "issue_transfer_out", ...TOKEN })).rejects.toThrow();
 		expect(Object.keys(chainOf(h).transfers ?? {})).toEqual(["node-4"]);
 		inHolding(h);
 		fn(h.github.allIssues).mockResolvedValue({ count: 0, lowest: undefined });
 		h.clock.t += 5 * MINUTE;
-		await h.call({ action: "issue_transfer_out", ...ARGS });
+		await h.call({ action: "issue_transfer_out", ...TOKEN });
 		expect(chainOf(h).movedOut["node-4"]).toMatchObject({ originalNumber: 4, resolution: "in-holding" });
 		expect(chainOf(h).movedOut["pending:node-4"]).toBeUndefined();
 		expect(chainOf(h).transfers ?? {}).toEqual({});
@@ -132,7 +133,7 @@ describe("a transfer to holding that got no answer", () => {
 			sending = Object.keys(chainOf(h).transfers ?? {});
 			throw refusal;
 		});
-		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow(/nothing was written, and the op is refunded/);
+		await expect(h.call({ action: "issue_transfer_out", ...TOKEN })).rejects.toThrow(/nothing was written, and the op is refunded/);
 		expect(sending).toEqual(["node-4"]);
 		expect(chainOf(h).transfers ?? {}).toEqual({});
 		expect(chainOf(h).movedOut["pending:node-4"]).toBeUndefined();
@@ -143,7 +144,7 @@ describe("a transfer to holding that got no answer", () => {
 		const h = harness({ chains: [outChain()] });
 		fn(h.github.allIssues).mockResolvedValue({ count: 5, lowest: 4 });
 		fn(h.github.transferIssueToHolding).mockResolvedValueOnce({ nodeId: "n1", number: 1 });
-		await h.call({ action: "issue_transfer_out", ...ARGS });
+		await h.call({ action: "issue_transfer_out", ...TOKEN });
 		// The next issue of the repo: the one already moved is refused as recorded before anything is sent.
 		fn(h.github.allIssues).mockResolvedValue({ count: 4, lowest: 5 });
 		fn(h.github.issueNode).mockResolvedValue({ nodeId: "node-5", repoId: 11, createdAt: "2026-11-02T10:00:00Z" });
@@ -152,7 +153,7 @@ describe("a transfer to holding that got no answer", () => {
 			seen = h.clock.t;
 			throw await noAnswer();
 		});
-		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
+		await expect(h.call({ action: "issue_transfer_out", ...TOKEN })).rejects.toThrow();
 		expect(chainOf(h).transfers?.["node-5"]).toBe(iso(seen));
 		expect(seen).toBeGreaterThan(T0); // the pacer's wait did move the clock
 	});
@@ -165,7 +166,7 @@ describe("a transfer to holding that got no answer", () => {
 		h.store.read();
 		transferHangs(h);
 		stillInOldRepo(h);
-		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
+		await expect(h.call({ action: "issue_transfer_out", ...TOKEN })).rejects.toThrow();
 		expect(Date.parse(chainOf(h).transfers?.["node-4"] ?? "")).toBeLessThan(T0 + 30 * MINUTE);
 	});
 });
@@ -193,7 +194,7 @@ describe("abort's transfer back that got no answer", () => {
 		fn(h.github.transferNode).mockImplementation(async () => {
 			throw await noAnswer();
 		});
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow();
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow();
 		expect(Object.keys(chainOf(h).transfers ?? {})).toEqual(["node-1"]);
 		h.clock.t += 20 * MINUTE;
 		await expect(reserve(h)).rejects.toThrow(/Issue #1 is being moved.*Nothing was reserved\./);
@@ -241,29 +242,29 @@ describe("abort's transfer back that got no answer", () => {
 		fn(h.github.transferNode).mockImplementation(async () => {
 			throw await noAnswer();
 		});
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow();
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow();
 		h.clock.t += MINUTE;
 		fn(h.github.transferNode).mockRejectedValue(await realError(answerWith(404)));
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow();
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow();
 		expect(Object.keys(chainOf(h).transfers ?? {})).toEqual(["node-1"]);
 	});
 
 	it("24b: two issues with an open transfer back: one is recorded, the other still holds the delete", async () => {
 		const h = returnable({ chains: [backChain({ transfers: { "node-2": iso(T0 - MINUTE) } })] });
-		await h.call({ action: "abort", ...ARGS });
+		await h.call({ action: "abort", ...TOKEN });
 		expect(chainOf(h).movedOut["node-1"]).toMatchObject({ resolution: "returned" });
 		expect(Object.keys(chainOf(h).transfers ?? {})).toEqual(["node-2"]);
 	});
 
 	it("24c: abort's saved time is the one when the request went out, after the write slot's wait", async () => {
 		const h = returnable({ chains: [backChain()] });
-		await h.call({ action: "abort", ...ARGS });
+		await h.call({ action: "abort", ...TOKEN });
 		let seen = 0;
 		fn(h.github.transferNode).mockImplementation(async () => {
 			seen = h.clock.t;
 			throw await noAnswer();
 		});
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow();
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow();
 		expect(chainOf(h).transfers?.["node-2"]).toBe(iso(seen));
 	});
 });
@@ -341,7 +342,7 @@ describe("a refused move that is not refunded", () => {
 		const h = harness({ chains: [outChain()] });
 		fn(h.github.allIssues).mockResolvedValue({ count: 1, lowest: 4 });
 		refuseAndFill(h, h.github.transferIssueToHolding);
-		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow(says);
+		await expect(h.call({ action: "issue_transfer_out", ...TOKEN })).rejects.toThrow(says);
 	});
 
 	it("abort's move back says that the transfer's entry could not be taken back", async () => {
@@ -349,6 +350,6 @@ describe("a refused move that is not refunded", () => {
 		const h = returnable({ chains: [chainFixture({ sessions: [outSession], movedOut })] });
 		fn(h.github.issueNodeById).mockResolvedValue({ nodeId: "node-1", number: 3, repoDatabaseId: 2 });
 		refuseAndFill(h, h.github.transferNode);
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(says);
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow(says);
 	});
 });
