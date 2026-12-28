@@ -20,7 +20,7 @@
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { copyFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { lockClearCommand, scrubCommand, writeScrubFile, type ScrubDeps } from "../src/cli/scrub.ts";
 import { mark } from "../src/lock.ts";
@@ -137,6 +137,14 @@ describe("root's commands during a call", () => {
 		}
 	);
 
+	it("deletes a marker where the state's folder is gone, and makes no folder", async () => {
+		const w = world({ chains: [] });
+		rmSync(w.dir, { recursive: true });
+		await expect(w.root("lock-clear", "scrub-1")).resolves.toBe(0);
+		expect(w.deps.holdingMarkerDelete).toHaveBeenCalledWith("m1");
+		expect(existsSync(w.dir)).toBe(false);
+	});
+
 	it("goes through with the mark of a broker that died", async () => {
 		const w = world();
 		symlinkSync("2147483646:5:aa", join(w.running, "dead"));
@@ -196,7 +204,7 @@ describe("root's commands during a call", () => {
 			writeFileSync(w.running, "not a folder");
 			const before = w.bytes();
 			await expect(w.root(command, ...args(w.dir))).rejects.toThrow(
-				/marks of running calls can't be read.*Restart the broker.*Nothing was changed/s
+				/marks of running calls can't be read.*Restart the broker.*if that doesn't help, remove what is at that path.*Nothing was changed/s
 			);
 			expect(w.bytes()).toBe(before);
 		}
