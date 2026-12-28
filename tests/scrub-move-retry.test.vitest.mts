@@ -406,7 +406,7 @@ describe("the actions over an open move", () => {
 		);
 		await expect(run("issue_transfer_back", { originalNumber: 4 })).rejects.toThrow();
 		listed = true;
-		expect(await run("issue_transfer_back", { originalNumber: 4 })).toMatchObject({ adopted: true, landed: 4 });
+		await expect(run("issue_transfer_back", { originalNumber: 4 })).resolves.toMatchObject({ adopted: true, landed: 4 });
 		expect(stored().halt).toBeNull();
 		expect(stored().movedOut.n4).toMatchObject({ resolution: "transferred-back", landedNumber: 4 });
 		expect(transferNode).toHaveBeenCalledTimes(1);
@@ -465,7 +465,7 @@ describe("the actions over an open move", () => {
 			transferIssueToHolding,
 			transferNode: vi.fn(async () => ({ number: 9, fullName: REPO }))
 		});
-		for (let call = 0; call < 3 && stored().phase !== "aborted"; call++) await run("abort");
+		for (let call = 0; call < 3 && stored().phase !== "aborted"; call++) await expect(run("abort")).resolves.toBeTruthy();
 		expect(transferIssueToHolding).toHaveBeenCalledTimes(sends);
 		expect(stored()).toMatchObject({ phase: "aborted", movedOut: { n4: { resolution: "returned" } } });
 	});
