@@ -38,8 +38,9 @@ export type Searched = {
 	/**
 	 * Files whose content wasn't searched (binary, large) or isn't all there (lfs); their paths are searched.
 	 * `encoding`: texts whose encoding isn't known, where a word with a letter outside ASCII can be missed.
+	 * `commits` and `tags`: the large ones, which aren't searched.
 	 */
-	unread: { binary: number; lfs: number; large: number; encoding: number };
+	unread: { binary: number; lfs: number; large: number; encoding: number; commits: number; tags: number };
 	found: Found[];
 	places: number;
 	refs: string;
@@ -113,6 +114,9 @@ export function runGit(args: readonly string[], call: GitCall): Promise<Buffer> 
 		GIT_GRAFT_FILE: "/dev/null",
 		GIT_TERMINAL_PROMPT: "0",
 		SSH_ASKPASS_REQUIRE: "never",
+		// Set and empty, it also keeps git from the other programs it would ask with.
+		GIT_ASKPASS: "",
+		GCM_INTERACTIVE: "never",
 		LC_ALL: "C"
 	};
 	for (const name of NOT_INHERITED) delete env[name];
@@ -173,13 +177,17 @@ function readings(bytes: Buffer): string[] {
 	return isUtf8(bytes) ? [utf8] : [utf8, bytes.toString("latin1")];
 }
 
+/** Whether bytes that name no encoding may be in one that isn't searched. ESC starts the shifts of the 7-bit ones. */
+const unclear = (bytes: Buffer): boolean => !isUtf8(bytes) || bytes.includes(27);
+
 /** A commit or a tag in every reading, and whether its encoding is one of them. */
 function objectReadings(bytes: Buffer): { texts: string[]; unknown: boolean } {
 	const texts = readings(bytes);
 	const named = /^encoding (\S+)$/m.exec(texts[0]?.split("\n\n")[0] ?? "")?.[1];
-	if (named === undefined) return { texts, unknown: !isUtf8(bytes) };
+	if (named === undefined) return { texts, unknown: unclear(bytes) };
 	try {
-		return { texts: [...texts, new TextDecoder(named).decode(bytes)], unknown: false };
+		const decoded = new TextDecoder(named).decode(bytes);
+		return { texts: [...texts, decoded], unknown: decoded.includes("\ufffd") };
 	} catch {
 		// An encoding this Node doesn't know: the other readings are searched, and it is counted.
 		return { texts, unknown: true };
@@ -190,20 +198,44 @@ function objectReadings(bytes: Buffer): { texts: string[]; unknown: boolean } {
 const wide = (bytes: Buffer): string | undefined =>
 	bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le" : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : undefined;
 
-/** How the bytes of a PGP, S/MIME and SSH signature begin. */
-const SIGNATURE = /^(?:[\x88-\x8b\xc2]|SSHSIG|0[\x80-\x83])/;
+/** Whether the bytes are one PGP signature packet, one DER structure or one SSH signature, to their last byte. */
+function isSignature(bytes: Buffer): boolean {
+	const [first = 0, second = 0] = bytes;
+	const counted = (at: number, size: number): boolean =>
+		bytes.length >= at + size && at + size + bytes.readUIntBE(at, size) === bytes.length;
+	if (first >= 0x88 && first <= 0x8a) return counted(1, 1 << (first - 0x88));
+	if (first === 0xc2) {
+		if (second < 192) return 2 + second === bytes.length;
+		if (second === 255) return counted(2, 4);
+		return second < 224 && 3 + ((second - 192) << 8) + (bytes[2] ?? 0) + 192 === bytes.length;
+	}
+	if (first === 0x30) {
+		if (second < 0x80) return 2 + second === bytes.length;
+		if (second === 0x80) return bytes.length >= 4 && bytes.readUInt16BE(bytes.length - 2) === 0;
+		return second <= 0x84 && counted(2, second - 0x80);
+	}
+	if (bytes.toString("latin1", 0, 6) !== "SSHSIG") return false;
+	// The magic and the version, then five fields, each with its length before it.
+	let at = 10;
+	for (let field = 0; field < 5; field++) {
+		if (at + 4 > bytes.length) return false;
+		at += 4 + bytes.readUInt32BE(at);
+	}
+	return at === bytes.length;
+}
 
 /**
  * The text with the base64 lines of every armored signature replaced by the bytes they stand for, where the names of a
- * certificate are plain. Lines that are no signature stay as they are, and no short word stands in base64 by chance.
+ * certificate are plain. Lines that are no signature from end to end stay as they are: decoding them would hide them.
  */
 function unarmored(text: string): string {
 	const out: string[] = [];
 	let block: string[] | undefined;
 	const flush = (): void => {
 		if (!block?.length) return;
-		const bytes = Buffer.from(block.join(""), "base64");
-		out.push(...(SIGNATURE.test(bytes.toString("latin1", 0, 6)) ? readings(bytes) : block));
+		const letters = block.map((line) => line.trim()).join("");
+		const bytes = Buffer.from(letters, "base64");
+		out.push(...(bytes.toString("base64") === letters && isSignature(bytes) ? readings(bytes) : block));
 		block = [];
 	};
 	for (const line of text.split("\n")) {
@@ -267,7 +299,7 @@ function pieces(step: string, at: number, take: (piece: Buffer) => void): { push
 type Obj = { oid: string; type: string; size: number; body?: Buffer };
 
 /**
- * Reads what `cat-file --batch` answers to the ids asked for, one object at a time and in their order. A large file
+ * Reads what `cat-file --batch` answers to the ids asked for, one object at a time and in their order. A large object
  * is passed over as it comes, never held.
  */
 function batch(ids: readonly string[], take: (object: Obj) => void): { push: (chunk: Buffer) => void; done: () => void } {
@@ -293,7 +325,7 @@ function batch(ids: readonly string[], take: (object: Obj) => void): { push: (ch
 				const some = chunk.subarray(at, at + object.left);
 				at += some.length;
 				object.left -= some.length;
-				if (object.type !== "tree" && (object.type !== "blob" || object.size <= LARGE)) object.held.push(some);
+				if (object.type !== "tree" && object.size <= LARGE) object.held.push(some);
 				if (object.left > 0) return;
 				const { held, left: ___left, ...rest } = object;
 				object = undefined;
@@ -331,8 +363,8 @@ export async function searchClone({
 		if (found.length < MOST_FOUND) found.push(place);
 		onPlace?.(place);
 	};
-	const unread = { binary: 0, lfs: 0, large: 0, encoding: 0 };
-	const foreign = list.words.some((word) => /(?![A-Za-z])\p{L}/u.test(word));
+	const unread = { binary: 0, lfs: 0, large: 0, encoding: 0, commits: 0, tags: 0 };
+	const foreign = list.words.some((word) => /\P{ASCII}/u.test(word));
 	const miss = (unknown: boolean): void => {
 		if (unknown && foreign) unread.encoding++;
 	};
@@ -369,19 +401,26 @@ export async function searchClone({
 				return;
 			}
 			const mark = wide(body);
-			const texts = mark ? [new TextDecoder(mark).decode(body)] : readings(body);
-			if (mark ? texts[0]?.includes("\0") : body.includes(0)) {
+			const decoded = mark && new TextDecoder(mark).decode(body);
+			// Bytes that only start like UTF-16 are searched as they stand too.
+			const odd = decoded?.includes("\ufffd") === true;
+			const texts = decoded === undefined ? readings(body) : [decoded, ...(odd ? readings(body) : [])];
+			if (decoded === undefined ? body.includes(0) : decoded.includes("\0")) {
 				unread.binary++;
 				return;
 			}
 			if (/^version https:\/\/(?:git-lfs|hawser)\.github\.com\/spec\//.test(body.toString("latin1", 0, 48))) unread.lfs++;
-			miss(!mark && !isUtf8(body));
+			miss(decoded === undefined ? unclear(body) : odd);
 			const words = count(list, texts);
 			if (words > 0) hits.set(oid, { words });
 			return;
 		}
-		if ((type !== "commit" && type !== "tag") || !body) return;
+		if (type !== "commit" && type !== "tag") return;
 		if (type === "commit") commits.push(oid);
+		if (!body) {
+			unread[type === "commit" ? "commits" : "tags"]++;
+			return;
+		}
 		const { texts, unknown } = objectReadings(body);
 		miss(unknown);
 		const [target, targetType] = texts[0]?.split("\n", 2).map((line) => line.split(" ")[1]) ?? [];
@@ -402,7 +441,7 @@ export async function searchClone({
 		const key = path.toString("latin1");
 		let place = paths.get(key);
 		if (!place) {
-			miss(!isUtf8(path));
+			miss(unclear(path));
 			paths.set(key, (place = { words: count(list, readings(path)), path }));
 		}
 		const hit = hits.get(oid);
