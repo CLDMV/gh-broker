@@ -31,7 +31,7 @@ const settings = (over: Record<string, unknown> = {}): Settings =>
 		"repo.topics": { value: { topics: ["one", "two"] } },
 		"people.deploy-keys": { value: [{ title: "ci", key: "ssh-first-value", read_only: true }] },
 		"people.invitations": { value: [{ login: "carol", permissions: "read", expired: false }] },
-		"code.refs": { value: [{ ref: "refs/heads/main", sha: "a1" }] },
+		"code.refs": { value: ["refs/heads/main"] },
 		...over
 	}) as Settings;
 
@@ -90,13 +90,15 @@ afterAll(cleanHarnessDirs);
 describe("the settings are saved with the snapshot", () => {
 	it("the full snapshot read carries them, the branches and tags among them", async () => {
 		const request = async (route: string) => {
+			if (route === "GET /repos/{owner}/{repo}")
+				return { status: 200, data: { private: false, default_branch: "main", has_pages: false }, headers: {} };
 			if (route === "GET /repos/{owner}/{repo}/git/matching-refs/{ref}")
 				return { status: 200, data: [{ ref: "refs/heads/main", object: { sha: "a1" } }], headers: {} };
 			throw Object.assign(new Error("Not Found"), { status: 404, response: { status: 404, headers: {} } });
 		};
 		const gh = scrubGithub(() => ({ request }) as never, "holding");
 		const read = await gh.readSnapshot("example-org/repo", 11);
-		expect(read).toHaveProperty(["settings", "code.refs"], { value: [{ ref: "refs/heads/main", sha: "a1" }] });
+		expect(read).toHaveProperty(["settings", "code.refs"], { value: ["refs/heads/main"] });
 	});
 
 	it("a retake replaces them", async () => {
@@ -167,10 +169,7 @@ describe("the delete's reserve", () => {
 			"a new branch",
 			"code.refs",
 			{
-				value: [
-					{ ref: "refs/heads/main", sha: "a1" },
-					{ ref: "refs/heads/next", sha: "a1" }
-				]
+				value: ["refs/heads/main", "refs/heads/next"]
 			}
 		]
 	])("refuses %s, naming the setting and how many items", async (_what, id, now) => {
@@ -292,7 +291,7 @@ describe("the batch draw", () => {
 	it("finds a change made between the approval and the draw", async () => {
 		const h = setup();
 		await approvedBatch(h);
-		h.live.now = settings({ "code.refs": { value: [{ ref: "refs/heads/main", sha: "b2" }] } });
+		h.live.now = settings({ "code.refs": { value: ["refs/heads/next"] } });
 		await expect(draw(h)).rejects.toThrow(/these settings: code\.refs \(1 item came or changed\)/);
 		expect(deletes(h)).not.toHaveBeenCalled();
 	});
