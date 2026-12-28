@@ -155,6 +155,13 @@ describe("branch protection", () => {
 		expect(queries.split("...on User{id login}...on Team{id slug}...on App{id slug}")).toHaveLength(5);
 	});
 
+	it("keeps somebody GitHub doesn't name as an empty entry", async () => {
+		const pushAllowances = page([{ id: "1", actor: null }]);
+		const { reads } = protection(PUBLIC, [rule("R1")], undefined, { ...NO_ONE, pushAllowances });
+		const answer = await protectionOf(AT, reads);
+		expect("value" in answer && (answer.value as Array<{ pushAllowances: unknown }>)[0]?.pushAllowances).toStrictEqual([{}]);
+	});
+
 	it("throws an actor without the id a restore writes with", async () => {
 		const pushAllowances = page([{ id: "1", actor: { __typename: "User", login: "carol" } }]);
 		const { reads } = protection(PUBLIC, [rule("R1")], undefined, { ...NO_ONE, pushAllowances });
