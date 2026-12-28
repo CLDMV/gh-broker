@@ -102,6 +102,18 @@ describe("the chain changes between the reads of session_open and its save", () 
 		expect(h.stored()).toMatchObject({ offset: 2, halt: null });
 	});
 
+	it("between the code and that save the halts stand", async () => {
+		let then: unknown;
+		const { h, queued, opened } = await between((h) => {
+			then = h.stored();
+		});
+		// Settled now or not: only what was stored in between counts here.
+		await opened.catch(() => {});
+		await queued[0];
+		expect(then).toMatchObject({ offset: 0, halt: { kind: "foreign" } });
+		expect(h.stored().halt).toBeNull();
+	});
+
 	it("the chain changes after the code and before the save: the save writes nothing of the older state", async () => {
 		const { h, opened } = await between((h) => h.change(() => ({ offset: 3 })));
 		await expect(opened).rejects.toThrow(/What was approved has changed:[\s\S]*Nothing was settled\. Reserve again\. The code was used\./);
