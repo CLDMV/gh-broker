@@ -87,10 +87,13 @@ const batch = (step: string, repos: string[] = ["repo"], over: Record<string, un
 		kind: "batch",
 		step,
 		scrubId: "scrub-1",
-		items: repos.map((repo) => ({ owner: "example-org", repo, ...(step === "open" ? { budgets: { "issue.write": 1 } } : {}) })),
+		items: repos.map((repo) => ({ owner: "example-org", repo, ...(step === "open" ? { budgets: { transfersOut: 1 } } : {}) })),
 		...over
 	});
 
+const budgets = { transfersOut: 5, snapshot: 3 };
+/** A session that may take the snapshot again. */
+const SESSIONS = [{ openedAt: iso(T0), expiresAt: iso(T0 + 4_965_000), declared: budgets, remaining: budgets, globalShare: 500 }];
 const ready = (chain: Record<string, unknown> = {}, over: Record<string, unknown> = FULL, grants: Array<Record<string, unknown>> = []) => {
 	const h = harness({ chains: [chainFixture({ snapshot: snapshot(), ...chain })], grants });
 	identities(h);
@@ -330,7 +333,8 @@ describe("names and size", () => {
 		const repos = Array.from({ length: 25 }, (_, i) => `repo-${i}`);
 		const h = harness({ chains: [] });
 		vi.mocked(h.github.identity).mockImplementation(async (name: string) => {
-			return { id: 100 + Number(name.split("-").at(-1)), fullName: name, private: true } as never;
+			const n = /\/repo-(\d+)$/.exec(name)?.[1];
+			return (n === undefined ? undefined : { id: 100 + Number(n), fullName: name, private: true }) as never;
 		});
 		reads(h);
 		const summary = await summaryOf(h, batch("open", repos));
@@ -475,7 +479,7 @@ describe("manual.md leaves out what there is none of", () => {
 		["single", DELETE],
 		["batch", batch("delete")]
 	])("17: at the snapshot, and a %s delete's reserve adds what is there by then", async (_what, args) => {
-		const h = ready({ destructionSet: READ_SET() }, {});
+		const h = ready({ destructionSet: READ_SET(), sessions: SESSIONS }, {});
 		await h.call({ action: "settings_snapshot", scrubToken: "tok-1" });
 		await h.store.flush();
 		expect(manual(h)).not.toContain(KEYS);
@@ -627,7 +631,7 @@ describe("the list's frame", () => {
 });
 
 it("N: at the open a deploy key gets its line in manual.md", async () => {
-	const h = ready({ destructionSet: READ_SET({ deployKeys: 1 }) }, {});
+	const h = ready({ destructionSet: READ_SET({ deployKeys: 1 }), sessions: SESSIONS }, {});
 	await h.call({ action: "settings_snapshot", scrubToken: "tok-1" });
 	await h.store.flush();
 	expect(readFileSync(join(dirname(h.statePath), "manual.md"), "utf8")).toContain("Deploy key: 1 — ");
