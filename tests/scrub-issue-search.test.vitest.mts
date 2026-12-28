@@ -349,7 +349,7 @@ describe("what is read a second time", () => {
 		const t = setup({ phase: "moved-out", ...NOT_DELETED, movedOut: {} });
 		t.listed.push({ number: 1, nodeId: "n1" });
 		t.seen.set("n1", { repo: 11 });
-		await t.search({ words: [WORD] });
+		await expect(t.search({ words: [WORD] })).resolves.toMatchObject({ searched: 1 });
 		t.change({ movedOut: held });
 		t.seen.set("n1", { repo: 2 });
 		await expect(t.search()).resolves.toMatchObject({ searched: 1 });
