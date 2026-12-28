@@ -727,3 +727,41 @@ describe("root's commands over an open move", () => {
 		expect(stored().transfers).toBeUndefined();
 	});
 });
+
+describe("a move sent again that worked, when it can't be recorded", () => {
+	const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
+
+	/** Another writer gets in before every save once `sent` says the request has gone out. */
+	const unsavable = (h: ReturnType<typeof broker>["h"], sent: () => boolean): void => {
+		const write = h.store.write.bind(h.store);
+		vi.spyOn(h.store, "write").mockImplementation((state, lines) => {
+			if (sent()) writeScrubFile(h.statePath, h.readState(), OWNER);
+			write(state, lines);
+		});
+	};
+
+	it("says the issue reached the holding repo", async () => {
+		let where = at("n4", 4, OLD_ID);
+		const transferIssueToHolding = vi.fn(async () => {
+			where = at("n4", 1, HOLDING_ID);
+			return { nodeId: "n4", number: 1 };
+		});
+		const { h, run } = broker(before({ movedOut: { "pending:n4": held(4) } }), {
+			issueNodeById: vi.fn(async () => where),
+			allIssues: vi.fn(async () => ({ count: 2, lowest: 5 })),
+			transferIssueToHolding
+		});
+		unsavable(h, () => transferIssueToHolding.mock.calls.length > 0);
+		await expect(run("issue_transfer_out")).rejects.toThrow("issue #4 was transferred to holding — this is not recorded: ");
+	});
+
+	it("says the number the issue went back under", async () => {
+		const transferNode = vi.fn(async () => ({ number: 9, fullName: REPO }));
+		const { h, run } = broker(before({ movedOut: { n4: held(4) }, transfers: { n4: iso(T0) } }), {
+			issueNodeById: vi.fn(async () => at("n4", 1, HOLDING_ID)),
+			transferNode
+		});
+		unsavable(h, () => transferNode.mock.calls.length > 0);
+		await expect(run("abort")).rejects.toThrow("issue #4 was transferred back as #9 — this is not recorded: ");
+	});
+});
