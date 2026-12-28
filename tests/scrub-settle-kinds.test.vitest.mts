@@ -161,6 +161,28 @@ describe("each kind of halt under the owner's code", () => {
 	});
 });
 
+describe("a squatter halt", () => {
+	it("gets its line in manual.md, which root's command doesn't write", async () => {
+		const h = settling(unproven, { identity: gone });
+		await h.approval({ halts: ["squat"] });
+		const id = h.state().reservation?.id;
+		await h.open();
+		expect((h.state().manual ?? []).map((e) => e.line)).toEqual([
+			`scrub-1 ${REPO}: the squatter halt lifted (settled by the owner in reservation ${id})`
+		]);
+	});
+
+	it("says why a recreated repo that is gone isn't started over", async () => {
+		const h = settling(
+			{ ...halted(halt("squat")), movedOut: { "node-3": { originalNumber: 3, resolution: "transferred-back", landedNumber: 3 } } },
+			{ identity: gone }
+		);
+		expect(await h.approval({ halts: ["squat"] })).toContain(
+			"The recreated repo is gone and is not started over: the recreated repo at example-org/repo had issues moved back"
+		);
+	});
+});
+
 describe("what keeps the halt", () => {
 	const kept = async (h: ReturnType<typeof settling>) => {
 		expect(h.stored()).toMatchObject({ offset: 0, halt: { kind: "foreign" } });
@@ -312,6 +334,11 @@ describe("what refuses a settling", () => {
 		await expect(h.reserve({ halts: ["foreign"] })).rejects.toThrow(`a reserve is already in flight for ${REPO}`);
 		answer(undefined);
 		await first;
+	});
+
+	it("something that is no object in the argument", async () => {
+		const h = settling(halted(foreign()));
+		await expect(h.reserve("all")).rejects.toThrow('an object with any of "halts", "lost"');
 	});
 
 	it.each([
