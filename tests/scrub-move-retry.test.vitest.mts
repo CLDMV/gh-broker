@@ -419,6 +419,42 @@ describe("the actions over an open move", () => {
 		expect(transferNode).toHaveBeenCalledTimes(1);
 	});
 
+	it("a move back that arrives one number later is named as that, not as a foreign issue on its number", async () => {
+		let sent = false;
+		let listed = false;
+		const transferNode = vi.fn(async () => {
+			sent = true;
+			throw noAnswer();
+		});
+		const issue = (nodeId: string, number: number, author: string) => ({
+			gone: false as const,
+			nodeId,
+			id: 900 + number,
+			number,
+			body: "",
+			createdAt: iso(T0),
+			author
+		});
+		const { run, stored } = broker(
+			created(),
+			{
+				issueNodeById: vi.fn(async () => (sent ? undefined : at("n4", 1, HOLDING_ID))),
+				issuesAt: vi.fn(async () => (listed ? [{ nodeId: "n4-new", number: 5, from: [HOLDING_ID] }] : [])),
+				issueAt: vi.fn(async (_repo: string, number: number) => {
+					if (!listed) return undefined;
+					return number === 4 ? issue("other", 4, "someone-else") : issue("n4-new", 5, "repo-scrub");
+				}),
+				transferNode
+			},
+			NEW_ID
+		);
+		await expect(run("issue_transfer_back", { originalNumber: 4 })).rejects.toThrow();
+		listed = true;
+		await expect(run("issue_transfer_back", { originalNumber: 4 })).rejects.toThrow(/landed on #5/);
+		expect(stored().halt).toMatchObject({ kind: "shift", landed: 5, expected: 4, originalNumber: 4, landedNode: "n4-new" });
+		expect(transferNode).toHaveBeenCalledTimes(1);
+	});
+
 	/** A move back after the delete that gets no answer: the issue arrives under a new id, and its first move came from
 	 * the deleted repo. A move giving a new id and keeping the creation time was seen on GitHub. How a deleted repo shows
 	 * as a source was not: it is taken to be hidden. */
