@@ -170,6 +170,17 @@ describe("a call with something wrong is refused", () => {
 	});
 });
 
+describe("words the list gives a refusal", () => {
+	it.each([
+		["an action without arguments", { action: "pending", extra: 1 }, "it takes no arguments"],
+		["no step", { ...BATCH, step: undefined }, `needs a "step": "open", "delete" or "npm_ack"`],
+		["an unknown step", { ...BATCH, step: MARK }, `needs a "step": "open", "delete" or "npm_ack"`],
+		["a placeholder kind", { action: "placeholder_create", kind: MARK, ...T }, `"kind" is "pull" or left out`]
+	] as Array<[string, Record<string, unknown>, string]>)("%s", (_what, args, said) => {
+		expect(refused(args)).toContain(said);
+	});
+});
+
 describe("an input's type refusal", () => {
 	const send = (inputs: Record<string, unknown>) => refused({ action: "dispatch", entry: "e", inputs, ...T });
 
@@ -297,9 +308,11 @@ describe("a scrubId that matched nothing isn't repeated", () => {
 });
 
 describe("what matched nothing isn't repeated by the handlers", () => {
+	const confirmed = { attempted: iso(T0), confirmed: iso(T0) };
+	const created = { phase: "created", newId: 11, delete: confirmed, create: confirmed };
 	const ARGS = { session: "sess-1", scrubToken: "tok-1" };
 	const open = { action: "reserve", kind: "open", ...ARGS, scrubId: "scrub-9", budgets: {} };
-	const rows: Array<[string, Record<string, unknown>, string]> = [
+	const rows: Array<[string, Record<string, unknown>, string, Record<string, unknown>?]> = [
 		["a grant", { action: "batch_cancel", grantId: MARK, ...ARGS }, "no batch grant with this id"],
 		["a draw's grant", { action: "batch_draw", grantId: MARK, ...REPO, ...ARGS }, "no batch grant with this id"],
 		[
@@ -313,11 +326,11 @@ describe("what matched nothing isn't repeated by the handlers", () => {
 			{ ...BATCH, ...ARGS, items: [{ owner: "example-org", repo: MARK }] },
 			`item 1: no repo at the "owner" and "repo" given`
 		],
-		["an issue", { action: "issue_transfer_back", originalNumber: 9191, scrubToken: "tok-1" }, `has this "originalNumber"`],
-		["a node", { action: "placeholder_delete", node: MARK, scrubToken: "tok-1" }, `the "node" given is not a placeholder`]
+		["an issue", { action: "issue_transfer_back", originalNumber: 9191, scrubToken: "tok-1" }, `has this "originalNumber"`, created],
+		["a node", { action: "placeholder_delete", node: MARK, scrubToken: "tok-1" }, `the "node" given is not a placeholder`, created]
 	];
-	it.each(rows)("%s", async (_what, args, said) => {
-		const h = harness({ grants: [grantFixture()] });
+	it.each(rows)("%s", async (_what, args, said, chain) => {
+		const h = harness({ grants: [grantFixture()], ...(chain ? { chains: [chainFixture(chain)] } : {}) });
 		const error = await h.call(args).then(
 			() => new Error("the call ran"),
 			(err) => err
@@ -391,7 +404,9 @@ describe("what matched nothing isn't repeated by the handlers", () => {
 
 	it("gives the place of a hex text that is no commit, not the text", async () => {
 		const movedOut = { "node-1": { originalNumber: 1, resolution: "transferred-back", landedNumber: 1, landedNode: "l-1" } };
-		const h = harness({ chains: [chainFixture({ phase: "walked", newId: 11, nextNumber: 2, movedOut })] });
+		const h = harness({
+			chains: [chainFixture({ phase: "walked", newId: 11, nextNumber: 2, movedOut, create: { attempted: iso(T0), confirmed: iso(T0) } })]
+		});
 		Object.assign(h.github, {
 			defaultBranch: vi.fn(async () => "main"),
 			issueBody: vi.fn(async () => "first\nat aaaaaaa1 now"),
