@@ -39,6 +39,10 @@ A scrub chain runs through fixed phases:
 
 After the delete only an approved list is searched with. Nothing approves a list yet: that comes with the approval that prints it.
 
+### Searching the code and the wiki
+
+Run `gh-broker search owner/repo --lock <lock.json>` as the agent's user; it searches the files and history of a fresh clone, and of the wiki's, for the approved words and reports to the broker. It needs a live session in the chain of that repo, in the `walked`, `restored` or `actions-on` phase. The command uses two actions, which aren't for calling by hand: `search_words` gives it the approved list, and `search_report` takes what it found. The report is saved when the list and the version of the search are the broker's own and the refs of the repo and its wiki are those the broker reads from GitHub itself. A wiki the broker can't read is saved as unread. A second report of the same state doesn't replace one that names more places. A report is dropped with the list it was made with.
+
 ### Numbers of pull requests
 
 Issues and pull requests share one sequence, and pull requests don't come back. Their numbers are kept with a notice, so an old `#12` still leads somewhere.
