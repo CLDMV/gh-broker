@@ -369,6 +369,13 @@ describe("a look by name", () => {
 		expect(await l.read()).toEqual({ known: true, items: [], looked: [{ ...own("container", "example-repo"), link: "elsewhere" }] });
 	});
 
+	it("says of an agent's docker name for an image listed as a container that it was found here", async () => {
+		const name = { type: "docker", name: "example-image", from: { by: "agent", source: "history" } };
+		const both = { container: [row(9, "container", { name: "example-image" })], docker: [row(9, "docker", { name: "example-image" })] };
+		const l = look([name], { rows: both });
+		expect(await l.read()).toMatchObject({ known: true, items: [{ id: 9, type: "container" }], looked: [{ ...name, link: "here" }] });
+	});
+
 	it("takes a 404 as not found under this name", async () => {
 		const l = look([own("container", "example-repo")], {});
 		expect(await l.read()).toEqual({ known: true, items: [], looked: [own("container", "example-repo")] });
@@ -602,7 +609,7 @@ describe("the destruction set's packages", () => {
 		const h = harness();
 		const set = linkedSet([{ ...pkg(1), url: "https://github.com/orgs/example-org/packages/npm/package/example-lib" }]);
 		set.linked.looked = [
-			{ ...own("container", "repo"), link: "none" },
+			{ ...own("container", "repo"), link: "here" },
 			{ type: "npm", name: "a", from: { by: "broker", source: "file", file: "package.json", line: 2 } },
 			{ type: "npm", name: "b", from: { by: "agent", source: "history" } }
 		];

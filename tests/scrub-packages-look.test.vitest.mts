@@ -269,7 +269,7 @@ describe("the packages in an approval (#390)", () => {
 		};
 		const over = await reserve(limit + 1);
 		await expect(over.call).rejects.toThrow(
-			"the packages of these 1 repos need 40,001 characters in the approval, and 40,000 is the most that stays readable. Nothing is cut from an approval — split the batch. Nothing was reserved."
+			"The approval would need 40,001 characters, and 40,000 is the most that stays readable. Nothing was reserved. Split the batch."
 		);
 		expect(over.h.readState().reservation).toBeNull();
 		const at = await reserve(limit);
