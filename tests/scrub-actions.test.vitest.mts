@@ -1132,7 +1132,7 @@ describe("the halt gate", () => {
 		);
 		await expect(h.call(actionArgs({ action: "holding_labels" }))).rejects.toThrow(/the chain is halted/);
 		// session_status still answers.
-		const out = (await h.call(actionArgs({ action: "session_status" }))) as { chains?: unknown };
+		const out = (await h.call({ action: "session_status" })) as { chains?: unknown };
 		expect(out).toBeTruthy();
 	});
 });
@@ -3170,7 +3170,7 @@ describe("session_close", () => {
 		const atClose = h.clock.t;
 		const pa = h.call(actionArgs({ action: "session_close" }));
 		const pb = h.call(actionArgs({ action: "session_close" }));
-		for (let i = 0; i < 8; i++) h.call(actionArgs({ action: "session_status" })); // eight no-op sections queued
+		for (let i = 0; i < 8; i++) h.call({ action: "session_status" }); // eight no-op sections queued
 		releaseIdentity(); // the consume finishes; the sections and the closes interleave
 		await expect(consume).rejects.toThrow(/closed or ran out while the call ran — nothing was spent/);
 		await expect(pa).resolves.toBeTruthy();

@@ -132,8 +132,7 @@ function harness() {
 		repo: "repo",
 		session: "sess-1",
 		scrubToken: "tok-1",
-		scrubId: "scrub-1",
-		budgets: { transfersOut: 10 },
+		...(over.kind === undefined ? { scrubId: "scrub-1", budgets: { transfersOut: 10 } } : {}),
 		...over
 	});
 	/** Seed the store file directly (as the CLI would write it), then make the store re-read it. */
@@ -1155,7 +1154,7 @@ describe("reserve", () => {
 		const h = harness();
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ id: 11, fullName: "example-org/renamed" });
 		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/redirects to example-org\/renamed/);
-		await expect(h.call(h.reserveArgs({ repo: "missing" }), h.caller)).rejects.toThrow(/no repo at example-org\/missing/);
+		await expect(h.call(h.reserveArgs({ repo: "missing" }), h.caller)).rejects.toThrow(/no repo at the "owner" and "repo" given/);
 	});
 
 	it("refuses a second chain on the same repo, by name or id", async () => {
@@ -1196,11 +1195,9 @@ describe("reserve", () => {
 	it("refuses budgets over maxOps, malformed budgets, and names outside the \u00a74 vocabulary", async () => {
 		const h = harness();
 		await expect(h.call(h.reserveArgs({ budgets: { madeUp: 5 } }), h.caller)).rejects.toThrow(
-			/budget "madeUp" is not one of this broker's scrub budgets/
+			/"budgets" has a name that is not one of this broker's scrub budgets/
 		);
-		await expect(h.call(h.reserveArgs({ budgets: { transfersOut: 10_001 } }), h.caller)).rejects.toThrow(
-			/sum to 10001, over scrub\.maxOps/
-		);
+		await expect(h.call(h.reserveArgs({ budgets: { transfersOut: 10_001 } }), h.caller)).rejects.toThrow(/sum is over scrub\.maxOps/);
 		await expect(h.call(h.reserveArgs({ budgets: { transfersOut: -1 } }), h.caller)).rejects.toThrow(
 			/budget "transfersOut" must be a non-negative integer/
 		);

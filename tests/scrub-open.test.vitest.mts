@@ -147,7 +147,7 @@ function harness() {
 	const reserveThenOpen = async (over: Record<string, unknown> = {}) => {
 		await service.handle(reserveArgs(over), caller);
 		const { id } = readScrubFile(statePath).state.reservation!;
-		return openArgs({ reservationId: id, ...over });
+		return openArgs({ reservationId: id });
 	};
 	/** Seed the store file directly (as the CLI would write it), then make the store re-read it. */
 	const seed = (state: ScrubState): void => {
@@ -389,7 +389,7 @@ describe("session_open consumes a code and opens the chain", () => {
 	it("a wrong reservation id is refused without voiding", async () => {
 		const h = harness();
 		const args = await h.reserveThenOpen();
-		await expect(h.call({ ...args, reservationId: "nope" }, h.caller)).rejects.toThrow(/no pending reservation with id nope/);
+		await expect(h.call({ ...args, reservationId: "nope" }, h.caller)).rejects.toThrow(/no pending reservation with this id/);
 		expect(h.readState().reservation).not.toBeNull();
 	});
 
@@ -496,7 +496,7 @@ describe("session_open consumes a code and opens the chain", () => {
 		const args = await h.reserveThenOpen();
 		// Missing: an argument error, refused before anything runs.
 		const { session: _missing, ...withoutSession } = args;
-		await expect(h.call(withoutSession, h.caller)).rejects.toThrow(/needs "reservationId", "session"/);
+		await expect(h.call(withoutSession, h.caller)).rejects.toThrow(/needs "session"/);
 		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
 		// Wrong name, right connection and token: refused, and voided (the right token was presented).
 		await expect(h.call({ ...args, session: "other-session" }, h.caller)).rejects.toThrow(
@@ -756,7 +756,7 @@ describe("continuations", () => {
 
 	it("a continuation with no chain of its scrub is refused at reserve, and reserves nothing", async () => {
 		const h = harness();
-		await expect(h.call(h.reserveArgs({ continuation: true }), h.caller)).rejects.toThrow(/no unfinished chain of scrub scrub-1/);
+		await expect(h.call(h.reserveArgs({ continuation: true }), h.caller)).rejects.toThrow(/no unfinished chain of this scrub/);
 		expect(h.readState().reservation).toBeNull();
 	});
 });

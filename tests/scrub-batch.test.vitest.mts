@@ -871,7 +871,7 @@ describe("the batched reservations (design #291 §3c)", () => {
 				scrubToken: "tok-1",
 				items: [{ owner: "a", repo: "b/c" }]
 			})
-		).rejects.toThrow(/item 1: the repo name is not owner\/repo \(a\/b\/c\) — nothing was reserved/);
+		).rejects.toThrow(/item 1: "repo" must be a repo name without the owner\. Nothing was reserved/);
 		expect(h.readState().reservation).toBeNull();
 	});
 

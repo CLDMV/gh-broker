@@ -446,7 +446,9 @@ describe("issue_transfer_back", () => {
 
 	it("refuses an issue that is not in holding, or not next in the walk", async () => {
 		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-2": { originalNumber: 2, resolution: "in-holding" } } })]));
-		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 3 }))).rejects.toThrow(/no in-holding issue.*3/);
+		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 3 }))).rejects.toThrow(
+			/no in-holding issue of this chain has this "originalNumber"/
+		);
 		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 2 }))).rejects.toThrow(
 			/not next in the walk: nextNumber is 1/
 		);
@@ -961,9 +963,7 @@ describe("relink", () => {
 
 	it("refuses an issue whose landing is not recorded", async () => {
 		const h = harness(scrubFixture([chainFixture({ phase: "walked" })]));
-		await expect(h.call(actionArgs({ action: "relink", original: 5, field: "state", value: "closed" }))).rejects.toThrow(
-			/landing is not recorded/
-		);
+		await expect(h.call(actionArgs({ action: "relink", original: 5, field: "state" }))).rejects.toThrow(/landing is not recorded/);
 	});
 });
 
