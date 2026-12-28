@@ -362,7 +362,8 @@ const READ_SET = {
 	secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
 	deployKeys: 0,
 	stars: 0,
-	watchers: 0
+	watchers: 0,
+	stops: { archived: false, format: "sha1", immutable: [] }
 };
 
 /** A chain that is ready for its delete. */
