@@ -77,7 +77,8 @@ export function snapshotRows(kind: string, value: unknown, nameKey?: string): Ar
 }
 
 /** GitHub's `role_name` and `permission` words as the two grant calls take them:
- * https://docs.github.com/en/rest/collaborators/collaborators#add-a-repository-collaborator */
+ * https://docs.github.com/en/rest/collaborators/collaborators#add-a-repository-collaborator
+ * The order is the roles' height, lowest first: {@link LEVELS} takes it from here. */
 const LADDER: ReadonlyMap<string, string> = new Map<string, string>([
 	["pull", "pull"],
 	["read", "pull"],

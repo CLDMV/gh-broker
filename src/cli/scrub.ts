@@ -43,7 +43,7 @@ import {
 	type ScrubFileReading,
 	parseArchive
 } from "../scrub/store.ts";
-import { dropUnusedWords, wordMask } from "../scrub/words-store.ts";
+import { dropUnusedWords } from "../scrub/words-store.ts";
 import { requireLock } from "../lock.ts";
 import { aheadLines, type OtpDeps } from "./otp-cli.ts";
 
@@ -1079,9 +1079,9 @@ function showSnapshot(rest: string[], config: ConfigLayer, d: ScrubDeps): number
 	const path = scrubStatePath(config);
 	const reading = d.readStore(path);
 	if (reading.status !== "ok") throw unreadable(path, reading);
-	const scrubs = Object.entries(reading.state.scrubs);
-	const scrubIdOf = (chain: ChainRecord): string => scrubs.find(([, s]) => s.chains.includes(chain))?.[0] ?? "";
-	const matches = scrubs.flatMap(([, s]) => s.chains).filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase());
+	const matches = Object.values(reading.state.scrubs)
+		.flatMap((s) => s.chains)
+		.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase());
 	const live = matches.filter((c) => c.phase !== "finished" && c.phase !== "aborted");
 	// With no unfinished chain, the retired ones that left something behind: their settings are restored by hand.
 	const found = live.length > 0 ? live : matches.filter(strandedChain);
@@ -1090,16 +1090,12 @@ function showSnapshot(rest: string[], config: ConfigLayer, d: ScrubDeps): number
 	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
 	for (const chain of found) {
 		if (!chain.snapshot) throw new Error(`the chain at ${chainName} has no snapshot yet — settings_snapshot runs first`);
-		const mask = wordMask(path, scrubIdOf(chain), chain);
-		// A snapshot from an older version has no settings, and none is printed.
-		const masked = (value: unknown): unknown =>
-			value && JSON.parse(JSON.stringify(value), (_key, v: unknown) => (typeof v === "string" ? mask(v, "[holds a listed word]") : v));
 		if (found.length > 1) d.log(`# retired ${chain.abortedAt}, old repo id ${chain.oldId}`);
 		const text = JSON.stringify(
 			{
 				takenAt: chain.snapshot.takenAt,
 				kinds: chain.snapshot.kinds,
-				settings: masked(chain.snapshot.settings),
+				settings: chain.snapshot.settings,
 				issueState: chain.snapshot.issueState,
 				orgSecretAccess: chain.snapshot.orgSecretAccess
 			},

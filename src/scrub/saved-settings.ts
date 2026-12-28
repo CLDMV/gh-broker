@@ -57,17 +57,15 @@ function leftOut(id: string, answer: Answer): boolean {
 /** A setting that doesn't count as read. */
 const notRead = (id: string, answer: Answer): boolean => "unread" in answer || leftOut(id, answer);
 
-/** How a saved name is written where it enters a text: itself, or `instead`. */
-export type Mask = (name: string, instead: string) => string;
-
 /**
  * What a list says of the saved settings: the names each holds (`[]`: there is none), why one gives none, and the number
  * of branches and tags, whose names no list shows. Throws when a saved value can't be read.
  */
-export function savedSettingNames(
-	saved: SavedSettings,
-	mask: Mask = (name) => name
-): { names: Record<string, string[]>; unsaid: Record<string, string>; refs?: number } {
+export function savedSettingNames(saved: SavedSettings): {
+	names: Record<string, string[]>;
+	unsaid: Record<string, string>;
+	refs?: number;
+} {
 	const names: Record<string, string[]> = {};
 	const unsaid: Record<string, string> = {};
 	let refs: number | undefined;
@@ -81,7 +79,7 @@ export function savedSettingNames(
 		} else {
 			const items = ENTRIES.get(id)?.items;
 			if (answer.value === null) names[id] = [];
-			else if (items) names[id] = items(answer.value).map((name, index) => mask(name, `${labelOf(id)} entry ${index + 1}`));
+			else if (items) names[id] = items(answer.value);
 			if (id === "people.invitations" && Array.isArray(answer.value))
 				names["people.invitations.email"] = answer.value
 					.filter((row: unknown) => isRecord(row) && row.login === null)
@@ -133,7 +131,7 @@ function oneSided(id: string, saved: Answer, now: Answer): string | undefined {
 function notCompared(id: string, saved: Answer | undefined, now: Answer | undefined): string | undefined {
 	if (!saved || !now || notRead(id, saved) || notRead(id, now)) return "";
 	// A preview picture gets a new address with every upload, so two can't be told apart.
-	if (id === "repo.social-preview" && [saved, now].some((answer) => "value" in answer && isRecord(answer.value))) return "look at it";
+	if (id === "repo.social-preview" && [saved, now].every((answer) => "value" in answer && isRecord(answer.value))) return "look at it";
 	return oneSided(id, saved, now);
 }
 

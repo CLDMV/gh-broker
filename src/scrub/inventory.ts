@@ -52,6 +52,8 @@ interface Base {
 	find?: (s: Sources) => Found;
 	/** The kind of saved setting it is about. */
 	kind?: string;
+	/** manual.md gives only the number, as a name may be any text of the repo. */
+	numbered?: true;
 	/** Has to be done, or noted down, before the code: an approval shows it under DO FIRST. */
 	before?: true;
 	/** Nothing says it is there: "if any" stands behind its name. */
@@ -70,7 +72,7 @@ export interface Line {
 	unsaid?: string;
 }
 
-type More = Pick<Base, "page" | "repo" | "find" | "kind" | "before" | "maybe">;
+type More = Pick<Base, "page" | "repo" | "find" | "kind" | "numbered" | "before" | "maybe">;
 const reasoned =
 	(result: "first" | "lost" | "hand" | "unknown" | "later") =>
 	(id: string, row: number, label: string, reason: string, more?: More): Entry => ({ id, row, label, result, reason, ...more });
@@ -312,7 +314,7 @@ export const INVENTORY: readonly Entry[] = [
 		{ page: "settings/environments", ...saved("environments.bypass") }),
 	look("rules.environment-pins", 70, "Pinned environments", { find: noEnvironments }),
 	look("rules.rulesets", 71, "Ruleset", { repo: "plan" }),
-	look("rules.branch-protection", 72, "Branch protection", { repo: "plan" }),
+	look("rules.branch-protection", 72, "Branch protection", { repo: "plan", numbered: true }),
 	hand("rules.org-rulesets", 73, "An organization ruleset that names this repo", ORG_RIGHT),
 	lost("rules.bypass-record", 74, "Record of who bypassed a rule", GITHUBS_OWN),
 	back("actions.permissions", 75, "Actions on or off, and allowed actions"),
@@ -612,10 +614,16 @@ export function savedWord(saved: string): string {
 	return `${INVENTORY.find((entry) => entry.kind === kind)?.label ?? kind} ${saved.slice(at + 1)}`;
 }
 
+/** A line whose entry is {@link More.numbered} with the number for its names. */
+const numbered = (line: Line): Line =>
+	line.entry.numbered && Array.isArray(line.found)
+		? { ...line, found: line.found.length, unsaid: "`scrub show-snapshot` lists them" }
+		: line;
+
 /** The lines for manual.md: what is left to do afterwards, and one line for what this version doesn't read. */
 export function handLines(sources: Sources): string[] {
 	const sections = sorted(sources);
-	const lines = [...sections.byHand, ...sections.later, ...sections.unknown].filter(told).flatMap((line) => lineText(line));
+	const lines = [...sections.byHand, ...sections.later, ...sections.unknown].filter(told).flatMap((line) => lineText(numbered(line)));
 	const unread = sections.first.filter(isLook).map((line) => line.entry.label);
 	if (unread.length > 0)
 		lines.push(`This version doesn't read these, so look at the old repo's settings before the delete: ${unread.join(", ")}.`);

@@ -154,7 +154,7 @@ import { archiveHolds } from "./store.ts";
 import { furtherSessionText } from "./session-text.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
 import { batchList, comesBack, handLines, listBlocks, type Sources } from "./inventory.ts";
-import { compareSettings, refNames, refsLine, savedSettingNames, type Mask } from "./saved-settings.ts";
+import { compareSettings, refNames, refsLine, savedSettingNames } from "./saved-settings.ts";
 import { actionsOnRefusal, unreadWhy, waived, waiveRefusal, waiveWords, type RepoPrivacy } from "./settle.ts";
 
 export { restartedRecreate } from "./settle.ts";
@@ -244,7 +244,7 @@ import {
 	type Paused
 } from "./search.ts";
 import { wordFaults } from "./words.ts";
-import { savedList, takeWords, wordMask, wordsInForce, type WordsFile } from "./words-store.ts";
+import { savedList, takeWords, wordsInForce, type WordsFile } from "./words-store.ts";
 
 /** The issues one `abort` call goes past before it stops. */
 const ABORT_SKIPS = 10;
@@ -561,12 +561,12 @@ function unaddressedHooks(snapshot: ChainSnapshot): Array<{ id: string; missing:
 /** What {@link Sources} takes from a snapshot: the names by kind and, of the settings, by id, why one gives none, and the
  * number of branches and tags. Nothing without a snapshot. A kind the snapshot lacks has no key, nor have the names taken
  * from it. Throws when a kind can't be read. */
-function savedSources(snapshot: ChainSnapshot | null, mask?: Mask): Pick<Sources, "saved" | "unsaid" | "refs"> {
+function savedSources(snapshot: ChainSnapshot | null): Pick<Sources, "saved" | "unsaid" | "refs"> {
 	if (!snapshot) return {};
 	const saved: Record<string, string[]> = {};
 	for (const [kind, value] of Object.entries(snapshot.kinds))
 		if (kind !== "actions" && value !== undefined) saved[kind] = restoreItemsOf(kind, value);
-	const { names, ...settings } = savedSettingNames(snapshot.settings ?? {}, mask);
+	const { names, ...settings } = savedSettingNames(snapshot.settings ?? {});
 	Object.assign(saved, names);
 	const { webhooks, environments } = snapshot.kinds;
 	if (webhooks !== undefined) {
@@ -617,10 +617,10 @@ const NPM_LINE = "the repo has npm provenance — check the npm Trusted Publishe
 
 /** The lines of the table for a snapshot's manual.md, without what `set` says there is none of. Never throws over a kind that can't be read: the lines then stand
  * without names. */
-function tableLines(snapshot: ChainSnapshot, set: DestructionSet | undefined, mask: Mask): string[] {
+function tableLines(snapshot: ChainSnapshot, set: DestructionSet | undefined): string[] {
 	let sources: Pick<Sources, "saved" | "unsaid" | "refs">;
 	try {
-		sources = savedSources(snapshot, mask);
+		sources = savedSources(snapshot);
 	} catch {
 		// A kind that can't be read: the lines stand without names.
 		sources = {};
@@ -5251,9 +5251,7 @@ export class ScrubService implements ScrubVerbs {
 
 	/** At a delete's reserve the repo is read anew: what manual.md left out at the open and is there now is added. */
 	private queueTable(scrubId: string, chain: ChainRecord, set: DestructionSet): void {
-		if (chain.snapshot)
-			for (const line of tableLines(chain.snapshot, set, wordMask(this.store.path, scrubId, chain)))
-				this.manualLine(scrubId, chain.oldName, line, true);
+		if (chain.snapshot) for (const line of tableLines(chain.snapshot, set)) this.manualLine(scrubId, chain.oldName, line, true);
 	}
 
 	/** A further session's text and facts, for its reserve and for the open that uses it. */
@@ -6436,16 +6434,16 @@ export class ScrubService implements ScrubVerbs {
 		const customRoles = this.customRolesLine(snapshot);
 		// Once each: a later snapshot would write them again.
 		if (customRoles) this.manualLine(scrubId, chain.oldName, customRoles, true);
-		for (const line of this.manualItemsLines(scrubId, snapshot, chain.npmProvenance === true, chain))
+		for (const line of this.manualItemsLines(snapshot, chain.npmProvenance === true, chain))
 			this.manualLine(scrubId, chain.oldName, line, true);
 		return snapshot;
 	}
 
 	/** The manual.md items the restore never performs (design §4c, Manual): written when
 	 * the snapshot is taken, so the human checklist exists from the start. */
-	private manualItemsLines(scrubId: string, snapshot: ChainSnapshot, npmProvenance: boolean, chain: ChainRecord): string[] {
+	private manualItemsLines(snapshot: ChainSnapshot, npmProvenance: boolean, chain: ChainRecord): string[] {
 		const hooks = isRecordArray(snapshot.kinds.webhooks) ? snapshot.kinds.webhooks.filter(hasSecret).length : 0;
-		const lines = tableLines(snapshot, chain?.destructionSet ?? undefined, wordMask(this.store.path, scrubId, chain));
+		const lines = tableLines(snapshot, chain?.destructionSet ?? undefined);
 		if (hooks > 0)
 			lines.push(`the snapshot holds ${hooks} webhook(s) — they are recreated inactive; turn each on by hand when its secret is back`);
 		if (npmProvenance) lines.push(NPM_LINE);
