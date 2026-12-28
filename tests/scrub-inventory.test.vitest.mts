@@ -359,7 +359,7 @@ describe("the saved settings' names", () => {
 	it("10: by kind, the webhooks and the parts that need a hand apart", () => {
 		expect(typeof savedNames).toBe("function");
 		expect(savedNames(null)).toBeUndefined();
-		const names = savedNames(taken(kinds({ webhooks: [hook(12, { secret: "********" }), hook(13, { url: "" })] })));
+		const names = savedNames(taken(kinds({ webhooks: [hook(12, { secret: "********" }), hook(13, { url: "" }), hook(14)] })));
 		expect(names).toMatchObject({
 			labels: ["bug"],
 			"webhooks.secret": ["12@hooks.example.com"],
