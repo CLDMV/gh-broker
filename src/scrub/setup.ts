@@ -29,6 +29,7 @@
  * unavailable with the reason instead of taking the daemon down.
  */
 
+import { tail } from "../core/verbs/scrub/token-refused.ts";
 import type { Config, SecretStore } from "../types.ts";
 import { base32Decode } from "../otp/totp.ts";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
@@ -272,8 +273,7 @@ export async function createScrub(
 				})()
 			]);
 			// A token that ran out is told apart from a wrong name: the reason below then says how to renew it.
-			const refused = deps.tokenEnds?.refused.get("scrub");
-			const renew = refused === undefined ? "" : ` ${refused}`;
+			const renew = tail(" ", deps.tokenEnds?.refused);
 			const unresolved = repos.filter((r) => r.id === undefined).map((r) => r.name);
 			if (unresolved.length > 0) {
 				state = `these protected/holding repos could not be resolved to repo ids: ${unresolved.join(", ")} — check the names and the scrub credential's access; ${TRIED_AGAIN}${renew}`;

@@ -164,18 +164,20 @@ function failed(err: unknown, what: string, token: ScrubToken = "packages"): Unk
 
 type OwnerType = "Organization" | "User";
 
-/** The token's account has to see every package of the owner: an active owner of the
- * organization (asked with the scrub credential), or the personal account itself. */
-export async function requireOwner(
-	octokit: Octokit,
+/** The account's membership of the organization, asked with the scrub credential. */
+export async function readMembership(owner: string, username: string, deps: Pick<PackagesReaderDeps, "scrubOctokit" | "timeoutMs">) {
+	const scrub = limitedClient(deps.scrubOctokit, deps.timeoutMs)();
+	return (await req(scrub, "GET /orgs/{org}/memberships/{username}", { org: owner, username })).data;
+}
+
+/** The account has to see every package of the owner: an active owner of the organization, or the personal account
+ * itself. */
+export async function requireOwnership(
+	login: string,
 	owner: string,
 	ownerType: OwnerType,
 	deps: Pick<PackagesReaderDeps, "scrubOctokit" | "timeoutMs">
 ): Promise<void> {
-	const login = await authenticatedLogin(octokit).catch((err: unknown) => {
-		throw failed(err, "reading the packages credential's login");
-	});
-	if (login === undefined) throw new Unknown("got no login for the packages credential");
 	if (ownerType === "User") {
 		if (login.toLowerCase() !== owner.toLowerCase())
 			throw new Unknown(`found that the packages credential belongs to another account than ${owner}`);
@@ -183,13 +185,27 @@ export async function requireOwner(
 	}
 	const notOwner = `found that the packages credential belongs to an account that isn't an active owner of ${owner}`;
 	try {
-		const scrub = limitedClient(deps.scrubOctokit, deps.timeoutMs)();
-		const res = await req(scrub, "GET /orgs/{org}/memberships/{username}", { org: owner, username: login });
-		if (res.data.role !== "admin" || res.data.state !== "active") throw new Unknown(notOwner);
+		const { role, state } = await readMembership(owner, login, deps);
+		if (role !== "admin" || state !== "active") throw new Unknown(notOwner);
 	} catch (err) {
 		if (errStatus(err) === 404) throw new Unknown(notOwner);
 		throw failed(err, `asking with the scrub credential who owns ${owner}`, "scrub");
 	}
+}
+
+/** {@link requireOwnership} for the account of the token, whose login is returned. */
+export async function requireOwner(
+	octokit: Octokit,
+	owner: string,
+	ownerType: OwnerType,
+	deps: Pick<PackagesReaderDeps, "scrubOctokit" | "timeoutMs">
+): Promise<string> {
+	const login = await authenticatedLogin(octokit).catch((err: unknown) => {
+		throw failed(err, "reading the packages credential's login");
+	});
+	if (login === undefined) throw new Unknown("got no login for the packages credential");
+	await requireOwnership(login, owner, ownerType, deps);
+	return login;
 }
 
 /** One entry, from a list or read by name, as scrub keeps it, with the id of the repo it is linked to (null: none).

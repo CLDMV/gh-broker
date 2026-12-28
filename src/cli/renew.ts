@@ -25,11 +25,19 @@ import type { OtpDeps } from "./otp-cli.ts";
 import { requireNoRunningCall, runningCallProblem } from "./scrub.ts";
 import { authenticatedLogin, repoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import { scrubStatePath } from "../scrub/paths.ts";
-import { packagesClient, packagesCredential, refuseFineGrained, requireOwner, Unknown } from "../scrub/packages.ts";
+import {
+	packagesClient,
+	packagesCredential,
+	readMembership,
+	refuseFineGrained,
+	requireOwner,
+	requireOwnership,
+	Unknown
+} from "../scrub/packages.ts";
 import { limitedClient, parseTimeout } from "../scrub/request-limit.ts";
 import { endStamp, renewCommand, TokenEnds, watchScrubClient, type ScrubToken } from "../scrub/token-end.ts";
 import { tokenRefused } from "../core/verbs/scrub/token-refused.ts";
-import { errStatus } from "../scrub/narrow.ts";
+import { answerStatus } from "../core/verbs/scrub/rest.ts";
 import { credName } from "../secrets.ts";
 
 export interface RenewDeps extends Pick<OtpDeps, "storeSeed" | "restart"> {
@@ -73,26 +81,50 @@ interface Owner {
 	clients: () => Octokit;
 }
 
-/** Asked before anything is changed: without scrub's token the new packages token couldn't be checked. */
-async function holdingOwner(holding: string, config: ConfigLayer, timeoutMs: number, d: RenewDeps): Promise<Owner> {
-	const clients = await d.scrubClients(config);
+/** Everything about the packages token that no new paste could put right is asked here, before the person is told to
+ * regenerate it, which ends the old one. */
+async function packagesOwner(stored: Stored, config: ConfigLayer, timeoutMs: number, d: RenewDeps): Promise<Owner> {
+	const notYet = (why: string, err?: unknown): Error => {
+		const next = tokenRefused(err, "scrub") === undefined ? "" : ` Then run "${renewCommand("packages")}" again.`;
+		return new Error(`${why}. Nothing was changed; don't regenerate the packages token yet.${next}`, { cause: err });
+	};
+	const clients = await d.scrubClients(config).catch((err: unknown) => {
+		throw notYet((err as Error).message, err);
+	});
 	const scrub = limitedClient(clients, timeoutMs)();
-	let found: Awaited<ReturnType<typeof repoIdentity>>;
-	try {
-		found = await repoIdentity(scrub, holding);
-	} catch (err) {
-		throw new Error(`the holding repo couldn't be read (${tokenRefused(err, "scrub") ?? failure(err)}). Nothing was changed.`, {
-			cause: err
+	const { holding } = stored;
+	const asked = async <T>(what: string, ask: () => Promise<T>): Promise<T> => {
+		try {
+			return await ask();
+		} catch (err) {
+			throw notYet(`${what} (${tokenRefused(err, "scrub") ?? failure(err)})`, err);
+		}
+	};
+	const found = await asked("the holding repo couldn't be read", () => repoIdentity(scrub, holding));
+	if (!found) throw notYet(`the scrub token can't see the holding repo ${holding}`);
+	const { ownerType } = found;
+	if (!ownerType) throw notYet(`GitHub didn't say who owns ${holding}`);
+	const owner = holding.slice(0, holding.indexOf("/"));
+	const deps = { scrubOctokit: clients, timeoutMs };
+	const [name, other] = new Map(stored.usernames.map((u) => [u.toLowerCase(), u])).values();
+	if (other !== undefined) throw notYet(`config.ghcr names two logins, ${name} and ${other}, for the one packages credential`);
+	if (name !== undefined) {
+		await requireOwnership(name, owner, ownerType, deps).catch((err: unknown) => {
+			throw notYet(`config.ghcr names ${name} for the packages credential, and the check ${(err as Error).message}`, err);
+		});
+	} else if (ownerType === "Organization") {
+		// Its account isn't known yet, so this only shows that the question can be asked.
+		await asked(`the scrub token can't ask who owns ${owner}`, async () => {
+			await readMembership(owner, String(await authenticatedLogin(scrub)), deps);
 		});
 	}
-	if (!found?.ownerType) throw new Error(`GitHub didn't say who owns ${holding}. Nothing was changed.`);
-	return { owner: holding.slice(0, holding.indexOf("/")), ownerType: found.ownerType, clients };
+	return { owner, ownerType, clients };
 }
 
 /** Only a status is ever told of a failure: a request's error may quote what was sent. Without a response there was
  * no answer. */
 function failure(err: unknown): string {
-	const status = err instanceof Error && "response" in err && err.response !== undefined ? errStatus(err) : undefined;
+	const status = answerStatus(err);
 	return status === undefined ? "GitHub didn't answer" : `GitHub answered ${status}`;
 }
 
@@ -143,7 +175,10 @@ async function tryToken(
 							),
 						timeoutMs
 					)();
-		const login = await authenticatedLogin(octokit);
+		const login =
+			owner === undefined
+				? await authenticatedLogin(octokit)
+				: await requireOwner(octokit, owner.owner, owner.ownerType, { scrubOctokit: owner.clients, timeoutMs });
 		if (login === undefined) return { why: "GitHub named no account for it" };
 		if (owner === undefined) {
 			if ((await repoIdentity(octokit, stored.holding)) === undefined) return { why: `it can't see the holding repo ${stored.holding}` };
@@ -151,7 +186,6 @@ async function tryToken(
 		}
 		const other = stored.usernames.find((name) => name.toLowerCase() !== login.toLowerCase());
 		if (other !== undefined) return { why: `it belongs to ${login}, and config.ghcr names ${other} for this credential` };
-		await requireOwner(octokit, owner.owner, owner.ownerType, { scrubOctokit: owner.clients, timeoutMs });
 		return { login, ends, seen: `It has a packages scope and is an owner of ${owner.owner}.` };
 	} catch (err) {
 		if (err instanceof Unknown) return { why: `the check ${err.message}` };
@@ -167,7 +201,7 @@ export async function renew(rest: string[], config: ConfigLayer, d: RenewDeps): 
 	const timeoutMs = parseTimeout("GH_BROKER_SCRUB_TIMEOUT_MS", process.env.GH_BROKER_SCRUB_TIMEOUT_MS);
 	const path = scrubStatePath(config);
 	requireNoRunningCall(path);
-	const owner = token === "packages" ? await holdingOwner(stored.holding, config, timeoutMs, d) : undefined;
+	const owner = token === "packages" ? await packagesOwner(stored, config, timeoutMs, d) : undefined;
 
 	d.log(`This puts a new ${token} token in place of the stored one ("${stored.name}"). Before you go on:`);
 	d.log("  - GitHub ends the old token the moment the new one is made. The broker can't use it until the new one is pasted here.");
@@ -188,6 +222,7 @@ export async function renew(rest: string[], config: ConfigLayer, d: RenewDeps): 
 		} catch (err) {
 			throw new Error(`stopped (${(err as Error).message}). Nothing was stored. ${dead}`, { cause: err });
 		}
+		if (value !== "") d.log("Checking it with GitHub.");
 		const tried = value === "" ? { why: "nothing was pasted" } : await tryToken(token, value, stored, owner, timeoutMs, d);
 		if ("login" in tried) accepted = { value, ...tried };
 		else if (attempt === TRIES) throw new Error(`that value didn't work: ${tried.why}. Nothing was stored. ${dead}`);
@@ -199,14 +234,17 @@ export async function renew(rest: string[], config: ConfigLayer, d: RenewDeps): 
 	const end = accepted.ends.report(Number.MAX_SAFE_INTEGER)[0];
 	d.log(end ? `It ends ${endStamp(Date.parse(end.ends))}.` : "GitHub gave no end date the broker can read.");
 	d.log("Write permissions weren't tested.");
-	let answer: string;
-	try {
-		answer = await d.promptHidden("Press Enter to store it, or Ctrl+C to stop with nothing stored. ");
-	} catch (err) {
-		throw new Error(`stopped (${(err as Error).message}). Nothing was stored. ${dead}`, { cause: err });
+	// A word, not Enter: a newline left over from the paste must not answer before this was read.
+	let answer = "";
+	while (answer === "") {
+		try {
+			answer = await d.promptHidden("Type yes to store it, or anything else to stop with nothing stored. ");
+		} catch (err) {
+			throw new Error(`stopped (${(err as Error).message}). Nothing was stored. ${dead}`, { cause: err });
+		}
 	}
 	// What was typed may be a token, so it isn't repeated.
-	if (answer !== "") throw new Error(`stopped: only Enter stores it. Nothing was stored. ${dead}`);
+	if (answer !== "yes") throw new Error(`stopped: only "yes" stores it. Nothing was stored. ${dead}`);
 
 	try {
 		d.storeSeed(config, stored.name, accepted.value);

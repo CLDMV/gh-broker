@@ -44,12 +44,12 @@ export const endStamp = (at: number): string => `${new Date(at).toISOString().sl
 /** What the answers so far have said. Kept in memory: the broker's first reads after a start say it again. */
 export class TokenEnds {
 	private readonly seen = new Map<ScrubToken, number>();
-	/** What was said of a token's last refusal, until an answer that isn't one. */
-	readonly refused = new Map<ScrubToken, string>();
+	/** What was said of the last refusal of scrub's own token, until it answers again. */
+	refused: string | undefined;
 
 	/** One answer's headers. A refusal names no end, so only an answer that isn't one takes a date back. */
 	note(token: ScrubToken, headers: unknown, answered: boolean): void {
-		if (answered) this.refused.delete(token);
+		if (answered && token === "scrub") this.refused = undefined;
 		const end = tokenEnd(headers);
 		if (end !== undefined) this.seen.set(token, end);
 		else if (answered) this.seen.delete(token);
@@ -87,7 +87,7 @@ export function watchScrubClient(octokit: Octokit, ends?: TokenEnds): Octokit {
 			ends?.note("scrub", headersOf(err), false);
 			const refused = tokenRefused(err, "scrub");
 			if (refused !== undefined && err instanceof Error) {
-				ends?.refused.set("scrub", refused);
+				if (ends) ends.refused = refused;
 				err.message += ` - ${refused}`;
 			}
 			throw err;
