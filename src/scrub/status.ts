@@ -26,7 +26,8 @@ import type { BatchGrantItem, ChainRecord, HaltRecord, ScrubState } from "./type
 
 /** A chain's report of what its search says, where it has a list. */
 const searchShown = (chain: ChainRecord): { search?: ReturnType<typeof standing> } => {
-	const search = standing(chain);
+	// Before the repo is recreated, nothing is back.
+	const search = chain.newId === null ? undefined : standing(chain);
 	return search ? { search } : {};
 };
 

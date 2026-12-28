@@ -226,7 +226,10 @@ import {
 import {
 	backLines,
 	entryAfter,
+	isRebuilt,
+	issueName,
 	landedNodeOf,
+	resultFor,
 	moreToRead,
 	searchReport,
 	searchTargets,
@@ -10522,14 +10525,12 @@ export class ScrubService implements ScrubVerbs {
 		if (chain.placeholders.length > 0)
 			throw new ScrubRefusal(`${chain.placeholders.length} placeholder(s) remain — delete them first`, { scrub: context });
 		// With a word list, every issue that is back has been searched where it is now (#536). A hit doesn't block.
-		if (chain.words && !wordsInForce(chain))
-			throw new ScrubRefusal("the word list of this repo isn't approved yet, so nothing says what the issues that are back hold", {
-				scrub: context
-			});
 		const search = standing(chain);
+		// The findings may be from an earlier call, and the repo may have gone out of sight since.
+		if (search) await this.requireNewIdentity(scope, action, context);
 		if (search && search.notSearched.length > 0)
 			throw new ScrubRefusal(
-				`issue ${issueList(search.notSearched)} has not been searched since it came back — call issue_search until all are searched, then finish`,
+				`Not searched since they came back: ${search.notSearched.map((n) => issueName(chain, n)).join(", ")}. Call issue_search until all are searched, then finish`,
 				{ scrub: context }
 			);
 		this.requireReadableSnapshot(chain, context);
@@ -10575,7 +10576,7 @@ export class ScrubService implements ScrubVerbs {
 					chain.oldName,
 					`${notices} pull request number(s) hold a notice issue: the texts were not brought back, and the broker keeps no copy of them`
 				);
-			for (const back of search ? backLines(search) : []) this.manualLine(scope.scrub.scrubId, chain.oldName, back);
+			for (const back of search ? backLines(chain, search) : []) this.manualLine(scope.scrub.scrubId, chain.oldName, back);
 			this.writeChain(state, scope2.scrub.scrubId, done);
 		});
 		return {
@@ -10632,7 +10633,12 @@ export class ScrubService implements ScrubVerbs {
 		if (!file) throw refused("the saved word list of this repo is gone or damaged: send it again");
 		if (file.words.length === 0) return { result: { text: "the word list is empty: there is nothing to search for" }, audit: context };
 
-		if (await this.findLanded(scope, chain)) chain = current();
+		// GitHub answers "not found" for everything in a repo the token can't see, which would be saved as findings.
+		if (chain.newId !== null) await this.requireNewIdentity({ ...scope, chain }, action, context);
+
+		const started = this.now();
+		const unfound = await this.findLanded(scope, chain, ref.id, started + SEARCH_CALL_MS);
+		chain = current();
 
 		// The repo's own issues count while it is there, so that one that is new shows up as not searched.
 		const list = async (): Promise<Listed[]> => {
@@ -10649,9 +10655,8 @@ export class ScrubService implements ScrubVerbs {
 		const words = { id: ref.id, words: file.words };
 		const repoOf = (where: SearchIn): number | null =>
 			where === "holding" ? this.holdingIdFor(action) : where === "new" ? chain.newId : chain.oldId;
-		const started = this.now();
 		let paused: Paused | undefined;
-		for (let at = 0; at < queue.length && !paused && this.now() - started < SEARCH_CALL_MS; at += SEARCH_BATCH) {
+		for (let at = 0; at < queue.length && !paused && (at === 0 || this.now() - started < SEARCH_CALL_MS); at += SEARCH_BATCH) {
 			const batch = queue.slice(at, at + SEARCH_BATCH);
 			const { issues, rate } = await this.gh.issueHistories(batch.map((target) => target.node));
 			const now = this.effectiveNow(this.mustRead());
@@ -10676,37 +10681,84 @@ export class ScrubService implements ScrubVerbs {
 		if (!last) throw refused(`the chain this call started on at ${chain.oldName} is no longer open`);
 		// "All searched" is said only over a list read after the reads; otherwise the next call lists anyway.
 		if (queue.length > 0 && !moreToRead(last, searchTargets(last, listed))) listed = await list();
-		return { result: searchReport(last, searchTargets(last, listed), paused), audit: context };
+		const why = [unfound, paused?.why].filter(Boolean).join(" ");
+		const stop: Paused | undefined = why ? { ...paused, why } : undefined;
+		return { result: searchReport(last, searchTargets(last, listed), stop), audit: context };
 	}
 
 	/**
-	 * A moved issue whose new node isn't on record is looked up by its number, and saved when it is in the repo it went to
-	 * and, for a moved one, was created in the record's second (#536). Says whether anything was saved. One that isn't
-	 * found stays unsearched, and the answer says that it can't be looked up.
+	 * The issue a move back or a rebuild left at `number`, as GitHub shows it now. The number and the repo are the proof:
+	 * `landedNumber` is written only once the issue has landed there, and GitHub gives a number out once. A moved issue's
+	 * creation second is a further check; a rebuilt one is new and has a time of its own. `gone` is GitHub's clear answer
+	 * that the issue isn't there, `failed` a read that says nothing about it (#536).
 	 */
-	private async findLanded(scope: StartScope, chain: ChainRecord): Promise<boolean> {
-		let saved = false;
-		for (const [key, record] of Object.entries(chain.movedOut)) {
+	private async lookUpLanded(
+		chain: ChainRecord,
+		record: ChainRecord["movedOut"][string],
+		number: number
+	): Promise<{ node: string } | { gone: string } | { failed: string }> {
+		const second = isRebuilt(record) ? undefined : recordSecond(record);
+		const read = await readNow(async () => {
+			const at = await this.gh.issueNode(chain.oldName, number);
+			if (at.repoId !== chain.newId) return { gone: "the issue isn't in the repo it should be in" };
+			return second === undefined || secondOf(at.createdAt, "the creation time") === second
+				? { node: at.nodeId }
+				: { gone: "the issue at that number was created at another time" };
+		});
+		if (!("unread" in read)) return read.read;
+		return read.unread.why === "missing" ? { gone: "GitHub shows no issue there" } : { failed: read.unread.why };
+	}
+
+	/**
+	 * Every moved issue whose new node isn't on record is looked up by its number (#536). A node found is saved; where
+	 * GitHub clearly has no such issue, that is saved as unreadable, and the next call looks again. Returns why any are
+	 * left.
+	 */
+	private async findLanded(scope: StartScope, chain: ChainRecord, list: string, until: number): Promise<string | undefined> {
+		const lost = Object.entries(chain.movedOut).flatMap(([key, record]) => {
 			const number = record.landedNumber;
-			if (number === undefined || key.startsWith("pending:") || record.resolution === "in-holding" || landedNodeOf(chain, record)) continue;
-			const rebuilt = record.resolution === "rebuilt" || record.resolution === "rebuilt-pending";
-			const repoId = record.resolution === "returned" ? chain.oldId : chain.newId;
-			// A rebuilt issue is a new one, with a time of its own.
-			const createdAt = rebuilt ? undefined : record.createdAt;
-			const read = await readNow(async () => {
-				const at = await this.gh.issueNode(chain.oldName, number);
-				const second = (time: string): number => secondOf(time, "the creation time");
-				return at.repoId === repoId && (createdAt === undefined || second(at.createdAt) === second(createdAt)) ? at.nodeId : undefined;
+			if (number === undefined || key.startsWith("pending:") || record.resolution === "in-holding" || landedNodeOf(chain, record))
+				return [];
+			const known = resultFor(chain, { number: record.originalNumber, in: "new" }).unreadable;
+			return [{ key, record, number, known }];
+		});
+		// Those nothing is known of yet go first, so that the others can't use up the time.
+		lost.sort((a, b) => Number(Boolean(a.known)) - Number(Boolean(b.known)));
+		let stopped = false;
+		const failed: Array<{ original: number; why: string }> = [];
+		for (const { key, record, number, known } of lost) {
+			if (this.now() >= until) {
+				stopped = !known;
+				break;
+			}
+			const look = await this.lookUpLanded(chain, record, number);
+			if ("failed" in look) {
+				if (!known) failed.push({ original: record.originalNumber, why: look.failed });
+				// Every further read would meet the same limit.
+				if (look.failed === "limit") break;
+				continue;
+			}
+			const original = String(record.originalNumber);
+			const at = new Date(this.effectiveNow(this.mustRead())).toISOString();
+			await this.patchStartedChain(scope, (held) => {
+				if ("gone" in look) {
+					const unreadable = { list, at, in: "new" as const, why: look.gone };
+					return { ...held, search: { ...held.search, [original]: { ...held.search?.[original], unreadable } } };
+				}
+				return isRebuilt(record)
+					? { ...held, rebuilt: { ...held.rebuilt, [original]: look.node } }
+					: { ...held, movedOut: { ...held.movedOut, [key]: { ...record, landedNode: look.node } } };
 			});
-			if ("unread" in read || read.read === undefined) continue;
-			const node = read.read;
-			saved = await this.patchStartedChain(scope, (held) =>
-				rebuilt
-					? { ...held, rebuilt: { ...held.rebuilt, [String(record.originalNumber)]: node } }
-					: { ...held, movedOut: { ...held.movedOut, [key]: { ...record, landedNode: node } } }
-			);
 		}
-		return saved;
+		const why: string[] = [];
+		if (failed.length > 0) {
+			const names = failed.map((issue) => issueName(chain, issue.original)).join(", ");
+			const whys = [...new Set(failed.map((issue) => issue.why))];
+			const later = whys.includes("limit") ? " later" : "";
+			why.push(`Looking up ${names} failed (${whys.join(", ")}). Call issue_search again${later}.`);
+		}
+		if (stopped) why.push("The lookup stopped after a minute. Call issue_search again.");
+		return why.length > 0 ? why.join(" ") : undefined;
 	}
 
 	/** The snapshot's labels that the recreated repo lacks, created one paced call at a time. */
@@ -11982,12 +12034,16 @@ export class ScrubService implements ScrubVerbs {
 	 * The original → landed mapping for the post-walk actions: the landed number comes
 	 * from the moved-out record, the landed node from the map's key or the rebuilt map.
 	 */
-	private landedFor(chain: ChainRecord, original: number): { landedNumber: number; landedNode: string } | undefined {
+	private landedFor(
+		chain: ChainRecord,
+		original: number
+	): { landedNumber: number; landedNode: string | undefined; record: ChainRecord["movedOut"][string] } | undefined {
 		const entry = Object.entries(chain.movedOut).find(([, m]) => m.originalNumber === original);
 		if (!entry || entry[1].landedNumber === undefined) return undefined;
-		// The key is the id the issue had before; it stands in where the new one isn't on record.
-		const landedNode = landedNodeOf(chain, entry[1]) ?? entry[0];
-		return { landedNumber: entry[1].landedNumber, landedNode };
+		// The key is the id the issue had before; it stands in where a moved one's new id isn't on record. A rebuilt
+		// issue's key names the original, which is another issue.
+		const landedNode = landedNodeOf(chain, entry[1]) ?? (isRebuilt(entry[1]) ? undefined : entry[0]);
+		return { landedNumber: entry[1].landedNumber, landedNode, record: entry[1] };
 	}
 
 	/**
@@ -12109,7 +12165,18 @@ export class ScrubService implements ScrubVerbs {
 			if (field === "pin" && !state?.pinned)
 				return { result: { relinked: original, field, landed: landed.landedNumber, applied: false }, audit: context };
 			if (lock) write = () => this.gh.lockIssue(scope.chain.oldName, landed.landedNumber, lock.reason);
-			else write = () => this.gh.pinIssue(landed.landedNode);
+			else {
+				const look =
+					landed.landedNode === undefined
+						? await this.lookUpLanded(scope.chain, landed.record, landed.landedNumber)
+						: { node: landed.landedNode };
+				if (!("node" in look))
+					throw new ScrubRefusal(
+						`GitHub's id of issue ${issueName(scope.chain, original)} isn't on record, and the look for it found none (${"gone" in look ? look.gone : `the read failed: ${look.failed}`}) — nothing was pinned`,
+						{ scrub: context }
+					);
+				write = () => this.gh.pinIssue(look.node);
+			}
 		} else {
 			throw new ScrubRefusal(`relink field "${field}" is not one of sub_issue, issue_type, labels, milestone, state, lock, pin`, {
 				scrub: context
