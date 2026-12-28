@@ -184,9 +184,9 @@ export function takeWords(
 }
 
 /**
- * Saves a search's report for a chain's list and says what the chain holds now. A second report of the same state, where
- * a wiki that wasn't read matches any, doesn't take the place of one that names more, so a search that missed something can't hide what an earlier one
- * found. Call it inside the store's section.
+ * Saves a search's report for a chain's list and says what the chain holds now. A second report of the same state,
+ * where a wiki that wasn't read matches any, doesn't take the place of one that names more, so a search that missed
+ * something can't hide what an earlier one found. Call it inside the store's section.
  */
 export function keepReport(
 	store: ScrubStore,

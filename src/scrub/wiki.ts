@@ -25,6 +25,11 @@ export type WikiAccess = { token: () => string; limit?: number; bytes?: number }
 
 const ADVERTISEMENT = "application/x-git-upload-pack-advertisement";
 
+/** The daemon's access to wikis: the scrub credential, and none without a `scrub` block. */
+export function wikiAccess({ scrub }: { scrub?: { credential: string } }, secrets: { resolve: (ref: string) => string }) {
+	return scrub && { token: () => secrets.resolve(scrub.credential) };
+}
+
 /** The body, or undefined when it is larger than `most` bytes. */
 async function bodyUpTo(body: NonNullable<Response["body"]>, most: number): Promise<Buffer | undefined> {
 	const chunks: Uint8Array[] = [];

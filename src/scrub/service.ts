@@ -10630,7 +10630,7 @@ export class ScrubService implements ScrubVerbs {
 		const listed = await readNow((signal) => givenUp.run(signal, () => this.gh.allRefs(chain.oldName)), 10_000);
 		if ("unread" in listed)
 			throw refused(
-				`GitHub's list of refs couldn't be read (${whyText(listed.unread)}), so nobody can say that nothing changed. Nothing was saved.`
+				`GitHub's list of refs couldn't be read (${whyText({ ...listed.unread, text: printable({ id: ref.id, words: file.words }, listed.text) })}), so nobody can say that nothing changed. Nothing was saved.`
 			);
 		if (refsDigest(listed.read) !== report.refs)
 			throw refused(
@@ -10659,7 +10659,7 @@ export class ScrubService implements ScrubVerbs {
 		});
 		if (held.places > places)
 			return {
-				result: `This report wasn't saved: an earlier one of the same state counts. Places it named: ${held.places}.`,
+				result: `This report wasn't saved: an earlier one that names more places counts. Places it named: ${held.places}.`,
 				audit: context
 			};
 		const inWiki = searchedWiki ? `, in the wiki: ${searchedWiki.places}` : "";

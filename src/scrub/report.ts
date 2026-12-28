@@ -105,7 +105,7 @@ export type WikiVerdict = "same" | "unsure" | "unread" | null;
 
 /**
  * What is saved for the wiki: the command's word held against the broker's own read, or undefined when they don't agree.
- * `digest` is the wiki as the broker saw it, left out where the report or the broker didn't read it.
+ * `digest` is the wiki as the broker saw it, where the broker couldn't read it, the report's.
  */
 export async function wikiVerdict(
 	said: SearchReport["wiki"],
@@ -113,7 +113,8 @@ export async function wikiVerdict(
 	repo: { private: boolean; hasWiki: boolean }
 ): Promise<{ verdict: WikiVerdict; digest?: string } | undefined> {
 	const found = await read();
-	if (said === "unread" || found === "unread") return { verdict: "unread" };
+	if (said === "unread") return { verdict: "unread" };
+	if (found === "unread") return { verdict: "unread", ...(typeof said === "object" && said ? { digest: said.refs } : {}) };
 	if (found === "absent")
 		return said && said !== "unsure" ? undefined : { verdict: goneWiki(repo.private, repo.hasWiki), digest: "absent" };
 	if (said === "unsure") return { verdict: "unread" };

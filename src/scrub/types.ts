@@ -302,7 +302,7 @@ export interface WordsRef {
 }
 
 /** The saved report of a search (#536): the id of its file, the places it names, `state`, the digest of the list and the
- * repo's refs; `wiki`: the wiki's, or "absent", left out when unread; `earlier`, `later`: a second report's places. */
+ * repo's refs; `wiki`: the wiki's, or "absent", left out when not known; `earlier`, `later`: a second report's places. */
 export type ReportRef = { id: string; at: string; places: number; state: string; wiki?: string; earlier?: number; later?: number };
 
 /** A chain's word list. The words are in a file of their own; the state never holds one. `approved` is the time of the

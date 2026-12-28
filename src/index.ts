@@ -30,6 +30,7 @@ import { createScrub } from "./scrub/setup.ts";
 import { packagesCredential, packagesReader } from "./scrub/packages.ts";
 import { testHooksEnabled } from "./scrub/crash.ts";
 import { scrubGithub, parseTimeout } from "./scrub/github.ts";
+import { wikiAccess } from "./scrub/wiki.ts";
 import { DEFAULT_MERGE_PACING_MS, MergePacer } from "./merge-pacer.ts";
 
 function argConfig(): string {
@@ -154,7 +155,7 @@ async function main(): Promise<void> {
 					// not wedge the store mutex other sessions' ops queue behind.
 					github: scrubGithub(() => scrubOctokit(scrubBlock), scrubBlock.holdingRepo, {
 						timeoutMs: requestTimeout,
-						wiki: { token: () => secrets.resolve(scrubBlock.credential) },
+						wiki: wikiAccess(config, secrets),
 						// Packages are read with the owner's image upload token, or with scrub's own where one is configured.
 						packages: packagesReader({
 							credential: (owner) => {
