@@ -316,8 +316,6 @@ const oneOf = (list: number[]): number | number[] => (list.length === 1 && list[
 
 /** An approval whose "used" mark could not be saved: no code was checked, and the caller voids the reservation from outside the section. */
 class ApprovalNotSaved extends ScrubRefusal {}
-/** The search right before a move didn't let it through. Its text says all there is to say. */
-class NotClear extends ScrubRefusal {}
 /** What the save before a request makes of the chain, and what refuses the move after it is saved. */
 type Judge = (state: ScrubState, chain: ChainRecord) => { chain: ChainRecord; refusal?: ScrubRefusal };
 
@@ -5927,6 +5925,8 @@ export class ScrubService implements ScrubVerbs {
 			held: () => (stop ? `${stop.error.message}.${stop.way}` : kept),
 			prepare: async () => {
 				const known = first ? marked : undefined;
+				// A request for this move is out, so no caller takes the entry back.
+				const out = move.at !== undefined || !first;
 				if (move.to === "holding" && !known) await this.requireOurMarker(context);
 				const current = () => this.resolveSentScope(this.mustRead(), action, scope, "nothing more was done").chain;
 				// The lock is read before the wait, and every slot is taken before anything is saved.
@@ -5937,20 +5937,15 @@ export class ScrubService implements ScrubVerbs {
 				// Read after the wait: a chain halted meanwhile gets no request.
 				const chain = current();
 				// The entry, and with it what is owed for a lock, is saved before anything about the issue changes.
-				let saved: { previous: string | undefined };
+				let saved: { previous: string | undefined } | undefined;
 				try {
 					const judge = intoRecreated(chain, move.to)
 						? await this.searchBeforeMove(caller, scope, action, context, move, chain, locked !== undefined)
 						: undefined;
 					const issue = { number: move.record.originalNumber, lock: locked?.lock };
 					saved = await this.markTransfer(scope, action, move.nodeId, iso(this.now()), issue, judge);
-				} catch (err) {
-					if (err instanceof NotClear) kept = err.message;
-					throw err;
-				}
-				if (first) previous = saved.previous;
-				first = false;
-				try {
+					if (first) previous = saved.previous;
+					first = false;
 					if (locked) await this.gh.unlockIssue(locked.repo, locked.number);
 					if (move.to === "holding") {
 						stop = await madePublic(chain, () => this.gh.identity(chain.oldName), "original", move.to, action);
@@ -5973,9 +5968,14 @@ export class ScrubService implements ScrubVerbs {
 						if (stop) throw stop.error;
 						destination = dest.fullName;
 					}
+					// The chain may have ended or been replaced during the look.
+					current();
 				} catch (err) {
+					if (err instanceof ScrubRefusal) kept = err.message;
+					if (!saved) throw err;
 					// Nothing was sent: the entry is what it was, and what is owed for a lock stays.
-					throw withUnsaved(err, await this.unmarkTransfer(scope, move.nodeId, saved.previous));
+					const unsaved = await this.unmarkTransfer(scope, move.nodeId, saved.previous);
+					throw out || saved.previous !== undefined ? withUnsaved(err, unsaved) : err;
 				}
 			},
 			send: () => (move.to === "holding" ? this.gh.transferIssueToHolding(move.nodeId) : this.gh.transferNode(move.nodeId, destination))
@@ -6008,8 +6008,12 @@ export class ScrubService implements ScrubVerbs {
 		const read = issues.get(move.nodeId) ?? { is: "try again", why: "GitHub's answer didn't name the issue", smallest: false };
 		return (state, held) => {
 			this.resolveStartedScope(state, caller, action, scope, "Nothing was sent to GitHub by this call.");
-			const refusal = (answer: Exclude<Clearance, { is: "clear" }>): NotClear =>
-				new NotClear(keptBack(number, answer, open), { scrub: context });
+			const refusal = (answer: Exclude<Clearance, { is: "clear" }>): ScrubRefusal => {
+				const why = keptBack(answer, open);
+				// Only a later call's refusal stands alone: the others are inside a text that names the move.
+				const alone = `The move of issue #${number} got no answer and isn't repeated: ${why}`;
+				return new ScrubRefusal(move.at === undefined ? why : alone, { scrub: context });
+			};
 			if (held.words?.id !== ref.id)
 				return { chain: held, refusal: refusal({ is: "again", why: "the word list was changed while it was read" }) };
 			const key = String(number);
@@ -6780,14 +6784,14 @@ export class ScrubService implements ScrubVerbs {
 		nodeId: string,
 		at: string,
 		issue: { number: number; lock: IssueLock | undefined },
-		judge: Judge = (___state, chain) => ({ chain })
+		judge?: Judge
 	): Promise<{ previous: string | undefined }> {
 		let previous: string | undefined;
 		let refusal: ScrubRefusal | undefined;
 		const done = await this.store.run(() => {
 			const state = this.mustRead();
 			return this.changeStartedChain(state, start, (c) => {
-				const judged = judge(state, c);
+				const judged: ReturnType<Judge> = judge?.(state, c) ?? { chain: c };
 				refusal = judged.refusal;
 				if (refusal) return judged.chain;
 				const marked = withTransfer(owing(judged.chain, issue.number, issue.lock), nodeId, at);
@@ -6827,8 +6831,6 @@ export class ScrubService implements ScrubVerbs {
 		const replaced = read.ok && live !== undefined && !this.startedChain(read.state, start);
 		const why = replaced ? "the chain this call started on was replaced while it ran" : errMessage(error);
 		const words = await undo(live !== undefined && isHalted(live), replaced);
-		if (error instanceof NotClear && !replaced)
-			return new ScrubRefusal(`${error.message} ${words.charAt(0).toUpperCase()}${words.slice(1)}.`, { scrub: context });
 		return new ScrubRefusal(`${what} was not sent: ${why} — ${words}`, { scrub: context });
 	}
 

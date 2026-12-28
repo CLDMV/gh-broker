@@ -159,7 +159,7 @@ class Reader {
 		const node = recordOf(value);
 		// A node of another kind comes back without the fields.
 		if (!node || typeof node.id !== "string") {
-			this.issues.set(id, { is: "unreadable", why: "GitHub shows no issue there" });
+			this.issues.set(id, { is: "missing" });
 			return;
 		}
 		try {

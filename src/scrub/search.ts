@@ -96,6 +96,10 @@ function waitFor(was: SearchEntry, target: Target, counts: SearchCounts): number
 	return (before ? counts.renames < before.renames : target.in === "holding") ? AGAIN_AFTER_MS : 0;
 }
 
+/** When counts first seen as `lower` are due to be read again. */
+const dueAt = (was: SearchEntry, target: Target, lower: { counts: SearchCounts; at: string }): number =>
+	Date.parse(lower.at) + waitFor(was, target, lower.counts);
+
 /** The saved entry after one read. Only a whole read replaces a result: an unreadable one stands beside it. */
 export function entryAfter(
 	was: SearchEntry,
@@ -130,7 +134,8 @@ export function entryAfter(
 export type Clearance =
 	| { is: "clear" }
 	| { is: "hit"; words: number; in: string[] }
-	| { is: "unreadable"; why: string }
+	/** `whole`: the read was complete, and something in the issue can't be read. */
+	| { is: "unreadable"; why: string; whole: boolean }
 	| { is: "again"; why: string; after?: string };
 
 /** The entry to save after the read right before a move, and what that read says. Only a whole read of this one clears. */
@@ -140,44 +145,35 @@ export function clearance(was: SearchEntry, target: Target & { node: string }, r
 		const { result, unreadable, lower } = entry;
 		if (result && result !== was.result)
 			return result.words.length > 0 ? { is: "hit", words: result.words.length, in: result.kinds } : { is: "clear" };
-		if (unreadable && unreadable !== was.unreadable) return { is: "unreadable", why: unreadable.why };
+		if (unreadable && unreadable !== was.unreadable) return { is: "unreadable", why: unreadable.why, whole: read.is === "unreadable" };
 		if (read.is === "try again") return { is: "again", why: `GitHub couldn't be read (${read.why})` };
-		const after = lower && new Date(Date.parse(lower.at) + waitFor(was, target, lower.counts)).toISOString();
+		const after = lower && new Date(dueAt(was, target, lower)).toISOString();
 		return { is: "again", why: "its history has to be read twice, at least a minute apart", after };
 	})();
 	return { entry, answer };
 }
 
-const PLACE_NAMES = new Map([
-	["title", "its title"],
-	["text", "its text"],
-	["earlier text", "an earlier version of its text"],
-	["comment", "a comment"],
-	["earlier comment", "an earlier version of a comment"],
-	["earlier title", "an earlier title"]
-]);
-
-/** What a move back that isn't let through says. `open`: an earlier request of it got no answer. Never a word. */
-export function keptBack(number: number, answer: Exclude<Clearance, { is: "clear" }>, open: boolean): string {
-	const head = open ? `The move of issue #${number} got no answer and isn't repeated` : `Issue #${number} was not moved back`;
-	const rebuild = open ? "" : " Nothing was sent. Write it again with issue_rebuild, then its comments with comment_rebuild.";
-	if (answer.is === "again")
-		return `${head}: ${answer.why}.${open ? "" : " Nothing was sent."} Run issue_transfer_back again${answer.after ? ` after ${answer.after}` : ""}.`;
-	if (answer.is === "unreadable") return `${head}: it can't be read whole (${answer.why}).${rebuild}`;
+/** Why a move back isn't let through, and the way on. `open`: an earlier request of it got no answer. Never a word. */
+export function keptBack(answer: Exclude<Clearance, { is: "clear" }>, open: boolean): string {
+	const again = "Run issue_transfer_back again";
+	const rebuild = "Write it again with issue_rebuild, then its comments with comment_rebuild.";
+	if (answer.is === "again") return `${answer.why}. ${again}${answer.after ? ` after ${answer.after}` : ""}.`;
+	if (answer.is === "unreadable") {
+		// Where the read wasn't complete, the issue may be elsewhere: writing it again would make a second one.
+		const unsure = `${again}. If this stays, look where the issue is before you write it again.`;
+		return `it can't be read whole (${answer.why}). ${!answer.whole ? unsure : open ? `${again}.` : rebuild}`;
+	}
 	const kinds = [...new Set(answer.in)];
-	const places = kinds.map((kind) => PLACE_NAMES.get(kind) ?? kind);
-	const where = places.length > 1 ? `${places.slice(0, -1).join(", ")} and ${places.at(-1)}` : places.join("");
-	const count = answer.words === 1 ? "1 listed word is" : `${answer.words} listed words are`;
-	const found = `${head}: ${count} in ${where}.`;
-	if (open)
-		return kinds.some((kind) => kind.endsWith("title"))
-			? `${found} A title stays in the issue's history, so this issue can't be moved. It has to be written again.`
-			: `${found} A person takes it out in the holding repo and deletes the earlier version that the edit leaves behind; then run issue_transfer_back again.`;
+	const found = `${answer.words === 1 ? "1 listed word is" : `${answer.words} listed words are`} in: ${kinds.join(", ")}.`;
 	// An earlier title can't be deleted by anybody.
-	const byHand = kinds.every((kind) => kind === "earlier text" || kind === "earlier comment")
-		? " Or a person deletes that version in the holding repo, and you run issue_transfer_back again."
-		: "";
-	return `${found}${rebuild}${byHand}`;
+	const earlier = kinds.every((kind) => kind === "earlier text" || kind === "earlier comment");
+	const deletes = "deletes that version in the holding repo, and you run issue_transfer_back again.";
+	if (!open) return `${found} ${rebuild}${earlier ? ` Or a person ${deletes}` : ""}`;
+	if (kinds.some((kind) => kind.endsWith("title")))
+		return `${found} A title stays in the issue's history, so this issue can't be moved. It has to be written again.`;
+	const takes =
+		"A person takes it out in the holding repo and deletes the earlier version that the edit leaves behind; then run issue_transfer_back again.";
+	return `${found} ${earlier ? `A person ${deletes}` : takes}`;
 }
 
 type Known = Target & { node: string };
@@ -231,7 +227,7 @@ export function searchReport(chain: ChainRecord, targets: readonly Target[], pau
 	const due = open.flatMap((target) => {
 		const entry = chain.search?.[String(target.number)];
 		const lower = entry?.lower;
-		return lower && lower.node === target.node ? [Date.parse(lower.at) + waitFor(entry, target, lower.counts)] : [];
+		return lower && lower.node === target.node ? [dueAt(entry, target, lower)] : [];
 	});
 	const wait = due.length > 0 ? [`Read, and to be read again after ${new Date(Math.min(...due)).toISOString()}: ${due.length}.`] : [];
 	const later = paused?.later === true || due.length === open.length - lost;

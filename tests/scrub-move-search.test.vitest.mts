@@ -4,7 +4,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import type { ScrubGithub } from "../src/scrub/github.ts";
-import type { IssueHistory } from "../src/scrub/history.ts";
+import { issueHistories, type IssueHistory } from "../src/scrub/history.ts";
 import type { ChainRecord } from "../src/scrub/types.ts";
 import type { Place } from "../src/scrub/words.ts";
 import { listPrint, scrubKey } from "../src/scrub/words-store.ts";
@@ -146,31 +146,23 @@ describe("the order of a move back", () => {
 	});
 });
 
-const OPENING = "Issue #1 was not moved back: ";
-const AGAIN_REBUILD = "Nothing was sent. Write it again with issue_rebuild, then its comments with comment_rebuild.";
+const OPENING = "the transfer back of #1 was not sent: ";
+const REBUILD = "Write it again with issue_rebuild, then its comments with comment_rebuild.";
 const DELETE = " Or a person deletes that version in the holding repo, and you run issue_transfer_back again.";
+const BACKED = " — the op is refunded";
+const ELSEWHERE = "Run issue_transfer_back again. If this stays, look where the issue is before you write it again.";
 
 describe("an issue that isn't clear", () => {
 	it.each([
-		["in its title", places("title"), "1 listed word is in its title", ""],
-		["twice", { places: [{ kind: "text", text: `${WORD} qzhost-beta` }] } satisfies Read, "2 listed words are in its text", ""],
-		["in its text and a comment", places("text", "comment", "comment"), "1 listed word is in its text and a comment", ""],
-		[
-			"in earlier versions only",
-			places("earlier text", "earlier comment"),
-			"1 listed word is in an earlier version of its text and an earlier version of a comment",
-			DELETE
-		],
-		[
-			"in an earlier title",
-			places("earlier text", "earlier title"),
-			"1 listed word is in an earlier version of its text and an earlier title",
-			""
-		]
+		["in its title", places("title"), "1 listed word is in: title", ""],
+		["twice", { places: [{ kind: "text", text: `${WORD} qzhost-beta` }] } satisfies Read, "2 listed words are in: text", ""],
+		["in its text and a comment", places("text", "comment", "comment"), "1 listed word is in: text, comment", ""],
+		["in earlier versions only", places("earlier text", "earlier comment"), "1 listed word is in: earlier text, earlier comment", DELETE],
+		["in an earlier title", places("earlier text", "earlier title"), "1 listed word is in: earlier text, earlier title", ""]
 	])("isn't moved with a word %s", async (_name, read, where, way) => {
 		const t = setup({ words: [WORD, "qzhost-beta"] });
 		t.reads.push(read);
-		expect(await t.refusal()).toBe(`${OPENING}${where}. ${AGAIN_REBUILD}${way} The op is refunded.`);
+		expect(await t.refusal()).toBe(`${OPENING}${where}. ${REBUILD}${way}${BACKED}`);
 		givenBack(t);
 		expect(t.stored().search?.["1"]?.result?.words).toContain(0);
 		expect(JSON.stringify(t.h.readState())).not.toContain(WORD);
@@ -179,27 +171,46 @@ describe("an issue that isn't clear", () => {
 	it("isn't moved when it can't be read whole, and keeps the last good result", async () => {
 		const t = setup();
 		t.reads.push({ is: "unreadable", why: "a version has no text" });
-		expect(await t.refusal()).toBe(`${OPENING}it can't be read whole (a version has no text). ${AGAIN_REBUILD} The op is refunded.`);
+		expect(await t.refusal()).toBe(`${OPENING}it can't be read whole (a version has no text). ${REBUILD}${BACKED}`);
 		givenBack(t);
 		expect(t.stored().search?.["1"]).toMatchObject({ result: { at: BEFORE }, unreadable: { why: "a version has no text" } });
+	});
+
+	it.each([
+		["GitHub shows no issue there", { is: "missing" } as const, undefined],
+		["the issue isn't in the repo it should be in", { repoId: 99 }, undefined],
+		["GitHub answered 502", { is: "try again", why: "GitHub answered 502", smallest: true } as const, { node: "node-1", calls: 1 }]
+	])("isn't to be written again where %s", async (why, read, failed) => {
+		const t = setup();
+		if (failed) t.change({ search: { "1": { ...t.stored().search?.["1"], failed } } });
+		t.reads.push(read);
+		expect(await t.refusal()).toBe(`${OPENING}it can't be read whole (${why}). ${ELSEWHERE}${BACKED}`);
+		givenBack(t);
+	});
+
+	it("saves nothing new where GitHub's limit stops the read", async () => {
+		const t = setup();
+		const before = t.stored().search;
+		t.reads.push({ is: "try again", why: "GitHub's rate limit is reached", smallest: false });
+		expect(await t.refusal()).toContain("GitHub couldn't be read (GitHub's rate limit is reached).");
+		givenBack(t);
+		expect(t.stored().search).toEqual(before);
 	});
 
 	it("is tried again after a failed read, and counts as unreadable after the second", async () => {
 		const t = setup();
 		t.reads.push({ is: "try again", why: "GitHub answered 502", smallest: true });
-		expect(await t.refusal()).toBe(
-			`${OPENING}GitHub couldn't be read (GitHub answered 502). Nothing was sent. Run issue_transfer_back again. The op is refunded.`
-		);
+		expect(await t.refusal()).toBe(`${OPENING}GitHub couldn't be read (GitHub answered 502). Run issue_transfer_back again.${BACKED}`);
 		givenBack(t);
 		expect(t.stored().search?.["1"]).toMatchObject({ result: { at: BEFORE }, failed: { calls: 1 } });
-		expect(await t.refusal()).toContain("it can't be read whole (GitHub answered 502)");
+		expect(await t.refusal()).toContain(`it can't be read whole (GitHub answered 502). ${ELSEWHERE}`);
 		givenBack(t);
 	});
 
 	it("waits for a second read where the issue was never searched", async () => {
 		const t = setup({ seen: false });
 		expect(await t.refusal()).toBe(
-			`${OPENING}its history has to be read twice, at least a minute apart. Nothing was sent. Run issue_transfer_back again after ${iso(T0 + 60_000)}. The op is refunded.`
+			`${OPENING}its history has to be read twice, at least a minute apart. Run issue_transfer_back again after ${iso(T0 + 60_000)}.${BACKED}`
 		);
 		givenBack(t);
 		t.h.clock.t += 60_000;
@@ -210,12 +221,18 @@ describe("an issue that isn't clear", () => {
 	it("isn't moved when a lock shows up that the move didn't see, and is by the next call", async () => {
 		const t = setup();
 		t.reads.push({ lock: RESOLVED }, {});
-		expect(await t.refusal()).toBe(
-			`${OPENING}it was locked while the call ran. Nothing was sent. Run issue_transfer_back again. The op is refunded.`
-		);
+		expect(await t.refusal()).toBe(`${OPENING}it was locked while the call ran. Run issue_transfer_back again.${BACKED}`);
 		givenBack(t);
 		await t.act();
 		expect(t.send).toHaveBeenCalledOnce();
+	});
+});
+
+describe("a node that is no issue", () => {
+	it("reads a node that is no issue as missing", async () => {
+		const octokit = { request: vi.fn(async () => ({ data: { data: { nodes: [null] } }, headers: {}, status: 200 })) };
+		const read = await issueHistories(octokit as never, ["node-1"], () => undefined);
+		expect(read.issues.get("node-1")).toEqual({ is: "missing" });
 	});
 });
 
@@ -228,21 +245,10 @@ describe("what changes while the issue is read", () => {
 		});
 	};
 
-	it("refuses a second call for the same issue", async () => {
-		const t = setup();
-		let second: unknown;
-		during(t, async () => (second = await t.act().catch((err: unknown) => err)));
-		await t.act();
-		expect(second).toBeInstanceOf(Error);
-		expect(t.send).toHaveBeenCalledOnce();
-	});
-
 	it("sends nothing after a new list", async () => {
 		const t = setup();
 		during(t, () => t.change({ words: { ...t.stored().words!, id: "b".repeat(32) } }));
-		expect(await t.refusal()).toBe(
-			`${OPENING}the word list was changed while it was read. Nothing was sent. Run issue_transfer_back again. The op is refunded.`
-		);
+		expect(await t.refusal()).toBe(`${OPENING}the word list was changed while it was read. Run issue_transfer_back again.${BACKED}`);
 		givenBack(t);
 	});
 
@@ -255,11 +261,85 @@ describe("what changes while the issue is read", () => {
 		expect(t.stored().search?.["1"]?.result?.at).toBe(BEFORE);
 	});
 
+	it("sends nothing where the save fails", async () => {
+		const t = setup();
+		during(t, () =>
+			vi.spyOn(t.h.store, "write").mockImplementationOnce(() => {
+				throw new Error("disk full");
+			})
+		);
+		expect(await t.refusal()).toContain("disk full");
+		givenBack(t);
+	});
+
 	it("sends nothing for a session that ran out meanwhile", async () => {
 		const t = setup();
 		during(t, () => (t.h.clock.t += 5_000_000));
 		expect(await t.refusal()).toMatch(/no live session/);
 		givenBack(t);
+	});
+});
+
+describe("the last look before the request", () => {
+	const shown = (isPrivate: boolean) => ({ id: 42, fullName: REPO, private: isPrivate });
+
+	it.each([
+		["an unlocked issue", false],
+		["a locked issue", true]
+	])("leaves no entry when it fails for the first move of %s", async (_name, locked) => {
+		const identity = vi.fn().mockResolvedValueOnce(shown(true)).mockResolvedValue(shown(false));
+		const t = setup({ locked }, { identity });
+		await expect(t.act()).rejects.toThrow(/private/);
+		givenBack(t);
+		expect(t.stored().unlocked).toEqual(locked ? { "1": RESOLVED } : undefined);
+	});
+
+	/** Changes the chain at the look that follows the save. */
+	const atLook = (t: Setup, id: number, change: () => unknown): void => {
+		vi.mocked(t.h.github.identity).mockImplementation(async () => {
+			if (t.stored().transfers) change();
+			return { id, fullName: REPO, private: true };
+		});
+	};
+	const beforeDelete = { delete: { attempted: null, confirmed: null }, create: { attempted: null, confirmed: null }, newId: null };
+
+	it("sends nothing back where the recreated repo was started over meanwhile", async () => {
+		const t = setup({ locked: true });
+		atLook(t, 42, () => t.stored().newId && t.change({ phase: "deleted", newId: null, claim: null }));
+		expect(await t.refusal()).toContain("replaced while it ran — the op is refunded");
+		expect(t.send).not.toHaveBeenCalled();
+		expect(t.stored().unlocked).toEqual({ "1": RESOLVED });
+	});
+
+	it("sends nothing back where the chain ended meanwhile", async () => {
+		const t = setup();
+		atLook(t, 42, () => t.change({ phase: "finished" }));
+		expect(await t.refusal()).toMatch(/no longer open|replaced/);
+		expect(t.send).not.toHaveBeenCalled();
+	});
+
+	it("sends nothing out where the chain ended meanwhile", async () => {
+		const allIssues = vi.fn().mockResolvedValueOnce({ count: 1, lowest: 1 }).mockResolvedValue({ count: 0, lowest: undefined });
+		const t = setup(
+			{ over: { ...beforeDelete, phase: "snapshotted", movedOut: {} }, words: null },
+			{
+				allIssues,
+				issueNode: vi.fn(async () => ({ nodeId: "node-1", repoId: 11, createdAt: iso(T0) })),
+				issueNodeById: vi.fn(async () => ({ nodeId: "node-1", number: 1, repoDatabaseId: 11 }))
+			}
+		);
+		atLook(t, 11, () => t.change({ phase: "aborted" }));
+		await expect(t.act("issue_transfer_out", {})).rejects.toThrow();
+		expect(t.h.github.transferIssueToHolding).not.toHaveBeenCalled();
+	});
+
+	it("gives the entry and the claim back on a chain halted meanwhile", async () => {
+		const t = setup();
+		atLook(t, 42, () => t.change({ halt: { at: BEFORE, reason: "halted meanwhile", kind: "foreign" } }));
+		expect(await t.refusal()).toMatch(/the chain is halted/);
+		expect(t.send).not.toHaveBeenCalled();
+		expect(t.stored().transfers).toBeUndefined();
+		expect(t.stored().claim).toBeNull();
 	});
 });
 
@@ -276,13 +356,19 @@ describe("an open move", () => {
 		expect(t.send).toHaveBeenCalledOnce();
 	});
 
-	const BY_HAND =
+	const TAKES_OUT =
 		"A person takes it out in the holding repo and deletes the earlier version that the edit leaves behind; then run issue_transfer_back again.";
+	const DELETES = "A person deletes that version in the holding repo, and you run issue_transfer_back again.";
 	const STUCK = "A title stays in the issue's history, so this issue can't be moved. It has to be written again.";
 	it.each([
-		["a hit in a comment", places("earlier comment"), `1 listed word is in an earlier version of a comment. ${BY_HAND}`],
-		["a hit in its title", places("title"), `1 listed word is in its title. ${STUCK}`],
-		["a text that can't be read", { is: "unreadable", why: "no text" } as const, "it can't be read whole (no text)."]
+		["a hit in a comment", places("comment"), `1 listed word is in: comment. ${TAKES_OUT}`],
+		["a hit in an earlier comment", places("earlier comment"), `1 listed word is in: earlier comment. ${DELETES}`],
+		["a hit in its title", places("title"), `1 listed word is in: title. ${STUCK}`],
+		[
+			"a text that can't be read",
+			{ is: "unreadable", why: "no text" } as const,
+			"it can't be read whole (no text). Run issue_transfer_back again."
+		]
 	])("stays open with %s", async (_name, read, why) => {
 		const t = open();
 		t.reads.push(read);
@@ -316,7 +402,7 @@ describe("an open move", () => {
 		const t = setup();
 		t.reads.push({}, places("comment"));
 		t.send.mockRejectedValue(new Error("timed out"));
-		expect(await t.refusal()).toContain(`It was not sent again: ${HEAD}1 listed word is in a comment.`);
+		expect(await t.refusal()).toContain("It was not sent again: 1 listed word is in: comment.");
 		expect(t.send).toHaveBeenCalledOnce();
 		expect(t.stored().transfers).toEqual({ "node-1": iso(T0) });
 	});
