@@ -102,7 +102,6 @@ import {
 import {
 	endChain,
 	liveShares,
-	destructionGrown,
 	issuesInHolding,
 	globalShare,
 	grantExpiry,
@@ -155,7 +154,11 @@ import { archiveHolds } from "./store.ts";
 import { furtherSessionText } from "./session-text.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
-import { errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
+import { errMessage, errStatus, isRecord, isRecordArray, iso } from "./narrow.ts";
+import { changedNames, approvedChange, approvedItem, approvedOf, repoFact, stillApproved } from "./approval.ts";
+import { shownByList, ownerList, readNow, whenUnread, whereIs, type Stage } from "./reads.ts";
+import { differences, hookForm, labelForm, otherRules, sameKind } from "./compare.ts";
+import { isLimit403, whyUnread } from "../core/verbs/scrub/rest.ts";
 import { cleanHaltText, escapeText, scrubWords, sentence, UPSTREAM_LIMIT } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
 import {
@@ -454,27 +457,6 @@ export function restoreItemsOf(kind: string, value: unknown): string[] {
 	return [];
 }
 
-/** A text GitHub may give as missing, null or "": all the same setting. */
-const textOf = (v: unknown): string => String(v ?? "");
-
-/** A label's settings, as the restore and the comparison read them. GitHub's own `default` mark can't be set. */
-const labelForm = (l: Record<string, unknown>) => ({
-	name: l.name,
-	color: typeof l.color === "string" ? l.color.toLowerCase() : null,
-	description: textOf(l.description)
-});
-
-/** A webhook's settings, as the restore and the comparison read them; `active` is only compared. */
-const hookForm = (h: Record<string, unknown>) => {
-	const config = isRecord(h.config) ? h.config : {};
-	return {
-		url: textOf(config.url),
-		content_type: textOf(config.content_type),
-		insecure_ssl: textOf(config.insecure_ssl),
-		events: Array.isArray(h.events) ? h.events.map(String).sort() : []
-	};
-};
-
 /** What an environment's protection holds that the restore can't set back, in words. */
 function notSetBack(environments: unknown): string[] {
 	return asRecords(environments).flatMap((e) => {
@@ -491,13 +473,6 @@ function notSetBack(environments: unknown): string[] {
 		return lost.length > 0 ? [`environment ${String(e.name)}: check and set by hand ${lost.join(", ")}`] : [];
 	});
 }
-
-/** The protection rules the restore has no setting for, without their ids. */
-const otherRules = (rules: Array<Record<string, unknown>>): string[] =>
-	rules
-		.filter((r) => !["wait_timer", "required_reviewers", "branch_policy"].includes(String(r.type)))
-		.map((r) => JSON.stringify({ ...r, id: undefined, node_id: undefined }))
-		.sort();
 
 /** Throws unless every snapshot kind (actions aside) can be read: it goes through every kind's
  * items without stopping at the first one not yet restored, so a malformed kind behind an
@@ -900,26 +875,6 @@ function dropActionsWaiver(chain: ChainRecord): ChainRecord {
 	return { ...dropActionsApplied(chain), waivedItems: { ...chain.waivedItems, actions: [] } };
 }
 
-/** The owner's complete repo list, walked twice: whether `id` is in it, and whether the two walks agree. */
-export async function walkTwice(
-	gh: Pick<ScrubGithub, "ownerRepoList" | "authenticatedLogin">,
-	owner: string,
-	id: number,
-	ownerType: ChainRecord["ownerType"]
-): Promise<{ present: boolean; complete: boolean; currentFullName?: string }> {
-	const isOrg = ownerType ? ownerType === "Organization" : (await gh.authenticatedLogin()).toLowerCase() !== owner.toLowerCase();
-	// BOTH walks always run (round-15 item 1): the confirm needs the old id absent
-	// from a complete list that is also STABLE — a target in either walk, or walks
-	// that disagree while their lengths agree, is not that. The presence verdict is
-	// either walk's hit; the completeness verdict is the two walks' agreement.
-	const first = await gh.ownerRepoList(owner, isOrg);
-	const second = await gh.ownerRepoList(owner, isOrg);
-	const same = first.length === second.length && first.every((r, i) => r.id === second[i]?.id);
-	const hit = first.find((r) => r.id === id) ?? second.find((r) => r.id === id);
-	if (hit) return { present: true, complete: same, currentFullName: hit.fullName };
-	return { present: false, complete: same };
-}
-
 /** Why a recreated repo that is gone can't be started over, or undefined. An issue moved back or rebuilt in it went
  * with it, and a halt about its numbers is cleared first. */
 export function restartRefusal(chain: ChainRecord): string | undefined {
@@ -1017,7 +972,6 @@ const LADDER: ReadonlyMap<string, string> = new Map(
 );
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.length > 0 ? v : undefined);
-const iso = (ms: number): string => new Date(ms).toISOString();
 /** A grant's item as `pending` and `session_status` show it. */
 const itemView = (i: BatchGrantItem) => ({
 	name: i.name,
@@ -1565,7 +1519,7 @@ export class ScrubService implements ScrubVerbs {
 		let name = at?.id === chain.newId ? at.fullName : undefined;
 		if (name === undefined) {
 			const [owner = ""] = chain.oldName.split("/");
-			const listed = await this.ownerListHas(owner, chain.newId, chain.ownerType);
+			const listed = await ownerList(this.gh, { owner, id: chain.newId, ownerType: chain.ownerType });
 			if (!listed.present) return listed.complete ? "gone" : 0;
 			name = listed.currentFullName;
 			// A repo the list shows without a name can't be written to: the note stays.
@@ -2033,14 +1987,12 @@ export class ScrubService implements ScrubVerbs {
 		context: { scrub: ScrubAudit },
 		read: () => Promise<T>,
 		prefix = "scrub reserve: ",
-		tail = "Nothing was reserved."
+		stage: Stage = "reserve"
 	): Promise<T> {
-		try {
-			return await read();
-		} catch (err) {
-			if (err instanceof ScrubRefusal) throw err;
-			throw new ScrubRefusal(`${prefix}${what} could not be read (${errMessage(err)}). ${tail}`, context);
-		}
+		const got = await readNow(read);
+		if ("read" in got) return got.read;
+		if (got.cause instanceof ScrubRefusal) throw got.cause;
+		throw new ScrubRefusal(`${prefix}${what} could not be read (${got.text}). ${whenUnread(stage).tail}`, context);
 	}
 
 	/** A destruction set with an unknown field is never reserved: the user's code acknowledges
@@ -2177,8 +2129,8 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`the chain's recorded name is not owner/repo (${chainByName.oldName}). Nothing was reserved.`, {
 					scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName }
 				});
-			const coverage = await this.ownerListHas(oldOwner, chainByName.oldId, identity?.ownerType);
-			if (!(coverage.complete && coverage.present))
+			const coverage = await ownerList(this.gh, { owner: oldOwner, id: chainByName.oldId, ownerType: identity?.ownerType });
+			if (!shownByList(coverage))
 				throw new ScrubRefusal(
 					coverage.capHit
 						? `the owner has more than 1000 repos — too many to prove coverage for the old id (${chainByName.oldId}); the list cannot be shown complete. Nothing was reserved.`
@@ -2214,9 +2166,14 @@ export class ScrubService implements ScrubVerbs {
 				// Round-DC: the name 404s, but the NAME is not proof — the original may have
 				// been renamed and a squatter removed. The confirm needs the old id ABSENT
 				// from the owner's complete repo list.
-				const listed = await this.ownerListHas(owner, chainByName.oldId, chainByName.ownerType);
+				const where = await whereIs(
+					this.gh,
+					{ owner, id: chainByName.oldId, name: chainByName.oldName, ownerType: chainByName.ownerType },
+					{ name: "free" }
+				);
 				const retrySpent = (chainByName.delete.retries ?? 0) >= 1;
-				if (!(listed.complete && !listed.present))
+				const listed = where.list;
+				if (where.is !== "gone")
 					throw new ScrubRefusal(
 						`${this.unconfirmedDeleteWhy(
 							listed.present,
@@ -2797,8 +2754,8 @@ export class ScrubService implements ScrubVerbs {
 					// The shape test above proves a "/" separator exists, so the slice before
 					// it is the non-empty owner — no narrowing needed.
 					const proofOwner = fullName.slice(0, fullName.indexOf("/"));
-					const coverage = await this.ownerListHas(proofOwner, identity.id, identity.ownerType);
-					if (!(coverage.complete && coverage.present))
+					const coverage = await ownerList(this.gh, { owner: proofOwner, id: identity.id, ownerType: identity.ownerType });
+					if (!shownByList(coverage))
 						throw new ScrubRefusal(
 							coverage.capHit
 								? `item ${i + 1}: the owner has more than 1000 repos — too many to prove coverage for the id (${identity.id}); the list cannot be shown complete. Nothing was reserved.`
@@ -3081,28 +3038,28 @@ export class ScrubService implements ScrubVerbs {
 		const ids = this.repoIds();
 		if (!ids) return refuse("the repo ids are not resolved (the id gate passed, but the closure raced) — refusing fail closed");
 		for (const [i, item] of r.items.entries()) {
-			const identity = await this.readForOpen(
+			const identity = await this.approvalRead(
 				r.id,
 				context,
 				() => github.identity(item.name),
 				(err) => `item ${i + 1} (${item.name}): the repo could not be read (${err})`
 			);
 			if (!identity) return refuse(`item ${i + 1} (${item.name}): no repo at that name for the batch approve`);
-			if (identity.id !== item.id)
+			const approved = approvedItem(r.step, item);
+			// The id only: the name isn't compared here.
+			if (stillApproved(approved, { repo: { id: identity.id } }).is !== "same")
 				return refuse(
 					`item ${i + 1}: the repo at ${item.name} is id ${identity.id}, not the recorded ${item.id} — the ground moved under the approval. Nothing is approved.`
 				);
 			if (identity.id === ids.holdingId || ids.protectedIds.has(identity.id))
 				return refuse(`item ${i + 1} (${item.name}, id ${identity.id}) is the holding repo or a protected repo — it is never scrubbed`);
-			let after: DestructionSet;
-			try {
-				// An ack deletes nothing, so it needs no stops.
-				after = await (r.step === "npm_ack" ? github.destructionSet(item.name, item.id) : readForUse(github, item.name, item.id));
-			} catch (err) {
-				return refuse(
-					`item ${i + 1} (${item.name}): the destruction set could not be read (${errMessage(err)}) — the broker must read it to approve`
-				);
-			}
+			// An ack deletes nothing, so it needs no stops.
+			const after: DestructionSet = await this.approvalRead(
+				r.id,
+				context,
+				() => (r.step === "npm_ack" ? github.destructionSet(item.name, item.id) : readForUse(github, item.name, item.id)),
+				(err) => `item ${i + 1} (${item.name}): the destruction set could not be read (${err}) — the broker must read it to approve`
+			);
 			// Should-fix 2: a capped read cannot prove "not grown" — the code must not be
 			// spent on a set the broker could not fully read.
 			// An ack deletes nothing and its reserve never read the set: only open and delete are checked.
@@ -3110,7 +3067,7 @@ export class ScrubService implements ScrubVerbs {
 			if (unknownText) return refuse(`item ${i + 1} (${item.name}): the destruction read ${unknownText}, so the set cannot be compared`);
 			// An npm_ack item has no recorded set to compare (the reserve reads one only for
 			// open and delete), so the check applies to those steps alone.
-			if (r.step !== "npm_ack" && destructionGrown(item.destructionSet, after))
+			if (stillApproved(approved, { set: after }).is !== "same")
 				return refuse(
 					`item ${i + 1} (${item.name}): the destruction set has grown since the reserve — the code was for the list as it stood`
 				);
@@ -3535,12 +3492,15 @@ export class ScrubService implements ScrubVerbs {
 			});
 		};
 		if (!identity) return await bucket3(`the repo at ${item.name} is gone (404) — the ground moved under the approval`, "batch-identity");
-		if (identity.id !== item.id)
+		const approved = approvedItem(grant.step, item);
+		const still = stillApproved(approved, { repo: repoFact(identity) });
+		const moved = changedNames(still);
+		if (moved.includes("id"))
 			return await bucket3(
 				`the repo at ${item.name} is id ${identity.id}, not the recorded ${item.id} — the ground moved under the approval`,
 				"batch-identity"
 			);
-		if (identity.fullName.toLowerCase() !== item.name.toLowerCase())
+		if (moved.includes("name"))
 			return await bucket3(
 				`${item.name} redirects to ${identity.fullName} — a rename moved the ground under the approval`,
 				"batch-identity"
@@ -3599,7 +3559,7 @@ export class ScrubService implements ScrubVerbs {
 		if (chain && this.isHalted(chain)) return await bucket4(`the chain at ${item.name} is halted: ${this.haltReason(chain)}`);
 		// A read that fails before the CAS leaves the item ready: the refusal says so.
 		const drawRead = <T>(what: string, read: () => Promise<T>): Promise<T> =>
-			this.readOrRefuse(what, { scrub: context }, read, `${item.name}: `, "Nothing was drawn; the item stays ready, so draw it again.");
+			this.readOrRefuse(what, { scrub: context }, read, `${item.name}: `, "draw");
 		// The open step's reads, taken here (before the CAS) so a failed read can't use the item up.
 		let openReads: OpenReads | undefined;
 		if (grant.step === "open") {
@@ -3670,8 +3630,8 @@ export class ScrubService implements ScrubVerbs {
 			// that will later read "absent" must show the repo now.
 			if (!/^[^/]+\/[^/]+$/.test(item.name)) return await bucket4(`the grant item's name is not owner/repo (${item.name})`);
 			const proofOwner = item.name.slice(0, item.name.indexOf("/"));
-			const coverage = await this.ownerListHas(proofOwner, item.id, identity.ownerType);
-			if (!(coverage.complete && coverage.present))
+			const coverage = await ownerList(this.gh, { owner: proofOwner, id: item.id, ownerType: identity.ownerType });
+			if (!shownByList(coverage))
 				return await bucket4(
 					coverage.capHit
 						? `the owner has more than 1000 repos — too many to prove coverage for the id (${item.id})`
@@ -3687,7 +3647,8 @@ export class ScrubService implements ScrubVerbs {
 			if (!liveSession || !sessionIsLive(chain, liveSession, pre.state, preNow))
 				return await bucket4(`the chain at ${item.name} has no live session — the ack draws only into one`);
 			const provenance = await drawRead("the npm provenance", () => github.npmProvenance(item.name));
-			const leftOut = packagesLeftOut(item.packages ?? [], provenance);
+			const covered = stillApproved(approved, { provenance });
+			const leftOut = changedNames(covered);
 			if (leftOut.length > 0) return await bucket4(this.ackShortText(item.name, leftOut, item.name));
 			// Checked before the CAS: an ack that covers what the registry shows now acks nothing more.
 			if (ackCovers(chain.npmAck, provenance)) return await bucket4(`the npm ack at ${item.name} is already recorded — nothing to ack`);
@@ -3699,7 +3660,8 @@ export class ScrubService implements ScrubVerbs {
 			const after = await drawRead("the destruction set", () => readForUse(github, item.name, item.id));
 			const unknownText = unknownDestructionText(after);
 			if (unknownText) return await bucket4(`${item.name}'s destruction read ${unknownText}, so the set cannot be compared`);
-			if (destructionGrown(item.destructionSet, after)) return await bucket4(`${item.name}'s destruction set has grown since the reserve`);
+			if (stillApproved(approved, { set: after }).is !== "same")
+				return await bucket4(`${item.name}'s destruction set has grown since the reserve`);
 			if (grant.step === "delete") {
 				const count = after.pullRequests ?? 0;
 				pulls = await drawRead("the list of pull requests", () => this.readPulls(github, item.name, count));
@@ -4052,24 +4014,19 @@ export class ScrubService implements ScrubVerbs {
 		if (!single && !/^[^/]+\/[^/]+$/.test(fullName))
 			return fail(`the grant item's name is not owner/repo (${fullName}) — the confirmation's list read refuses. Nothing was deleted.`);
 		const lastRead = async <T>(what: string, read: () => Promise<T>): Promise<T> => {
-			try {
-				return await read();
-			} catch (err) {
-				if (err instanceof ScrubRefusal) throw err;
-				return fail(
-					`the TOCTOU re-check: ${what} could not be read (${errMessage(err)}). Nothing was deleted and nothing is recorded as sent. ${
-						single ? "The code was used; reserve the delete again." : "The batch item is used up; reserve the delete on its own."
-					}`
-				);
-			}
+			const got = await readNow(read);
+			if ("read" in got) return got.read;
+			if (got.cause instanceof ScrubRefusal) throw got.cause;
+			return fail(`the TOCTOU re-check: ${what} could not be read (${got.text}). ${whenUnread(single ? "sent" : "drawn").tail}`);
 		};
 		const goneText = (): string =>
 			a.saw === null
 				? `the repo (id ${a.repoId}) was gone before this call sent a delete, so this call did not delete it and nothing was recorded. Find out whether the repo was deleted or moved. If that can't be told, ask root to run \`sudo gh-broker scrub retire ${fullName}\`.`
 				: `the repo (id ${a.repoId}) is gone before the delete — the crash recovery confirms it; the next step is repo_create`;
+		const approvedRepo: Parameters<typeof stillApproved>[0] = { kind: "delete", facts: { repo: { id: a.repoId } } };
 		const tocIdentity = await lastRead("the repo's identity", () => github.identity(fullName));
 		if (!tocIdentity) return fail(goneText());
-		if (tocIdentity.id !== a.repoId)
+		if (stillApproved(approvedRepo, { repo: repoFact(tocIdentity) }).is !== "same")
 			return fail(`the live repo is not the ${idWord} id ${a.repoId} anymore — the TOCTOU re-check refuses the delete`);
 		const tocIssues = await lastRead("the repo's issues", () => github.allIssues(fullName));
 		if (tocIssues.count > 0) return fail("the repo gained issue(s) since the checks — the TOCTOU re-check refuses the delete");
@@ -4085,7 +4042,7 @@ export class ScrubService implements ScrubVerbs {
 		// have moved since the checks. If the id is already gone here, the repo was deleted out from under
 		// us — the crash recovery (the reserve) confirms it.
 		const dest = await lastRead("the repo's current name", () => github.identity(fullName));
-		if (!dest || dest.id !== a.repoId) return fail(goneText());
+		if (!dest || stillApproved(approvedRepo, { repo: repoFact(dest) }).is !== "same") return fail(goneText());
 		// ---- The one save: it checks the ground again and writes `attempted`.
 		const sent = await this.store.run(() => {
 			const state = this.mustRead();
@@ -4239,8 +4196,9 @@ export class ScrubService implements ScrubVerbs {
 		// Round-DC: the listing can lag just after a delete, so the record confirms only once the old id is
 		// absent from the owner's complete repo list, after a short wait. Until then it stays attempted.
 		await this.sleep(2_000); // the design's "short wait": a delete can lag the list a moment
-		const followUp = await this.ownerListHas(a.owner, a.repoId, sent.ownerType);
-		if (!(followUp.complete && !followUp.present)) {
+		const where = await whereIs(this.gh, { owner: a.owner, id: a.repoId, name: fullName, ownerType: sent.ownerType }, { name: "notread" });
+		if (where.is !== "gone") {
+			const followUp = where.list;
 			// "The delete landed" is said only when the DELETE itself succeeded. After a failed DELETE the name is
 			// gone, which is all that is known: GitHub's answer comes first, and the next step follows the repo's
 			// current name (when the list shows it) and the retry.
@@ -4351,7 +4309,8 @@ export class ScrubService implements ScrubVerbs {
 		const github = this.github;
 		if (!github) throw new ScrubRefusal("scrub's GitHub reads are not wired on this broker", { scrub: { action: "batch_draw" } });
 		const provenance = await github.npmProvenance(item.name);
-		const leftOut = packagesLeftOut(item.packages ?? [], provenance);
+		const covered = stillApproved(approvedItem(grant.step, item), { provenance });
+		const leftOut = changedNames(covered);
 		if (leftOut.length > 0) throw new ScrubRefusal(this.ackShortText(item.name, leftOut), { scrub: context });
 		await this.store.run(() => {
 			const state = this.mustRead();
@@ -4697,18 +4656,17 @@ export class ScrubService implements ScrubVerbs {
 		// The identity read answers 404 there; for a FIRST open (or any other error) the
 		// read's failure voids as before.
 		const fullName = `${r.owner}/${r.repo}`;
-		let identity: RepoIdentity | undefined;
-		try {
-			identity = await github.identity(fullName);
-		} catch (err) {
-			// A genuine failure (not a 404 — the seam answers that with undefined, which the
-			// continuation path below handles) voids the reservation.
-			await this.voidAndRefuse(r.id, `the repo could not be re-read at open (${errMessage(err)})`, context);
-		}
+		// A 404 is not a failure: the seam answers it with undefined, which the continuation path below handles.
+		const identity: RepoIdentity | undefined = await this.approvalRead(
+			r.id,
+			context,
+			() => github.identity(fullName),
+			(err) => `the repo could not be re-read at open (${err})`
+		);
 		if (!identity && !openReservation.continuation)
 			return refuse(`the repo could not be re-read at open (${fullName}) — the code is not spent`);
 		const destruction: DestructionSet = identity
-			? await this.readForOpen(
+			? await this.approvalRead(
 					r.id,
 					context,
 					// A further session is never refused for stops.
@@ -4718,12 +4676,14 @@ export class ScrubService implements ScrubVerbs {
 			: // Nothing live to grow: the reservation's own set stands.
 				openReservation.destructionSet;
 		if (identity) {
-			if (identity.fullName.toLowerCase() !== fullName.toLowerCase()) return refuse(`the repo could not be re-read as ${fullName} at open`);
+			const still = stillApproved(approvedOf(openReservation), { repo: repoFact(identity) });
+			const moved = changedNames(still);
+			if (moved.includes("name")) return refuse(`the repo could not be re-read as ${fullName} at open`);
 			// The id is the reservation's anchor (design #291 §3): a delete and recreate of
 			// the name inside the hold must not spend the code against the squatter. A
 			// CONTINUATION defers to the section below — the chain's recorded NEW id is the
 			// legitimate live id after the create (design §3's re-GET on continuation).
-			if (!openReservation.continuation && identity.id !== openReservation.repoId)
+			if (moved.includes("id"))
 				return refuse(
 					`the live repo at ${fullName} is id ${identity.id}, not the reserved id ${openReservation.repoId} — the name changed hands since the reserve`
 				);
@@ -4733,7 +4693,7 @@ export class ScrubService implements ScrubVerbs {
 		const lockHeld = pre.state.scrubs[openReservation.scrubId]?.holdingLock != null;
 		const issues = lockHeld
 			? undefined
-			: await this.readForOpen(
+			: await this.approvalRead(
 					r.id,
 					context,
 					() => github.holdingIssues(),
@@ -4741,7 +4701,7 @@ export class ScrubService implements ScrubVerbs {
 				);
 		const marker = lockHeld
 			? undefined
-			: await this.readForOpen(
+			: await this.approvalRead(
 					r.id,
 					context,
 					() => github.holdingMarker(),
@@ -4750,7 +4710,7 @@ export class ScrubService implements ScrubVerbs {
 		// A first open also reads the chain's maxNumber (design #291 §3) — outside the mutex.
 		const maxNumber = openReservation.continuation
 			? undefined
-			: await this.readForOpen(
+			: await this.approvalRead(
 					r.id,
 					context,
 					() => github.maxIssueNumber(fullName),
@@ -4869,7 +4829,9 @@ export class ScrubService implements ScrubVerbs {
 					if (r2.kind !== "open") return refuseHere("the pending reservation is not an open one — refusing fail closed");
 					const now = this.effectiveNow(state);
 					// The re-checks (the reads ran outside the mutex, so the state may have moved).
-					if (identity && identity.id !== r2.repoId && !r2.continuation)
+					const approved = approvedOf(r2);
+					// The name was compared before this section.
+					if (identity && stillApproved(approved, { repo: { id: identity.id } }).is !== "same")
 						refuseHere(
 							`the live repo at ${fullName} is id ${identity.id}, not the reserved id ${r2.repoId} — the name changed hands since the reserve`
 						);
@@ -4879,9 +4841,7 @@ export class ScrubService implements ScrubVerbs {
 					if (identity) {
 						const unknownText = unknownDestructionText(destruction);
 						if (unknownText) refuseHere(`the destruction read ${unknownText}, so the set cannot be compared`);
-						// A further session's tags aren't compared: the delete's reserve judges them.
-						const { stops: ___stops, ...further } = r2.destructionSet;
-						if (destructionGrown(r2.continuation ? further : r2.destructionSet, destruction))
+						if (stillApproved(approved, { set: destruction }).is !== "same")
 							refuseHere("the destruction set grew since the reserve — reserve again so the user sees the new set");
 					}
 
@@ -5318,33 +5278,6 @@ export class ScrubService implements ScrubVerbs {
 		if (remaining <= 0) throw new ScrubRefusal(`the ${budget} budget is at zero — a continuation reserve buys more`, { scrub: context });
 		// A fresh record: the cached store state is never mutated in place.
 		return { ...session, remaining: { ...session.remaining, [budget]: remaining - 1 } };
-	}
-
-	/** The delete confirmation's owner-list check (round-DC, reworked in round 12). The
-	 * repo's owner's complete repo list — the /orgs/{org}/repos route when the owner is
-	 * an organization, the /user/repos route when it is the token's own user. The route
-	 * comes from the chain's recorded owner type when it has one (item 7), from the login
-	 * comparison otherwise. A caught failure (a failed page, a rate limit) is complete:
-	 * false — "unconfirmed", never a confirmed delete; so is hitting the 10-page cap
-	 * (item 11: the owner has too many repos to prove coverage). "Present" needs one
-	 * complete walk. "Absent" needs TWO complete walks in a row with identical id sets
-	 * (round-15 item 1: both walks always run — a target in either walk is present, and
-	 * walks that disagree at equal length read as unstable, never as confirmed): the
-	 * org list is ordered by creation date, so a repo deleted between two page reads can
-	 * slide across a page boundary and make one walk read absent. No
-	 * pacer slot: every list page is a read, and its failure is the rate-limit handling's
-	 * signal to refuse. */
-	private async ownerListHas(
-		owner: string,
-		id: number,
-		ownerType?: ChainRecord["ownerType"]
-	): Promise<{ present: boolean; complete: boolean; capHit?: boolean; currentFullName?: string }> {
-		try {
-			return await walkTwice(this.gh, owner, id, ownerType);
-		} catch (err) {
-			if (err instanceof Error && /more than 1000/.test(err.message)) return { present: false, complete: false, capHit: true };
-			return { present: false, complete: false };
-		}
 	}
 
 	/** The unconfirmed refusals' shared text (round-DC). The recovery (round-13 item 3):
@@ -5928,17 +5861,12 @@ export class ScrubService implements ScrubVerbs {
 	private isRateLimit(err: unknown): boolean {
 		// A node read that hit the GraphQL limit says so itself: it stays an unknown outcome for a refund.
 		if (isRecord(err) && err.rateLimited === true) return true;
-		const status = errStatus(err);
-		if (isRecord(err) && isRecordArray(err.graphqlErrors) && err.graphqlErrors.some((e) => e.type === "RATE_LIMITED"))
-			return this.isRefundable(err);
-		return (status === 429 || status === 403) && this.isRefundable(err);
+		return whyUnread(err).why === "limit" && this.isRefundable(err);
 	}
 
 	/** GitHub won't let this token do it: a 403 that is no rate limit, or a GraphQL `FORBIDDEN`. */
 	private isForbidden(err: unknown): boolean {
-		if (this.isRateLimit(err)) return false;
-		const answered = isRecord(err) && isRecordArray(err.graphqlErrors) ? err.graphqlErrors : [];
-		return errStatus(err) === 403 || answered.some((e) => e.type === "FORBIDDEN");
+		return whyUnread(err).why === "forbidden";
 	}
 
 	/** One read a restore kind needs before it writes. When it fails, every item of the kind not yet applied is recorded as a read
@@ -5964,20 +5892,9 @@ export class ScrubService implements ScrubVerbs {
 	private isRefundable(err: unknown): boolean {
 		const status = errStatus(err);
 		if (status === 429 || status === 404 || status === 422) return true;
-		if (status === 403) {
-			// Only a rate-limit 403 proves nothing was written; any other 403 (a permission
-			// wall, a terms-of-service block) does not. GitHub marks its rate limits with a
-			// retry-after or x-ratelimit-remaining: 0 header, or a secondary-rate-limit
-			// message (https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api).
-			const headersRaw =
-				(isRecord(err) && isRecord(err.response) ? err.response.headers : undefined) ?? (isRecord(err) ? err.headers : undefined);
-			const headers = isRecord(headersRaw) ? headersRaw : {};
-			const retryAfter = headers["retry-after"] ?? headers["Retry-After"];
-			const remaining = headers["x-ratelimit-remaining"] ?? headers["X-RateLimit-Remaining"];
-			const message = String(errMessage(err) ?? "");
-			if (retryAfter !== undefined || remaining === "0" || remaining === 0 || /rate limit/i.test(message)) return true;
-			return false;
-		}
+		// Only a rate-limit 403 proves nothing was written; any other 403 (a permission wall, a
+		// terms-of-service block) does not.
+		if (status === 403) return isLimit403(err);
 		const graphqlErrors = isRecord(err) && isRecordArray(err.graphqlErrors) ? err.graphqlErrors : undefined;
 		if (graphqlErrors === undefined) return false;
 		// An answer to a mutation also has to refuse the whole of it.
@@ -6616,16 +6533,14 @@ export class ScrubService implements ScrubVerbs {
 			// session carries the share the chain already committed, so the earlier ones stop
 			// being live here — otherwise a crashed session and its continuation would both
 			// hold the whole cap and the earlier session's length math would starve it.
-			const sessions = [
-				...chain.sessions.map((s) => (sessionIsLive(chain, s, state, now) ? { ...s, closedAt: iso(now) } : s)),
-				buildSession(openR2, now)
-			];
 			const recorded = snapshot ? this.recordSnapshot(section1.record.scrubId, chain, snapshot, now, SNAPSHOT_FORMAT) : undefined;
-			// A chain this further session finds stuck (an empty walk, an Actions waiver) moves on here.
-			const opened = advance({
-				...(recorded ? { ...withSnapshot(chain, recorded), phase: "snapshotted" as const } : chain),
-				sessions
+			const changed = approvedChange(openR2, chain, {
+				now,
+				live: (session) => sessionIsLive(chain, session, state, now),
+				...(recorded ? { recorded } : {})
 			});
+			// A chain this further session finds stuck (an empty walk, an Actions waiver) moves on here.
+			const opened = advance(changed);
 			const phase = opened.phase;
 			try {
 				this.store.write({
@@ -6640,15 +6555,7 @@ export class ScrubService implements ScrubVerbs {
 						...state.scrubs,
 						[section1.record.scrubId]: {
 							...scrub,
-							chains: scrub.chains.map((c) =>
-								!chainOver(c) && c.oldId === section1.chain.oldId
-									? {
-											...(recorded ? withSnapshot(c, recorded) : c),
-											sessions,
-											phase
-										}
-									: c
-							)
+							chains: scrub.chains.map((c) => (!chainOver(c) && c.oldId === section1.chain.oldId ? opened : c))
 						}
 					}
 				});
@@ -6681,7 +6588,7 @@ export class ScrubService implements ScrubVerbs {
 				otp: section1.otpAudit,
 				marker: undefined,
 				phaseChanged: phase !== chain.phase,
-				chain: { ...chain, sessions, phase }
+				chain: opened
 			};
 		});
 	}
@@ -6845,25 +6752,23 @@ export class ScrubService implements ScrubVerbs {
 		throw new ScrubRefusal(`The reservation expired at ${r.expiresAt}. The code was not checked. Reserve again.`, { scrub: context });
 	}
 
-	/**
-	 * Run one GitHub read for an open, OUTSIDE the store mutex; a failure voids the
-	 * reservation (a short section, never across I/O) and refuses. After the code was used the
-	 * refusal carries the code's result.
-	 */
-	private async readForOpen<T>(
+	/** A read a waiting approval rests on: any failure, a refusal included, voids it. */
+	private async approvalRead<T>(
 		reservationId: string,
 		context: ScrubAudit,
 		read: () => Promise<T>,
-		message: (err: string) => string,
-		otpAudit?: OtpAudit
+		message: (err: string) => string
 	): Promise<T> {
-		try {
-			return await read();
-		} catch (err) {
-			await this.voidAndRefuse(reservationId, message(errMessage(err)), context, otpAudit);
-		}
-		// Unreachable: voidAndRefuse always throws.
-		throw new Error("unreachable");
+		const got = await readNow(read);
+		if ("read" in got) return got.read;
+		return this.voidAndRefuse(reservationId, message(got.text), context);
+	}
+
+	/** A read an action needs: any failure refuses it. */
+	private async actionRead<T>(context: ScrubAudit, read: () => Promise<T>, message: (err: string) => string): Promise<T> {
+		const got = await readNow(read);
+		if ("read" in got) return got.read;
+		throw new ScrubRefusal(message(got.text), { scrub: context });
 	}
 
 	/**
@@ -7518,9 +7423,14 @@ export class ScrubService implements ScrubVerbs {
 						`the chain's recorded name is not owner/repo (${scope.chain.oldName}) — the record stays attempted. Remove the repo at the name, or retire the chain.`,
 						{ scrub: context }
 					);
-				const listed = await this.ownerListHas(oldOwner, scope.chain.oldId, scope.chain.ownerType);
+				const where = await whereIs(
+					this.gh,
+					{ owner: oldOwner, id: scope.chain.oldId, name: scope.chain.oldName, ownerType: scope.chain.ownerType },
+					{ name: "free" }
+				);
 				const retrySpent = (scope.chain.delete.retries ?? 0) >= 1;
-				if (!(listed.complete && !listed.present))
+				const listed = where.list;
+				if (where.is !== "gone")
 					throw new ScrubRefusal(
 						`${this.unconfirmedDeleteWhy(
 							listed.present,
@@ -7948,14 +7858,16 @@ export class ScrubService implements ScrubVerbs {
 			{ scrub: context },
 			() => github.identity(fullName),
 			"repo_delete: ",
-			"The reservation is still pending and nothing was spent; give the code again."
+			"code"
 		);
-		if (!identity || identity.fullName.toLowerCase() !== fullName.toLowerCase())
-			return refuse(`the repo could not be read as ${fullName} for the delete`);
+		const approved = approvedOf(r);
+		const still = stillApproved(approved, { repo: repoFact(identity) });
+		const moved = changedNames(still);
+		if (!identity || moved.includes("name")) return refuse(`the repo could not be read as ${fullName} for the delete`);
 		// Check 2's core: the live id is the RESERVED id (the reserve validated it against
 		// the chain's old id) — a delete never runs against a different repo, and this
 		// refuses before the code is spent.
-		if (identity.id !== r.repoId) return refuse(`the live repo is id ${identity.id}, not the reserved id ${r.repoId}`);
+		if (moved.includes("id")) return refuse(`the live repo is id ${identity.id}, not the reserved id ${r.repoId}`);
 		const ids = this.repoIds();
 		if (!ids) return refuse("the repo ids are not resolved (the id gate passed, but the closure raced) — refusing fail closed");
 		if (identity.id === ids.holdingId || ids.protectedIds.has(identity.id))
@@ -7982,7 +7894,7 @@ export class ScrubService implements ScrubVerbs {
 			{ scrub: context },
 			() => github.allIssues(fullName),
 			"repo_delete: ",
-			"The reservation is still pending and nothing was spent; give the code again."
+			"code"
 		);
 		if (issues.count > 0) return refuse(`the repo still has at least ${issues.count} issue(s) — repo_delete needs zero`);
 		// (4) The destruction set has not grown.
@@ -7991,13 +7903,13 @@ export class ScrubService implements ScrubVerbs {
 			{ scrub: context },
 			() => readForUse(github, fullName, r.repoId),
 			"repo_delete: ",
-			"The reservation is still pending and nothing was spent; give the code again."
+			"code"
 		);
 		// Should-fix 2: a capped read cannot prove "not grown" — checked first, it is the
 		// more precise refusal.
 		const unknownText = unknownDestructionText(destruction);
 		if (unknownText) return refuse(`the destruction read ${unknownText}, so the set cannot be compared`);
-		if (destructionGrown(r.destructionSet, destruction))
+		if (stillApproved(approved, { set: destruction }).is !== "same")
 			return refuse("the destruction set grew since the reserve — reserve again so the user sees the new set");
 		const pullCount = destruction.pullRequests ?? 0;
 		const livePulls = await this.readOrRefuse(
@@ -8005,20 +7917,14 @@ export class ScrubService implements ScrubVerbs {
 			{ scrub: context },
 			() => this.readPulls(github, fullName, pullCount),
 			"repo_delete: ",
-			"The reservation is still pending and nothing was spent; give the code again."
+			"code"
 		);
 		const pullsWhy = pullListRefusal(chain, pullCount, livePulls);
 		if (pullsWhy) return refuse(pullsWhy);
 		// (5) npm: a provenance repo needs its ack recorded first — re-read live (M3).
 		if (chain.delete.attempted === null) {
 			const provWhy = this.provenanceRefusal(
-				await this.readOrRefuse(
-					"the npm provenance",
-					{ scrub: context },
-					() => github.npmProvenance(fullName),
-					"repo_delete: ",
-					"The reservation is still pending and nothing was spent; give the code again."
-				),
+				await this.readOrRefuse("the npm provenance", { scrub: context }, () => github.npmProvenance(fullName), "repo_delete: ", "code"),
 				fullName,
 				chain
 			);
@@ -8040,7 +7946,7 @@ export class ScrubService implements ScrubVerbs {
 				{ scrub: context },
 				() => github.identity(fullName),
 				"repo_delete: ",
-				"The reservation is still pending and nothing was spent; give the code again."
+				"code"
 			);
 			if (stillThere && stillThere.id !== r.repoId)
 				return refuse(
@@ -8051,13 +7957,7 @@ export class ScrubService implements ScrubVerbs {
 				// (round-2 item 1) — a package attested after the ack must not be deleted
 				// unacked. The confirm branch (the repo gone) skips it: nothing is left to ack.
 				const provWhy = this.provenanceRefusal(
-					await this.readOrRefuse(
-						"the npm provenance",
-						{ scrub: context },
-						() => github.npmProvenance(fullName),
-						"repo_delete: ",
-						"The reservation is still pending and nothing was spent; give the code again."
-					),
+					await this.readOrRefuse("the npm provenance", { scrub: context }, () => github.npmProvenance(fullName), "repo_delete: ", "code"),
 					fullName,
 					chain
 				);
@@ -8067,9 +7967,14 @@ export class ScrubService implements ScrubVerbs {
 				// Round-DC: the name 404s, but the NAME is not proof — the confirm needs the
 				// old id absent from the owner's complete repo list.
 				const chainForType = scrub.chains.find((c) => !chainOver(c) && c.oldId === r.repoId);
-				const listed = await this.ownerListHas(r.owner, r.repoId, chainForType?.ownerType);
+				const where = await whereIs(
+					this.gh,
+					{ owner: r.owner, id: r.repoId, name: `${r.owner}/${r.repo}`, ownerType: chainForType?.ownerType },
+					{ name: "free" }
+				);
 				const retrySpent = (chainForType?.delete.retries ?? 0) >= 1;
-				if (!(listed.complete && !listed.present))
+				const listed = where.list;
+				if (where.is !== "gone")
 					await this.voidAndRefuse(
 						r.id,
 						`${this.unconfirmedDeleteWhy(
@@ -8231,7 +8136,7 @@ export class ScrubService implements ScrubVerbs {
 		const ackPhase = phaseRefusal("npm_ack", chain.phase);
 		if (ackPhase !== undefined) return refuse(ackPhase);
 		// The registry is read first: an ack that leaves a package out no longer covers it, and a new one may be given.
-		const live = await this.readForOpen(
+		const live = await this.approvalRead(
 			r.id,
 			context,
 			() => this.gh.npmProvenance(`${r.owner}/${r.repo}`),
@@ -8239,10 +8144,12 @@ export class ScrubService implements ScrubVerbs {
 		);
 		if (ackCovers(chain.npmAck, live)) return refuse("the npm ack is already recorded");
 		// A package attested since the reserve would make the ack short: refused before the code is used.
-		const leftOut = packagesLeftOut(r.packages ?? [], live);
+		const approved = approvedOf(r);
+		const covered = stillApproved(approved, { provenance: live });
+		const leftOut = changedNames(covered);
 		if (leftOut.length > 0) return refuse(this.ackShortText(`${r.owner}/${r.repo}`, leftOut));
 		// The destruction set has not grown since the reserve (§3b: every consuming call).
-		const destruction = await this.readForOpen(
+		const destruction = await this.approvalRead(
 			r.id,
 			context,
 			() => this.gh.destructionSet(`${r.owner}/${r.repo}`, r.repoId),
@@ -8251,7 +8158,7 @@ export class ScrubService implements ScrubVerbs {
 		// Should-fix 2: a capped read cannot prove "not grown" either.
 		const unknownText = unknownDestructionText(destruction);
 		if (unknownText) return refuse(`the destruction read ${unknownText}, so the set cannot be compared`);
-		if (destructionGrown(r.destructionSet, destruction))
+		if (stillApproved(approved, { set: destruction }).is !== "same")
 			return refuse("the destruction set grew since the reserve — reserve again so the user sees the new set");
 		// Every check on the saved state, the approval used and the ack recorded, in one section: a
 		// repeated call can't end it in between. PC (design #291 §4c): a halt recorded since the
@@ -8445,8 +8352,7 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(moveBeforeRepo(this.resolveSentScope(this.mustRead(), action, scope).chain, settled.move), {
 				scrub: context
 			});
-		const identity = await this.readForOpen(
-			"repo_create",
+		const identity = await this.actionRead(
 			context,
 			() => this.gh.identity(scope.chain.oldName),
 			(err) => `the repo could not be read (${err})`
@@ -8516,8 +8422,7 @@ export class ScrubService implements ScrubVerbs {
 				const refund = await this.refundBudget(scope, scope.session, "create");
 				const note = wasRefunded(refund) ? "" : `; the create was refused (the name exists), and ${refund}`;
 				if (note) console.error(`gh-broker: repo_create${note}`);
-				const there = await this.readForOpen(
-					"repo_create",
+				const there = await this.actionRead(
 					context,
 					() => this.gh.identity(scope.chain.oldName),
 					(e) => `the repo could not be read (${e})${note}`
@@ -8556,8 +8461,7 @@ export class ScrubService implements ScrubVerbs {
 		// Definite success: the returned id is the proof, verified — the read requires that
 		// id AND the marker. A failed verification read is uncertain (the retry adopts); a
 		// failed verification halts `create-unproven`.
-		const proof = await this.readForOpen(
-			"repo_create",
+		const proof = await this.actionRead(
 			context,
 			() => this.gh.repoFacts(scope.chain.oldName),
 			(err) => `the created repo could not be verified (${err})`
@@ -8944,22 +8848,19 @@ export class ScrubService implements ScrubVerbs {
 			// IS the chain's — finish the quieting and the description restore. The
 			// emptiness is re-checked too (round-5 L-b): the reads are cheap, and a repo
 			// that grew between the proven record and this call is not the repo we proved.
-			const commits = await this.readForOpen(
-				action,
+			const commits = await this.actionRead(
 				context,
 				() => this.gh.commitCount(chain.oldName),
 				(err) => `the repo's commits could not be read (${err})`
 			);
 			if (commits > 0) throw await halt(`it has commits already (the repo is not empty)`);
-			const issues = await this.readForOpen(
-				action,
+			const issues = await this.actionRead(
 				context,
 				() => this.gh.allIssues(chain.oldName),
 				(err) => `the repo's issues could not be read (${err})`
 			);
 			if (issues.count > 0) throw await halt(`it has ${issues.count} issue(s) already`);
-			const pulls = await this.readForOpen(
-				action,
+			const pulls = await this.actionRead(
 				context,
 				() => this.gh.pullCount(chain.oldName),
 				(err) => `the repo's PR count could not be read (${err})`
@@ -8973,8 +8874,7 @@ export class ScrubService implements ScrubVerbs {
 		// The facts read is RETRYABLE, not a halt (round-4 L6): a failed read says nothing
 		// about the repo — the retry re-reads it (and a repo that vanished between the
 		// reads recovers as a fresh attempt).
-		const facts = await this.readForOpen(
-			action,
+		const facts = await this.actionRead(
 			context,
 			() => this.gh.repoFacts(chain.oldName),
 			(err) => `the repo could not be inspected (${err})`
@@ -9007,15 +8907,13 @@ export class ScrubService implements ScrubVerbs {
 		// so nothing can run on it before the quieting that follows `proven`. Actions is
 		// NOT part of the proof — the create can't turn it off, so the broker's own repo
 		// always starts with Actions on.
-		const commits = await this.readForOpen(
-			action,
+		const commits = await this.actionRead(
 			context,
 			() => this.gh.commitCount(chain.oldName),
 			(err) => `the repo's commits could not be read (${err})`
 		);
 		if (commits > 0) throw await halt(`it has commits already (the repo is not empty)`);
-		const issues = await this.readForOpen(
-			action,
+		const issues = await this.actionRead(
 			context,
 			() => this.gh.allIssues(chain.oldName),
 			(err) => `the repo's issues could not be read (${err})`
@@ -9024,8 +8922,7 @@ export class ScrubService implements ScrubVerbs {
 		// The emptiness is zero issues AND PRs (design #291 §4c, PC): the issues read
 		// deliberately skips PRs (§5's zero-issue delete check wants that), so the PRs —
 		// which share the number sequence the walk is about to fill — are counted here.
-		const pulls = await this.readForOpen(
-			action,
+		const pulls = await this.actionRead(
 			context,
 			() => this.gh.pullCount(chain.oldName),
 			(err) => `the repo's PR count could not be read (${err})`
@@ -9098,8 +8995,7 @@ export class ScrubService implements ScrubVerbs {
 				{ scrub: context }
 			);
 		// B1: the live repo must be the chain's recorded new id.
-		const live = await this.readForOpen(
-			action,
+		const live = await this.actionRead(
 			context,
 			() => this.gh.identity(scope.chain.oldName),
 			(err) => `the repo could not be read (${err})`
@@ -10212,8 +10108,7 @@ export class ScrubService implements ScrubVerbs {
 			);
 		// Past its own phase the onboarding entry runs again only while no run of it has succeeded.
 		const onboarded = dispatchLater(entry, scope.chain.phase)
-			? await this.readForOpen(
-					action,
+			? await this.actionRead(
 					context,
 					() => this.onboardingOk(scope.chain),
 					(err) => `the onboarding run could not be read (${err})`
@@ -10230,8 +10125,7 @@ export class ScrubService implements ScrubVerbs {
 		// entry dispatches the org repo the config names.
 		const targetRepo = entry.repo === "<session>" ? scope.chain.oldName : entry.repo;
 		// The ref is the target repo's default branch, read live — never caller-supplied.
-		const ref = await this.readForOpen(
-			action,
+		const ref = await this.actionRead(
 			context,
 			() => this.gh.defaultBranch(targetRepo),
 			(err) => `the target repo's default branch could not be read (${err})`
@@ -10241,8 +10135,7 @@ export class ScrubService implements ScrubVerbs {
 		// which needs the session repo's OWN default branch set first (design §4c, Order
 		// steps 6 and 9: default_branch before the onboarding dispatches).
 		if (entry.repoInput && entry.repo !== "<session>") {
-			const sessionBranch = await this.readForOpen(
-				action,
+			const sessionBranch = await this.actionRead(
 				context,
 				() => this.gh.defaultBranch(scope.chain.oldName),
 				(err) => `the session repo's default branch could not be read (${err})`
@@ -10353,10 +10246,14 @@ export class ScrubService implements ScrubVerbs {
 		const added = asRecords(liveKinds.labels).filter((l) => l.default === true && !wanted.has(String(l.name).toLowerCase()));
 		if (added.length > 0) liveKinds.labels = asRecords(liveKinds.labels).filter((l) => !added.includes(l));
 		const extra = added.map((l) => String(l.name));
-		for (const [kind, value] of Object.entries(snapshotKinds)) {
-			// actions is compared too: the restore applied the snapshot's permissions.
-			diff[kind] = this.sameKind(value, liveKinds[kind]) ? "match" : "mismatch";
-		}
+		// actions is compared too: the restore applied the snapshot's permissions.
+		const found = differences(
+			snapshotKinds,
+			liveKinds,
+			Object.keys(snapshotKinds).map((kind) => ({ name: kind, of: (side: Record<string, unknown>) => side[kind], same: sameKind }))
+		);
+		const differing = new Set([...found.changed, ...found.unread.map((row) => row.name)]);
+		for (const kind of Object.keys(snapshotKinds)) diff[kind] = differing.has(kind) ? "mismatch" : "match";
 		// The rulesets and branch protection exist only after onboarding; whatever is
 		// present goes on manual.md (the design: "any difference goes on manual.md").
 		// The checked response-field reader (defined beside the diff below).
@@ -10390,158 +10287,6 @@ export class ScrubService implements ScrubVerbs {
 			},
 			audit: { ...context, target: scope.chain.oldName }
 		};
-	}
-
-	/** Whether one snapshot kind equals its live read — match or mismatch, never values.
-	 * Both sides run through the same identity-free projection first: server-assigned ids,
-	 * node ids, urls and timestamps (and list order) are not the setting, and comparing
-	 * them raw would report every kind as a mismatch. */
-	private sameKind(snapshot: unknown, live: unknown): boolean {
-		return JSON.stringify(this.projectKind(snapshot)) === JSON.stringify(this.projectKind(live));
-	}
-
-	/** The identity-free shape one kind's value is compared in. The live read and the
-	 * stored snapshot carry the same raw shapes (the same reader produced both), so one
-	 * projection covers both sides. */
-	private projectKind(value: unknown): unknown {
-		// The checked field reader over unknown values (the shared asRecord, imported).
-		const at = (v: unknown, key: string): unknown => asRecord(v)?.[key];
-		const list = (v: unknown): Array<Record<string, unknown>> =>
-			Array.isArray(v) ? v.filter((i): i is Record<string, unknown> => typeof i === "object" && i !== null) : [];
-		const sorted = (items: Array<Record<string, unknown>>, key: string): Array<Record<string, unknown>> =>
-			[...items].sort((a, b) => String(a[key] ?? "").localeCompare(String(b[key] ?? "")));
-		if (Array.isArray(value)) {
-			// The array kinds: project each item to its identity-free fields.
-			const items = list(value);
-			if (items.length > 0 && items.every((i) => typeof i.property_name === "string"))
-				return sorted(
-					items.map((p) => ({ property_name: p.property_name, value: p.value ?? null })),
-					"property_name"
-				);
-			if (items.length > 0 && items.every((i) => typeof i.slug === "string"))
-				return sorted(
-					items.map((t) => ({ slug: t.slug ?? null, permission: t.permission ?? null })),
-					"slug"
-				);
-			if (items.length > 0 && items.every((i) => typeof i.login === "string"))
-				return sorted(
-					items.map((c) => ({ login: c.login ?? null, role_name: c.role_name ?? null })),
-					"login"
-				);
-			if (items.length > 0 && items.every((i) => typeof i.config === "object"))
-				return sorted(
-					items.map((h) => ({ ...hookForm(h), active: h.active })),
-					"url"
-				);
-			if (items.length > 0 && items.every((i) => typeof i.title === "string"))
-				return sorted(
-					items.map((m) => ({ title: m.title, state: m.state ?? null, due_on: m.due_on ?? null, description: textOf(m.description) })),
-					"title"
-				);
-			if (items.length > 0 && items.every((i) => typeof i.name === "string" && i.color !== undefined))
-				return sorted(items.map(labelForm), "name");
-			if (items.length > 0 && items.every((i) => typeof i.name === "string" && (i.detail !== undefined || i.variables !== undefined)))
-				return sorted(
-					items.map((e) => {
-						const detail = isRecord(e.detail) ? e.detail : {};
-						// The SAME correctly-read fields the restore applies: the wait timer and
-						// the reviewers come from protection_rules[], the branch policies keep
-						// their type, and the secrets are a count only.
-						const rules = Array.isArray(detail.protection_rules)
-							? isRecordArray(detail.protection_rules)
-								? detail.protection_rules
-								: []
-							: [];
-						// The SAME correctly-read fields the restore applies: the wait timer in
-						// minutes from the wait_timer rule, and the reviewers mapped from
-						// reviewers[{type, reviewer:{id}}] to the body's {type, id} shape.
-						let waitTimer: unknown = null;
-						let preventSelfReview = false;
-						let reviewers: unknown = null;
-						for (const rule of rules) {
-							if (rule.type === "wait_timer" && typeof rule.wait_timer === "number") waitTimer = rule.wait_timer;
-							if (rule.type === "required_reviewers") {
-								// prevent_self_review rides the required_reviewers rule (the docs' GET
-								// shape) — the SAME field the restore applies.
-								if (rule.prevent_self_review === true) preventSelfReview = true;
-								if (Array.isArray(rule.reviewers))
-									reviewers = rule.reviewers.flatMap((r) => {
-										const reviewer = isRecord(r) && isRecord(r.reviewer) ? r.reviewer : undefined;
-										// One without an id can't be mapped: it stays in, so it shows as a difference.
-										const id = typeof reviewer?.id === "number" ? reviewer.id : null;
-										return [{ type: isRecord(r) && r.type === "Team" ? "Team" : "User", id }];
-									});
-							}
-						}
-						const vars = list(at(e.variables, "variables")).map((v) => ({ name: at(v, "name") ?? null, value: at(v, "value") ?? null }));
-						const policies = e.branchPolicies
-							? list(at(e.branchPolicies, "branch_policies"))
-									.map((p) => ({ name: at(p, "name") ?? null, type: at(p, "type") ?? null }))
-									.sort((a, b) => String(a.name).localeCompare(String(b.name)))
-							: undefined;
-						return {
-							name: e.name,
-							wait_timer: waitTimer,
-							prevent_self_review: preventSelfReview,
-							reviewers,
-							deployment_branch_policy: detail.deployment_branch_policy ?? null,
-							can_admins_bypass: detail.can_admins_bypass !== false,
-							other_rules: otherRules(rules),
-							variables: vars.sort((a, b) => String(a.name).localeCompare(String(b.name))),
-							secretCount: e.secretCount ?? null,
-							branchPolicies: policies
-						};
-					}),
-					"name"
-				);
-			return items;
-		}
-		if (typeof value === "object" && value !== null) {
-			const v = isRecord(value) ? value : {};
-			if ("total_count" in v && "variables" in v)
-				return {
-					variables: list(v.variables)
-						.map((x) => ({ name: at(x, "name") ?? null, value: at(x, "value") ?? null }))
-						.sort((a, b) => String(a.name).localeCompare(String(b.name)))
-				};
-			if ("permissions" in v || "selected_actions" in v) {
-				const permissions = isRecord(v.permissions) ? v.permissions : {};
-				const out: Record<string, unknown> = {
-					permissions: {
-						enabled: permissions.enabled ?? null,
-						allowed_actions: permissions.allowed_actions ?? null,
-						sha_pinning_required: permissions.sha_pinning_required === true
-					}
-				};
-				if (v.selected_actions !== undefined) {
-					const selected = isRecord(v.selected_actions) ? v.selected_actions : {};
-					out.selected_actions = {
-						github_owned_allowed: selected.github_owned_allowed === true,
-						verified_allowed: selected.verified_allowed === true,
-						patterns_allowed: Array.isArray(selected.patterns_allowed) ? selected.patterns_allowed.map(String).sort() : []
-					};
-				}
-				return out;
-			}
-			// meta / features: their known keys, in a fixed shape. `private` and `visibility` are never restored.
-			const keys = [
-				"description",
-				"homepage",
-				"has_issues",
-				"is_template",
-				"web_commit_signoff_required",
-				"has_wiki",
-				"has_projects",
-				"has_discussions"
-			];
-			if (keys.some((k) => k in v)) {
-				const out: Record<string, unknown> = {};
-				for (const k of keys) if (k in v) out[k] = k === "description" || k === "homepage" ? textOf(v[k]) : (v[k] ?? null);
-				return out;
-			}
-			return v;
-		}
-		return value; // default_branch: a string
 	}
 
 	/** `finish` (design §4c): close the chain. Refused unless every moved-out node is
@@ -11034,8 +10779,7 @@ export class ScrubService implements ScrubVerbs {
 		context: ScrubAudit
 	): Promise<RepoIdentity> {
 		this.requireCreateDone(scope, context);
-		const live = await this.readForOpen(
-			action,
+		const live = await this.actionRead(
 			context,
 			() => this.gh.identity(scope.chain.oldName),
 			(err) => `the repo could not be read (${err})`
@@ -11122,8 +10866,7 @@ export class ScrubService implements ScrubVerbs {
 			const name = scope.chain.oldName;
 			refuseUnlessPrivate(await repoPrivacy(scope.chain, async () => repo), name, action, privateAgain(name, action), context);
 			// The node must live on holding (N1) — a node that moved elsewhere is refused.
-			const node = await this.readForOpen(
-				action,
+			const node = await this.actionRead(
 				context,
 				() => this.gh.issueNodeById(sourceNodeId),
 				(err) => `the issue's node could not be read (${err})`
@@ -11404,8 +11147,7 @@ export class ScrubService implements ScrubVerbs {
 		// §4c) keys on the ORIGINAL comment's id, which the caller names and the marker's
 		// authenticator (HMAC-keyed by the chain's nonce, never carrying it) binds — two
 		// same-text comments are two different originals, so both post.
-		const comments = await this.readForOpen(
-			action,
+		const comments = await this.actionRead(
 			context,
 			() => this.gh.issueComments(scope.chain.oldName, landedNumber),
 			(err) => `the issue's comments could not be read (${err})`
@@ -11602,7 +11344,7 @@ export class ScrubService implements ScrubVerbs {
 			const newId = this.requireCreateDone(scope, context);
 			await this.requireNewIdentity(scope, action, context);
 			const read = <T>(what: () => Promise<T>): Promise<T> =>
-				this.readForOpen(action, context, what, (err) => `the notice could not be read (${err})`);
+				this.actionRead(context, what, (err) => `the notice could not be read (${err})`);
 			const node = await read(() => this.gh.issueNodeById(notice.nodeId));
 			if (node) {
 				gone = node.repoDatabaseId !== newId;
@@ -11674,8 +11416,7 @@ export class ScrubService implements ScrubVerbs {
 		// The reads run before the spend: a failure costs nothing. A node that is GONE was
 		// our placeholder (design #291 §4c): an earlier attempt's delete landed — record it
 		// as deleted instead of wedging the walk on a refusal.
-		const nodeRead = await this.readForOpen(
-			action,
+		const nodeRead = await this.actionRead(
 			context,
 			() => this.gh.issueNodeById(node),
 			(err) => `the placeholder's node could not be read (${err})`
@@ -11697,8 +11438,7 @@ export class ScrubService implements ScrubVerbs {
 			});
 			return { result: { deleted: node, recovered: true, phase }, audit: context };
 		}
-		const metaRead = await this.readForOpen(
-			action,
+		const metaRead = await this.actionRead(
 			context,
 			() => this.gh.issueMeta(scope.chain.oldName, nodeRead.number),
 			(err) => `the placeholder's metadata could not be read (${err})`
@@ -11772,8 +11512,7 @@ export class ScrubService implements ScrubVerbs {
 		// The node must live on holding (N1). A gone node whose archive exists is the crash
 		// recovery: the delete landed, the record marks rebuilt. The read runs BEFORE the
 		// spend, so a failure here costs nothing.
-		const nodeRead = await this.readForOpen(
-			action,
+		const nodeRead = await this.actionRead(
 			context,
 			() => this.gh.issueNodeById(node),
 			(err) => `the original's node could not be read (${err})`
@@ -11956,8 +11695,7 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`issue #${other}'s landing is not recorded — the walk has not reached it`, { scrub: context });
 			// original is the parent; value names the child. The child's numeric id is
 			// what the sub-issue API takes (POST /repos/{owner}/{repo}/issues/{n}/sub_issues).
-			const child = await this.readForOpen(
-				action,
+			const child = await this.actionRead(
 				context,
 				() => this.gh.issueAt(scope.chain.oldName, otherLanded.landedNumber),
 				(err) => `the child issue could not be read (${err})`
@@ -11968,8 +11706,7 @@ export class ScrubService implements ScrubVerbs {
 		} else if (field === "issue_type") {
 			const type = typeof rawArgs.value === "string" ? rawArgs.value : undefined;
 			if (!type) throw new ScrubRefusal("relink issue_type needs the type's name as its value", { scrub: context });
-			const types = await this.readForOpen(
-				action,
+			const types = await this.actionRead(
 				context,
 				() => this.gh.orgIssueTypes(this.orgOf(scope.chain.oldName)),
 				(err) => `the org's issue types could not be read (${err})`
@@ -11979,8 +11716,7 @@ export class ScrubService implements ScrubVerbs {
 		} else if (field === "labels") {
 			const names = Array.isArray(rawArgs.value) ? rawArgs.value.filter((v): v is string => typeof v === "string") : [];
 			if (names.length === 0) throw new ScrubRefusal("relink labels needs the label names as its value", { scrub: context });
-			const labelRows = await this.readForOpen(
-				action,
+			const labelRows = await this.actionRead(
 				context,
 				() => this.gh.labels(scope.chain.oldName),
 				(err) => `the repo's labels could not be read (${err})`
@@ -11993,8 +11729,7 @@ export class ScrubService implements ScrubVerbs {
 		} else if (field === "milestone") {
 			const title = typeof rawArgs.value === "string" ? rawArgs.value : undefined;
 			if (!title) throw new ScrubRefusal("relink milestone needs the milestone's title as its value", { scrub: context });
-			const milestones = await this.readForOpen(
-				action,
+			const milestones = await this.actionRead(
 				context,
 				() => this.gh.milestones(scope.chain.oldName),
 				(err) => `the repo's milestones could not be read (${err})`
@@ -12128,8 +11863,7 @@ export class ScrubService implements ScrubVerbs {
 		if (!landed) throw new ScrubRefusal(`issue #${original}'s landing is not recorded — the walk has not reached it`, { scrub: context });
 		await this.requireNewIdentity(scope, action, context);
 		// The default branch must exist (the push has happened) before any text is edited.
-		const branch = await this.readForOpen(
-			action,
+		const branch = await this.actionRead(
 			context,
 			() => this.gh.defaultBranch(scope.chain.oldName),
 			(err) => `the repo's default branch could not be read (${err})`
@@ -12139,8 +11873,7 @@ export class ScrubService implements ScrubVerbs {
 		let current: string | null;
 		if (commentId !== undefined) {
 			// The comment must belong to the transferred-back issue.
-			const commentIssue = await this.readForOpen(
-				action,
+			const commentIssue = await this.actionRead(
 				context,
 				() => this.gh.commentIssue(scope.chain.oldName, commentId),
 				(err) => `the comment could not be read (${err})`
@@ -12149,15 +11882,13 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`comment ${commentId} does not belong to issue #${original}'s landing (#${landed.landedNumber})`, {
 					scrub: context
 				});
-			current = await this.readForOpen(
-				action,
+			current = await this.actionRead(
 				context,
 				() => this.gh.commentBody(scope.chain.oldName, commentId),
 				(err) => `the comment's body could not be read (${err})`
 			);
 		} else {
-			current = await this.readForOpen(
-				action,
+			current = await this.actionRead(
 				context,
 				() => this.gh.issueBody(scope.chain.oldName, landed.landedNumber),
 				(err) => `the issue's body could not be read (${err})`
@@ -12189,8 +11920,7 @@ export class ScrubService implements ScrubVerbs {
 						scrub: context
 					}
 				);
-			const exists = await this.readForOpen(
-				action,
+			const exists = await this.actionRead(
 				context,
 				() => this.gh.commitResolves(scope.chain.oldName, now.token),
 				(err) => `the commit check failed (${err})`
@@ -12317,15 +12047,4 @@ export class ScrubService implements ScrubVerbs {
 				{ scrub: context }
 			);
 	}
-}
-
-/** The session a consumed open reservation buys: fixed times, the budgets as declared, the share fixed at reserve. */
-function buildSession(reservation: ScrubReservation & { kind: "open" }, now: number): SessionRecord {
-	return {
-		openedAt: iso(now),
-		expiresAt: iso(now + reservation.sessionLengthSeconds * 1000),
-		declared: { ...reservation.budgets },
-		remaining: { ...reservation.budgets },
-		globalShare: reservation.globalShare
-	};
 }

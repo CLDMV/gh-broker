@@ -72,6 +72,7 @@ import {
 	uncheckedNote,
 	sameChain
 } from "../scrub/reservations.ts";
+import { goneFromList } from "../scrub/reads.ts";
 import { couldBeFrom, sourcePlace, theTransferred, type ListedIssue, type ScrubGithub } from "../scrub/github.ts";
 import { secondOf } from "../scrub/narrow.ts";
 import { effectiveNow, phaseStep, type ArchiveIdentity } from "../scrub/types.ts";
@@ -899,7 +900,7 @@ async function repoToSearch(d: ScrubDeps, chain: ChainRecord): Promise<number | 
 /** GitHub answers 404 for a repo the token can't see too: the owner's list has to lack it as well. */
 async function requireOffOwnerList(d: ScrubDeps, chain: ChainRecord, id: number, consequence: string): Promise<void> {
 	const listed = await d.ownerListHas(chain.oldName, id, chain.ownerType);
-	if (listed.present || !listed.complete)
+	if (!goneFromList(listed))
 		throw new Error(
 			`${chain.oldName} answers 404, but the recreated repo (id ${id}) ${listed.present ? "is still in the owner's repo list" : "could not be shown gone: the owner's repo list changed between two reads"} — ${consequence}`
 		);

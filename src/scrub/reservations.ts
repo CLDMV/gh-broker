@@ -619,33 +619,27 @@ export function unknownDestructionText(set: DestructionSet): string | null {
 	return `${set.unread?.[key] ?? "hit the walk cap"} — ${key} is unknown`;
 }
 
-export function destructionGrown(before: DestructionSet, after: DestructionSet): boolean {
-	for (const key of DESTRUCTION_COUNTS) {
-		// Shown only: growth in these two never fails a consume or a draw.
-		if (key === "stars" || key === "watchers") continue;
-		const a = before[key];
-		const b = after[key];
-		if (a === null || b === null) {
-			if (a !== b) return true;
-		} else if (b > a) return true;
-	}
-	for (const key of DESTRUCTION_FLAGS) if (!before[key] && after[key]) return true;
-	for (const key of keysOf(before.secrets)) {
-		const a = before.secrets[key];
-		const b = after.secrets[key];
-		if (a === null || b === null) {
-			if (a !== b) return true;
-		} else if (b > a) return true;
-	}
+/** Which fields grew, and which the read left unknown now: those are not compared. */
+export function grownFields(before: DestructionSet, after: DestructionSet): { grew: string[]; unknown: string[] } {
+	const grew: string[] = [];
+	const unknown: string[] = [];
+	const count = (name: string, a: number | null, b: number | null): void => {
+		if (b === null) unknown.push(name);
+		else if (a === null || b > a) grew.push(name);
+	};
+	// Shown only: growth in these two never fails a consume or a draw.
+	for (const key of DESTRUCTION_COUNTS) if (key !== "stars" && key !== "watchers") count(key, before[key], after[key]);
+	for (const key of DESTRUCTION_FLAGS) if (!before[key] && after[key]) grew.push(key);
+	for (const key of keysOf(before.secrets)) count(`secrets.${key}`, before.secrets[key], after.secrets[key]);
 	// Environment secret identities are `<environment>/<name>`, and a secret name never
 	// holds a "/". A recorded entry without one is a bare name from state saved by an older
 	// version: it cannot be compared with the live entries, so it never passes as unchanged
 	// and the reservation must be made again.
-	if (before.identities?.secrets?.environment?.some((id) => !id.includes("/"))) return true;
+	if (before.identities?.secrets?.environment?.some((id) => !id.includes("/"))) grew.push("secrets.environment");
 	// A release can turn immutable under the same id. Unreadable stops are a failed read, not growth. A set
 	// saved without stops is compared without them: an update restarts the broker, which ends its codes.
 	const approved = before.stops?.immutable;
-	if (approved && after.stops?.immutable.some((tag) => !approved.includes(tag))) return true;
+	if (approved && after.stops?.immutable.some((tag) => !approved.includes(tag))) grew.push("stops");
 	// The identity check (§3c): an entry holding an identity that wasn't recorded is
 	// growth, even at the same count. Stars and watchers have no identity list at all.
 	if (after.identities) {
@@ -653,15 +647,26 @@ export function destructionGrown(before: DestructionSet, after: DestructionSet):
 		const live = after.identities;
 		const check = (beforeList: string[] | undefined, liveList: string[] | undefined): boolean =>
 			liveList !== undefined && liveList.some((id) => !(beforeList ?? []).includes(id));
-		if (check(beforeIds?.forks, live.forks)) return true;
-		if (check(beforeIds?.releases, live.releases)) return true;
-		if (check(beforeIds?.deployKeys, live.deployKeys)) return true;
-		if (check(beforeIds?.packages, live.packages)) return true;
-		if (check(beforeIds?.securityAdvisories, live.securityAdvisories)) return true;
+		if (check(beforeIds?.forks, live.forks)) grew.push("forks");
+		if (check(beforeIds?.releases, live.releases)) grew.push("releases");
+		if (check(beforeIds?.deployKeys, live.deployKeys)) grew.push("deployKeys");
+		if (check(beforeIds?.packages, live.packages)) grew.push("packages");
+		if (check(beforeIds?.securityAdvisories, live.securityAdvisories)) grew.push("securityAdvisories");
 		for (const secretKey of ["repo", "environment", "dependabot", "codespaces"] as const)
-			if (check(beforeIds?.secrets?.[secretKey], live.secrets?.[secretKey])) return true;
+			if (check(beforeIds?.secrets?.[secretKey], live.secrets?.[secretKey])) grew.push(`secrets.${secretKey}`);
 	}
-	return false;
+	return { grew: [...new Set(grew)], unknown };
+}
+
+/** Whether anything grew, a field known before and unknown now included. */
+export function destructionGrown(before: DestructionSet, after: DestructionSet): boolean {
+	const { grew, unknown } = grownFields(before, after);
+	const known = (name: string): boolean => {
+		const [group, key] = name.split(".");
+		if (group === "secrets") return keysOf(before.secrets).some((k) => k === key && before.secrets[k] !== null);
+		return DESTRUCTION_COUNTS.some((k) => k === name && before[k] !== null);
+	};
+	return grew.length > 0 || unknown.some(known);
 }
 
 export { PACKAGE_NAME_RE, SESSION_RE, isPackageName };
@@ -802,6 +807,8 @@ export function batchResultLines(args: {
 	/** scrub.batchGrantSeconds: the grant window the approved code buys. */
 	grantSeconds: number;
 	perItem: (index: number) => string;
+	/** Lines under a repo's own line. */
+	under?: (index: number) => string[];
 	/** Said once, after the repo lines of a delete. */
 	notes?: string[];
 }): string[] {
@@ -822,7 +829,7 @@ export function batchResultLines(args: {
 	];
 	if (args.step === "open") lines.push("point of no return: the first issue transfer out. Abort renumbers returned issues.");
 	if (args.step === "delete") lines.push("Each delete still runs only once that repo's scrub has reached moved-out with zero issues.");
-	args.items.forEach((item, i) => lines.push(`${i + 1}. ${item.name} (id ${item.id})${args.perItem(i)}`));
+	args.items.forEach((item, i) => lines.push(`${i + 1}. ${item.name} (id ${item.id})${args.perItem(i)}`, ...(args.under?.(i) ?? [])));
 	if (args.step === "delete") lines.push(ROOT_ONLY, ...(args.notes ?? []));
 	lines.push(`END OF LIST (${n} repos)`);
 	return lines;
@@ -930,6 +937,22 @@ export function publicNote(identity: { private?: boolean; fork?: boolean } | und
 		: " This repo is public: abort can bring issues back only after you make it private, which erases its stars and watchers and detaches its public forks.";
 }
 
+const BLOCKS = ["settled", "words", "lost", "byHand", "unknown"] as const;
+export type Blocks = Partial<Record<(typeof BLOCKS)[number], string[]>>;
+const BLOCK_CHARS = 40_000;
+
+/** The lines of each approval text's blocks, in their one order, each escaped. Past the limit for all of them
+ * together nothing is reserved: nothing is ever cut. */
+export function blockLines(blocks: Blocks[]): string[][] {
+	const lines = blocks.map((b) => BLOCKS.flatMap((name) => (b[name] ?? []).map(escapeText)));
+	const size = lines.flat().reduce((sum, line) => sum + line.length, 0);
+	if (size > BLOCK_CHARS)
+		throw new Error(
+			`The approval would need ${size.toLocaleString("en-US")} characters, and ${BLOCK_CHARS.toLocaleString("en-US")} is the most that stays readable. Nothing was reserved.`
+		);
+	return lines;
+}
+
 /** The reserve result (design #291 §3b, R1): the three first lines, then the detail. */
 export function reserveResult(input: {
 	reservation: ScrubReservation;
@@ -946,8 +969,11 @@ export function reserveResult(input: {
 	waits?: (repoId: number) => string[];
 	/** Each item's {@link recordedForDelete}, by index; a single delete's is the first. */
 	recorded?: string[][] | undefined;
+	/** Each item's further lines, by index; a single approval's are the first. */
+	blocks?: Blocks[] | undefined;
 }): { summary: string[]; detail: Record<string, unknown> } {
 	const { reservation, identity } = input;
+	const blocks = blockLines(input.blocks ?? []);
 	const detail: Record<string, unknown> = {
 		kind: reservation.kind,
 		reservation: { id: reservation.id, createdAt: reservation.createdAt, expiresAt: reservation.expiresAt },
@@ -986,6 +1012,7 @@ export function reserveResult(input: {
 			expiresAt: reservation.expiresAt,
 			grantSeconds: input.grantSeconds ?? 0,
 			perItem,
+			under: (i) => blocks[i] ?? [],
 			notes: marked.length > 0 ? [discussionsLine(marked.every((m) => m === "off") ? "off" : "unknown")] : []
 		});
 		detail.step = reservation.step;
@@ -1043,12 +1070,21 @@ export function reserveResult(input: {
 		reservation.kind === "delete"
 			? [rootProvenance(reservation.npmProvenance, reservation.npm?.note), ROOT_ONLY, ...(off ? [discussionsLine(off)] : [])]
 			: [];
-	// A further session's text says where the scrub stands instead of what deleting the repo loses.
+	// A further session's text says where the scrub stands instead of what deleting the repo loses. What a delete it
+	// leads to has to accept, and what couldn't be looked at, are said all the same (#385).
+	const tags = reservation.destructionSet.stops?.immutable ?? [];
+	const stops = [
+		...(tags.length > 0 && identity.id === reservation.repoId ? [immutableTagsText(tags)] : []),
+		...(unchecked ? [unchecked.trim()] : [])
+	];
 	const summary = further
-		? [line1, further.matter, `${line3.slice(0, -1)}, and only after reading the lines below.`, ...further.rest]
+		? [line1, further.matter, `${line3.slice(0, -1)}, and only after reading the lines below.`, ...further.rest, ...stops]
 		: [line1, line2, line3];
 	// What root recorded comes last.
 	const first = input.recorded?.[0] ?? [];
 	const recorded = first.length > 0 ? [`Recorded by root in ${identity.fullName}:`, ...first] : [];
-	return { summary: [...summary, ...deletion, ...recorded], detail };
+	// Root's two delete lines go with what is lost, after what is settled and the words.
+	const own = blocks[0] ?? [];
+	const lead = (input.blocks?.[0]?.settled?.length ?? 0) + (input.blocks?.[0]?.words?.length ?? 0);
+	return { summary: [...summary, ...own.slice(0, lead), ...deletion, ...own.slice(lead), ...recorded], detail };
 }

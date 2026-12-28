@@ -388,3 +388,45 @@ export async function collectList<R extends keyof Endpoints>(
 	if (!read.clean) throw new Error(`${String(route)} ${read.capped ? `has more than ${pages * 100} items` : read.why}`);
 	return read.rows;
 }
+
+/** A response header, in either spelling, off the error or off its response. */
+function headerOf(err: unknown, name: string, spelled: string): unknown {
+	const raw = (isRecord(err) && isRecord(err.response) ? err.response.headers : undefined) ?? (isRecord(err) ? err.headers : undefined);
+	const headers = isRecord(raw) ? raw : {};
+	return headers[name] ?? headers[spelled];
+}
+
+const retryAfterOf = (err: unknown): unknown => headerOf(err, "retry-after", "Retry-After");
+
+/** Whether a 403 is a rate limit. GitHub marks one with a retry-after or x-ratelimit-remaining: 0 header, or a
+ * secondary-rate-limit message (https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api). */
+export function isLimit403(err: unknown): boolean {
+	const remaining = headerOf(err, "x-ratelimit-remaining", "X-RateLimit-Remaining");
+	return retryAfterOf(err) !== undefined || remaining === "0" || remaining === 0 || /rate limit/i.test(errMessage(err));
+}
+
+/** Why a read failed. `until` is when a limit ends, in milliseconds. */
+export type Unread = { why: "limit" | "token" | "forbidden" | "missing" | "noanswer"; until?: number };
+
+/** Whether a value stands for a failed read. A value's own `unread` field, as a destruction set's reasons, is not that. */
+export const isUnread = (value: unknown): value is { unread: Unread } =>
+	isRecord(value) && isRecord(value.unread) && typeof value.unread.why === "string";
+
+export function whyUnread(err: unknown): Unread {
+	const status = errStatus(err);
+	const list: unknown[] = isRecord(err) && Array.isArray(err.graphqlErrors) ? err.graphqlErrors : [];
+	const types = list.map((e) => (isRecord(e) ? e.type : undefined));
+	const forbidden = types.includes("FORBIDDEN");
+	// The mark is the node read's own: any of its errors was a limit.
+	const marked = isRecord(err) && err.rateLimited === true;
+	if (marked || status === 429 || (status === 403 && isLimit403(err)) || (types.includes("RATE_LIMITED") && !forbidden)) {
+		const after = Number(retryAfterOf(err) ?? Number.NaN);
+		const reset = Number(headerOf(err, "x-ratelimit-reset", "X-RateLimit-Reset") ?? Number.NaN);
+		const until = Number.isFinite(after) ? Date.now() + after * 1000 : reset * 1000;
+		return Number.isFinite(until) ? { why: "limit", until } : { why: "limit" };
+	}
+	if (status === 401) return { why: "token" };
+	if (status === 403 || forbidden) return { why: "forbidden" };
+	if (status === 404 || types.includes("NOT_FOUND")) return { why: "missing" };
+	return { why: "noanswer" };
+}
