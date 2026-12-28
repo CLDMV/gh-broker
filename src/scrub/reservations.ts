@@ -35,7 +35,7 @@ import type {
 	SessionRecord
 } from "./types.ts";
 import { effectiveNow } from "./types.ts";
-import { keysOf } from "./narrow.ts";
+import { keysOf, secondOf } from "./narrow.ts";
 import { escapeText } from "../escape-text.ts";
 
 /** One step, in ms. */
@@ -156,6 +156,23 @@ export function endChain(chain: ChainRecord, phase: "finished" | "aborted", stat
  * (`pending:`), or rebuilt while the original is still there. */
 export function issuesInHolding(chain: ChainRecord): Array<[string, ChainRecord["movedOut"][string]]> {
 	return Object.entries(chain.movedOut).filter(([, m]) => m.resolution === "in-holding" || m.resolution === "rebuilt-pending");
+}
+
+/** Every node any chain has on record. None of them can be what another pending record turned into. */
+export function recordedNodes(state: ScrubState): Set<string> {
+	const keys = Object.values(state.scrubs).flatMap((s) => s.chains.flatMap((c) => Object.keys(c.movedOut)));
+	return new Set(keys.filter((k) => !k.startsWith("pending:")));
+}
+
+/** The `pending:` records other than `own`, on any chain, of an issue created in that second: one transferred issue
+ * could be any of theirs as well. Whatever repo their chain names, as an issue can carry more than one transfer. */
+export function pendingAt(state: ScrubState, createdAt: string, own: readonly string[]): string[] {
+	const second = secondOf(createdAt, "the recorded creation time");
+	const records = Object.values(state.scrubs).flatMap((s) => s.chains.flatMap((c) => Object.entries(c.movedOut)));
+	return records
+		.filter(([k]) => k.startsWith("pending:") && !own.includes(k))
+		.filter(([, m]) => m.createdAt && secondOf(m.createdAt, "a record's creation time") === second)
+		.map(([k]) => k);
 }
 
 /** A retired chain that left something behind: issues, or the settings of a repo whose delete was sent. */
