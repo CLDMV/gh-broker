@@ -42,6 +42,12 @@ const identities = (h: H, over: Record<string, Record<string, unknown> | undefin
 		...over
 	};
 	vi.mocked(h.github.identity).mockImplementation(async (name: string) => all[name] as never);
+	// What a public repo's opening reads and sends.
+	Object.assign(h.github, {
+		readProtection: vi.fn(async () => ({ value: [] })),
+		mayChangeVisibility: vi.fn(async () => true),
+		makePrivate: vi.fn(async () => {})
+	});
 };
 const pullStates = (h: H, live: Record<string, string>) => {
 	const set = READ_SET({ pullRequests: Object.keys(live).length });
@@ -174,9 +180,8 @@ describe("a first open", () => {
 	const open = (at: Record<string, unknown>) => single("open", (h) => identities(h, repo(at)));
 
 	it.each<[string, Record<string, unknown>, Record<string, unknown>, string]>([
-		["private, now public", { private: true }, { private: false }, "The approval didn't say that the repo is public."],
-		["public, now a public fork", { private: false }, { private: false, fork: true }, "what abort can still do"],
-		["a public fork, now public", { private: false, fork: true }, { private: false }, "what abort can still do"]
+		["private, now public", { private: true }, { private: false }, "the approval didn't say what making it private costs"],
+		["public, now a public fork", { private: false }, { private: false, fork: true }, "GitHub can't make a public fork private"]
 	])("is void when %s", async (_name, before, after, words) => {
 		const { h, consume } = await open(before);
 		identities(h, repo(after));
@@ -543,7 +548,7 @@ describe("a batch approve", () => {
 			"a repo made public",
 			"open",
 			(h) => identities(h, isPublic),
-			"item 2 (example-org/clean): The approval didn't say that the repo is public."
+			"item 2 (example-org/clean): The repo is public now, and the approval didn't say what making it private costs."
 		],
 		[
 			"provenance on the second item",
@@ -630,7 +635,7 @@ describe("a batch approve", () => {
 			return;
 		}
 		await expect(draw("clean")).rejects.toThrow(
-			"The approval didn't say that the repo is public. Reserve again and read the new text. The item is dropped;"
+			"The repo is public now, and the approval didn't say what making it private costs. Reserve again. The item is dropped;"
 		);
 		expect(item().status).toBe("dropped");
 		expect(h.readState().scrubs["scrub-1"]!.chains).toEqual([]);

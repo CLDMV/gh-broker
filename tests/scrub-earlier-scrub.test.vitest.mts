@@ -79,7 +79,7 @@ function aborting(left: Moved, phase: ChainRecord["phase"]) {
 	const t = served(stored(current, left, "an earlier scrub"), {
 		issueNodeById: vi.fn(async () => undefined),
 		issuesAt: vi.fn(async () => [listed("node-new", OLD_ID, HOLDING_ID)]),
-		identity: vi.fn(async () => ({ id: OLD_ID, fullName: REPO }))
+		identity: vi.fn(async () => ({ id: OLD_ID, fullName: REPO, private: true }))
 	});
 	return { ...t, abort: () => t.h.call(actionArgs({ action: "abort" })) };
 }

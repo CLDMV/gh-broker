@@ -104,7 +104,7 @@ function setup(over: Over = {}) {
 		issueOrigin: over.origin ?? fitting,
 		holdingIssuesAt: over.holdingAt ?? (async () => []),
 		issuesAt: over.repoAt ?? (async () => []),
-		identity: over.identity ?? (async () => ({ id: start.newId ?? start.oldId, fullName: REPO })),
+		identity: over.identity ?? (async () => ({ id: start.newId ?? start.oldId, fullName: REPO, private: true })),
 		ownerListHas: over.ownerList ?? (async () => ({ present: false, complete: true }))
 	};
 	const config = { otp: { statePath: join(h.dir, "otp.json") }, scrub: { holdingRepo: HOLDING } } as never;

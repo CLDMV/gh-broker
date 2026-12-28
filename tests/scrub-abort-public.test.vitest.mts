@@ -32,8 +32,8 @@ afterAll(() => {
 const REPO = "example-org/repo";
 const OTHER = "example-org/other";
 const PUBLIC =
-	" This repo is public: abort can bring issues back only after you make it private, which erases its stars and watchers and detaches its public forks.";
-const FORK = " This repo is a public fork, which can't be made private: once an issue is moved out, abort can't bring it back.";
+	" This repo is public. When its session opens, the broker makes it private, before any issue moves. Its stars and watchers are gone for good then, its public forks are cut off from it and stay public, and its website goes offline. If the website has a domain of its own, remove the domain's DNS entry first, or somebody else can claim it. If somebody makes it public during the scrub, the broker makes it private again. It becomes public again only with an approval of its own.";
+const PRIVATE = " If somebody makes it public during the scrub, the broker makes it private again.";
 const REFUSED = "GitHub doesn't transfer issues from a private repo to a public one. Nothing was moved back and nothing was spent.";
 
 const NOTHING = {
@@ -56,6 +56,12 @@ const NOTHING = {
 
 type Live = { id: number; fullName: string; private?: boolean; fork?: boolean };
 
+/** What an opening's reserve reads of a public repo. */
+const openingReads = () => ({
+	readProtection: vi.fn(async () => ({ value: [] })),
+	mayChangeVisibility: vi.fn(async () => true)
+});
+
 const movedOut = (count: number): ChainRecord["movedOut"] =>
 	Object.fromEntries(
 		Array.from({ length: count }, (_, i) => [`node-${i + 1}`, { originalNumber: i + 1, resolution: "in-holding" as const }])
@@ -75,6 +81,7 @@ function setup(over: Partial<ChainRecord>, live: Partial<Live> = { private: fals
 		identity,
 		transferNode,
 		issueNodeById,
+		...openingReads(),
 		destructionSet: vi.fn(async () => NOTHING)
 	} as never);
 	Object.assign(h.service, { repoIds: () => ({ holdingId: 22, protectedIds: new Set<number>() }) });
@@ -168,6 +175,7 @@ describe("issue_transfer_back to a public recreated repo", () => {
 
 describe("the approval of an open", () => {
 	const answer = (h: ReturnType<typeof batchHarness>, repos: Record<string, Partial<Live> & { id: number }>): void => {
+		Object.assign(h.github, openingReads());
 		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async (name: string) =>
 			repos[name] ? { fullName: name, ...repos[name] } : undefined
 		);
@@ -176,8 +184,7 @@ describe("the approval of an open", () => {
 
 	it.each<[string, Partial<Live>, string]>([
 		["a public repo", { private: false }, PUBLIC],
-		["a public fork", { private: false, fork: true }, FORK],
-		["a private repo", { private: true }, ""]
+		["a private repo", { private: true }, PRIVATE]
 	])("says what abort can do for %s", async (_name, live, note) => {
 		const h = batchHarness({ chains: [] });
 		answer(h, { [REPO]: { id: 11, ...live } });
@@ -201,7 +208,7 @@ describe("the approval of an open", () => {
 		})) as { summary: string[] };
 		const line = (name: string): string => out.summary.find((l) => l.includes(`${name} (id `))!;
 		expect(line(REPO).endsWith(PUBLIC)).toBe(true);
-		expect(line(OTHER)).not.toContain("public");
+		expect(line(OTHER)).not.toContain("This repo is public");
 	});
 
 	it.each<[string, Partial<ChainRecord>, string]>([
