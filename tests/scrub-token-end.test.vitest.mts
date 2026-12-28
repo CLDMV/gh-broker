@@ -141,12 +141,10 @@ describe("what is said about it", () => {
 		]);
 	});
 
-	it("is taken back by an answer that names no end, not by a refusal", () => {
+	it.each([false, true])("is kept when a later answer names no end (answered: %s)", (answered) => {
 		const ends = ending(NOW + DAY);
-		ends.note("scrub", {}, false);
+		ends.note("scrub", {}, answered);
 		expect(ends.report(NOW)).toHaveLength(1);
-		ends.note("scrub", {}, true);
-		expect(ends.report(NOW)).toStrictEqual([]);
 	});
 });
 

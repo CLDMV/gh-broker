@@ -45,12 +45,12 @@ export class TokenEnds {
 	/** What was said of the last refusal of scrub's own token, until it answers again. */
 	refused: string | undefined;
 
-	/** One answer's headers. A refusal names no end, so only an answer that isn't one takes a date back. */
+	/** One answer's headers. An answer that names no end takes none back: a token keeps its end for life, and a new
+	 * token comes with a new start. */
 	note(token: ScrubToken, headers: unknown, answered: boolean): void {
 		if (answered && token === "scrub") this.refused = undefined;
 		const end = tokenEnd(headers);
 		if (end !== undefined) this.seen.set(token, end);
-		else if (answered) this.seen.delete(token);
 	}
 
 	private soon(now: number): Array<[ScrubToken, number]> {
