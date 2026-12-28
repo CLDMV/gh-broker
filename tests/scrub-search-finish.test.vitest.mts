@@ -1,0 +1,195 @@
+/** What is back after a scrub's move has to be searched before `finish`, which names what holds a listed word (#536). */
+
+import { afterAll, describe, expect, it, vi } from "vitest";
+import type { IssueHistory } from "../src/scrub/history.ts";
+import type { ChainRecord } from "../src/scrub/types.ts";
+import { listPrint, readList } from "../src/scrub/words-store.ts";
+import { chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture, T0 } from "./helpers/scrub-restore-harness.mts";
+
+afterAll(cleanRestoreDirs);
+
+/** A made-up word. */
+const WORD = "qzhost-alpha";
+const MINUTE = 60_000;
+
+type Seen = { repo?: number; text?: string; comments?: number; is?: IssueHistory };
+type Records = ChainRecord["movedOut"];
+
+const history = (node: string, { repo = 42, text = "clean", comments = 2 }: Seen): IssueHistory => ({
+	is: "read",
+	node,
+	number: 1,
+	repoId: repo,
+	createdAt: iso(T0),
+	places: [{ kind: "comment", text }],
+	counts: { comments, versions: 3, renames: 1 }
+});
+
+/** Issue 1 moved back, issue 2 rebuilt. */
+const BACK: Records = {
+	n1: { originalNumber: 1, resolution: "transferred-back", landedNumber: 1, landedNode: "new-1", createdAt: iso(T0) },
+	n2: { originalNumber: 2, resolution: "rebuilt", landedNumber: 2, createdAt: iso(T0) }
+};
+
+/** A chain that has nothing left to do but what `over` changes. */
+function setup(over: Partial<ChainRecord> = {}) {
+	const seen = new Map<string, Seen>();
+	const gh = {
+		issueHistories: vi.fn(async (ids: string[]) => ({
+			issues: new Map(ids.map((id) => [id, seen.get(id)?.is ?? history(id, seen.get(id) ?? {})] as const))
+		})),
+		issueNode: vi.fn(async () => ({ nodeId: "found", repoId: 42, createdAt: iso(T0) })),
+		issueNodes: vi.fn(async () => [])
+	};
+	const done = chain({
+		phase: "actions-on",
+		movedOut: BACK,
+		rebuilt: { "2": "new-2" },
+		snapshot: { ...chain().snapshot!, kinds: {}, orgSecretAccess: { actions: [], dependabot: [], variables: [] } },
+		secretAccess: { at: iso(T0), done: [] },
+		onboarding: { workflow: "org-onboarding.yml", repo: "example-org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) },
+		...over
+	});
+	const h = restoreHarness(scrubFixture([done]), gh);
+	Object.assign(h.service, { repoIds: () => ({ holdingId: 2 }) });
+	const act = async (action: string, args: Record<string, unknown> = {}): Promise<any> => h.call({ action, ...args });
+	const record = (): any => h.readState().scrubs["scrub-1"]!.chains[0];
+	const change = (more: Record<string, unknown>): void => {
+		const state = h.readState();
+		h.store.write({ ...state, scrubs: { "scrub-1": { ...state.scrubs["scrub-1"]!, chains: [{ ...record(), ...more }] } } });
+	};
+	/** The list is sent, which leaves no result behind, and approved as the delete's code will. */
+	const list = async (words = [WORD]): Promise<void> => {
+		await act("issue_search", { words, ...(words.length === 0 ? { reason: "nothing" } : {}) }).catch(() => undefined);
+		const held = record().words;
+		expect(held, "no list was saved").toBeDefined();
+		const file = readList(h.statePath, "scrub-1", 11, held.id)!;
+		change({ words: { ...held, approved: iso(T0), print: listPrint("nonce-1", file) } });
+	};
+	const status = async (): Promise<any> => (await act("session_status")).chains[0];
+	return { ...h, gh, seen, act, record, change, list, status };
+}
+
+describe("finish, on a chain with a word list", () => {
+	it("is refused until every issue that is back has been searched", async () => {
+		const t = setup();
+		await t.list();
+		await expect(t.act("finish")).rejects.toThrow(/#1, #2 .*not been searched since.*call issue_search/);
+		expect(t.record().phase).toBe("actions-on");
+	});
+
+	it("a result from before an issue came back doesn't count", async () => {
+		const t = setup({ movedOut: { n1: { originalNumber: 1, resolution: "in-holding" } }, rebuilt: {} });
+		await t.list();
+		t.seen.set("n1", { repo: 2 });
+		await t.act("issue_search");
+		t.clock.t += MINUTE;
+		await expect(t.act("issue_search")).resolves.toMatchObject({ searched: 1 });
+		t.change({ movedOut: { n1: BACK.n1 } });
+		await expect(t.act("finish")).rejects.toThrow(/not been searched since/);
+	});
+
+	it("isn't stopped by a hit or an unreadable issue, and names both", async () => {
+		const t = setup();
+		await t.list();
+		t.seen.set("new-1", { text: WORD });
+		t.seen.set("new-2", { is: { is: "unreadable", why: "a version is hidden" } });
+		await t.act("issue_search");
+		const named = { hits: [{ issue: 1, words: [1], in: ["comment"] }], unreadable: [{ issue: 2, why: "a version is hidden" }] };
+		await expect(t.status()).resolves.toMatchObject({ search: { ...named, notSearched: [] } });
+		await expect(t.act("finish")).resolves.toMatchObject({ phase: "finished", search: named });
+		expect(t.manual()).toContain("Issue #1 is back and holds a listed word in: comment. Look at it before you make the repo public.");
+		expect(t.manual()).toContain(
+			"Issue #2 is back and couldn't be read whole (a version is hidden). Look at it before you make the repo public."
+		);
+		expect(t.manual()).not.toContain(WORD);
+		await expect(t.status()).resolves.toMatchObject({ search: named });
+	});
+
+	it("is refused while the list isn't approved", async () => {
+		const t = setup();
+		await t.act("issue_search", { words: [WORD] }).catch(() => undefined);
+		await expect(t.act("finish")).rejects.toThrow(/word list.*isn't approved/);
+	});
+
+	it.each([
+		["without a list", undefined],
+		["with an empty one", [] as string[]]
+	])("goes on %s, and says nothing about a search", async (_name, words) => {
+		const t = setup();
+		if (words) await t.list(words);
+		await expect(t.status()).resolves.not.toHaveProperty("search");
+		const got = await t.act("finish");
+		expect(got).toMatchObject({ phase: "finished" });
+		expect(got).not.toHaveProperty("search");
+	});
+});
+
+describe("a landed issue whose node isn't on record", () => {
+	const moved = { originalNumber: 1, resolution: "transferred-back" as const, landedNumber: 7, createdAt: iso(T0) };
+
+	it.each([
+		["moved back", { movedOut: { n1: moved }, rebuilt: {} }, 42],
+		["rebuilt, stored empty", { movedOut: { n1: { ...moved, resolution: "rebuilt" as const } }, rebuilt: { "1": "" } }, 42],
+		["returned to the old repo", { movedOut: { n1: { ...moved, resolution: "returned" as const } }, rebuilt: {} }, 11],
+		["without a creation time", { movedOut: { n1: { ...moved, createdAt: undefined } }, rebuilt: {} }, 42]
+	])("is looked up by its number and saved: %s", async (_name, over, repo) => {
+		const t = setup(over);
+		t.gh.issueNode.mockResolvedValue({ nodeId: "found", repoId: repo, createdAt: iso(T0) });
+		await t.list();
+		t.seen.set("found", { repo });
+		await expect(t.act("issue_search")).resolves.toMatchObject({ searched: 1, notSearched: [] });
+		expect(t.gh.issueNode).toHaveBeenCalledWith("example-org/repo", 7);
+		const chain = t.record();
+		expect(over.rebuilt["1"] === "" ? chain.rebuilt["1"] : chain.movedOut.n1.landedNode).toBe("found");
+	});
+
+	it.each([
+		["another second", { repoId: 42, createdAt: iso(T0 + 1000) }],
+		["another repo", { repoId: 99, createdAt: iso(T0) }],
+		["a failed read", undefined]
+	])("stays unsearched on %s", async (_name, at) => {
+		const t = setup({ movedOut: { n1: moved }, rebuilt: {} });
+		if (at) t.gh.issueNode.mockResolvedValue({ nodeId: "found", ...at });
+		else t.gh.issueNode.mockRejectedValue(new Error("no answer"));
+		await t.list();
+		await expect(t.act("issue_search")).resolves.toMatchObject({ searched: 0, notSearched: [1] });
+		expect(t.record().movedOut.n1).not.toHaveProperty("landedNode");
+	});
+});
+
+describe("an answer while a second read is due", () => {
+	const held: Records = { n1: { originalNumber: 1, resolution: "in-holding" } };
+	const due = (minutes: number, count = 1): string => `Read, and to be read again after ${iso(T0 + minutes * MINUTE)}: ${count}.`;
+
+	it("says when, and asks for no call before", async () => {
+		const t = setup({ movedOut: held, rebuilt: {} });
+		await t.list();
+		t.seen.set("n1", { repo: 2 });
+		await expect(t.act("issue_search")).resolves.toMatchObject({
+			text: `searched 0 of 1: 0 hold a listed word, 0 can't be read. ${due(1)} Call it again after that.`
+		});
+	});
+
+	it("asks for a call at once when another issue needs one", async () => {
+		const t = setup({ movedOut: { ...held, n2: { ...BACK.n1!, originalNumber: 2 } }, rebuilt: {} });
+		await t.list();
+		t.seen.set("n1", { repo: 2 });
+		t.seen.set("new-1", { is: { is: "try again", why: "GitHub gave no answer", smallest: true } });
+		const got = await t.act("issue_search");
+		expect(got.text).toContain(`${due(1)} Call it again.`);
+	});
+
+	it("gives fewer comments their ten minutes", async () => {
+		const t = setup({ movedOut: held, rebuilt: {} });
+		await t.list();
+		t.seen.set("n1", { repo: 2 });
+		await t.act("issue_search");
+		t.clock.t += MINUTE;
+		await t.act("issue_search");
+		t.change({ movedOut: { n1: BACK.n1 } });
+		t.seen.set("new-1", { comments: 1 });
+		const got = await t.act("issue_search");
+		expect(got.text).toContain(`${due(11)} Call it again after that.`);
+	});
+});
