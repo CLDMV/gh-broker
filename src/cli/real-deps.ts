@@ -220,6 +220,8 @@ export function nodeSourceDeps(log: (m: string) => void): NodeSourceDeps {
 export function realDeps(): CliDeps {
 	let store: ReturnType<typeof stateStore> | undefined;
 	const states = (): ReturnType<typeof stateStore> => (store ??= stateStore({ uid: requireUid(SVC), gid: requireGid(SVC) }));
+	/** Root runs the scrub commands, and the daemon can't work in folders root owns. */
+	const storeDirs = (path: string): void => ensureStoreDirs(path, { uid: requireUid(SVC), gid: requireGid(SVC) });
 	/** The scrub GitHub client root's commands use (lock-clear's live count and the
 	 * marker read/write), built lazily from the config's scrub credential. */
 	let rootGithub: Promise<import("../scrub/github.ts").ScrubGithub> | undefined;
@@ -292,10 +294,11 @@ export function realDeps(): CliDeps {
 		// created AND CHOWNED to the service user first, so a first reset (run as root) can't
 		// leave root-owned folders that brick the daemon's own ensure with EPERM.
 		readStore: (path) => readScrubFile(path),
+		makeStoreDirs: storeDirs,
 		writeStore: (path, state, expected, aside) => {
 			// The 0700 archive folder (and the store file's folder, when this call creates it)
 			// go to the service user; the compare-and-swap rides in the writer's beforeRename.
-			ensureStoreDirs(path, { uid: requireUid(SVC), gid: requireGid(SVC) });
+			storeDirs(path);
 			writeScrubFile(path, state, { uid: requireUid(SVC), gid: requireGid(SVC) }, { expected, ...(aside ? { aside } : {}) });
 		},
 		rename: renameSync,

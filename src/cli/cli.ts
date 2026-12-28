@@ -72,6 +72,7 @@ Commands:
                              print the chain's settings snapshot, variable values and webhook URLs included
   scrub batch-revoke <grantId>
                              end one batch grant
+  scrub status [<chain>]     where every agent's scrubs stand, and the next command of what is stuck (reads only)
   scrub hand-over <scrub id or repo> --agent <user> --key <sha256>
                              give a scrub to another agent user and another key (only the key's hash is passed)
   connect <socket>           stdio bridge to an agent socket (runs as the agent user; the MCP entry uses it)`;
@@ -90,7 +91,8 @@ const COMMANDS: Record<string, string[]> = {
 		"show-archive",
 		"show-snapshot",
 		"batch-revoke",
-		"hand-over"
+		"hand-over",
+		"status"
 	],
 	upgrade: [],
 	connect: []

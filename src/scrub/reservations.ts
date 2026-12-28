@@ -238,6 +238,11 @@ export function owedLock(chain: ChainRecord, original: number): string {
 	return reason ? `${where}, reason ${reason}` : where;
 }
 
+/** Whether issue `number` is in holding or being moved there: a lock owed for it is owed as a matter of course. */
+export function inHolding(chain: ChainRecord, number: number): boolean {
+	return Object.values(chain.movedOut).some((m) => m.originalNumber === number && m.resolution === "in-holding");
+}
+
 /**
  * Where the lock the broker took off issue `number` is to be put back now, or undefined: nothing is owed, the issue
  * is in holding or being moved, or it can't be told where it is. A rebuilt copy is due only with `rebuilt`: it is
@@ -251,7 +256,7 @@ export function lockDue(
 	const owed = chain.unlocked?.[String(number)];
 	if (!owed) return undefined;
 	const records = Object.values(chain.movedOut).filter((m) => m.originalNumber === number);
-	if (records.some((m) => m.resolution === "in-holding")) return undefined;
+	if (inHolding(chain, number)) return undefined;
 	const [record] = records;
 	const due = (at: number | undefined) => (at === undefined ? undefined : { repo: chain.oldName, number: at, reason: owed.reason });
 	// With no record it never left, and with `returned` it is back: both in the original, which a delete ends.

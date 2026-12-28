@@ -88,6 +88,7 @@ import type { PullState } from "../core/verbs/scrub/snapshot.ts";
 import { crashPoint } from "./crash.ts";
 import { refuseRepoKind, type RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
+import { chainOutcomes, givenUpItems, itemView, rootShown, sessionView } from "./status.ts";
 import { acquiredAtOf, heldBy, markerRefusal, stateLockRefusal } from "./lock-check.ts";
 import { MARKER_TICK_MS, MarkerKeeper, markerSignature } from "./marker.ts";
 import type { SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
@@ -95,7 +96,6 @@ import { givenUp, SearchCantTell, type ScrubGithub } from "./github.ts";
 import { Pacer } from "./pacer.ts";
 import {
 	ACTIONS,
-	HALT_WAYS,
 	dispatchLater,
 	dispatchRefusal,
 	haltsOf,
@@ -132,7 +132,6 @@ import {
 	noticeText,
 	noticesToMake,
 	plannedWrites,
-	standIn,
 	numberKind,
 	openNotices,
 	pullListRefusal,
@@ -165,7 +164,10 @@ import { archiveHolds } from "./store.ts";
 import { furtherSessionText } from "./session-text.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
 import { batchList, comesBack, handLines, listBlocks, type Sources } from "./inventory.ts";
-import { errMessage, errStatus, isRecord, isRecordArray, iso } from "./narrow.ts";
+import { actionsOnRefusal, unreadWhy, waived, waiveRefusal, waiveWords, type RepoPrivacy } from "./settle.ts";
+
+export { restartedRecreate } from "./settle.ts";
+import { errMessage, errStatus, isRecord, isRecordArray, iso, secondOf } from "./narrow.ts";
 import {
 	changedNames,
 	approvedChange,
@@ -182,7 +184,7 @@ import { shownByList, ownerList, readNow, whenUnread, whereIs, whyText, type Sta
 import { differences, hookForm, labelForm, otherRules, sameKind } from "./compare.ts";
 import { customRoles, settingOf, snapshotRows, type Write } from "../core/verbs/scrub/settings.ts";
 import { isLimit403, whyUnread } from "../core/verbs/scrub/rest.ts";
-import { cleanHaltText, escapeText, scrubWords, sentence, UPSTREAM_LIMIT } from "../escape-text.ts";
+import { cleanHaltText, escapeText, sentence, UPSTREAM_LIMIT } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
 import {
 	afterConfirm,
@@ -224,7 +226,22 @@ import {
 	type Settled,
 	sentBack
 } from "./moves.ts";
-import { entryAfter, moreToRead, searchReport, searchTargets, toRead, withoutSearch, type Listed, type Paused } from "./search.ts";
+import {
+	backLines,
+	entryAfter,
+	isRebuilt,
+	issueName,
+	landedNodeOf,
+	resultFor,
+	moreToRead,
+	searchReport,
+	searchTargets,
+	standing,
+	toRead,
+	withoutSearch,
+	type Listed,
+	type Paused
+} from "./search.ts";
 import { wordFaults } from "./words.ts";
 import { savedList, takeWords, wordsInForce, type WordsFile } from "./words-store.ts";
 
@@ -683,10 +700,20 @@ function actionsWaived(chain: ChainRecord): boolean {
 }
 
 /** The kinds that give someone or something access to the repo. */
-const ACCESS_KINDS = ["meta", "features", "merge", "custom_properties", "variables", "environments", "webhooks", "collaborators", "teams"];
+export const ACCESS_KINDS = [
+	"meta",
+	"features",
+	"merge",
+	"custom_properties",
+	"variables",
+	"environments",
+	"webhooks",
+	"collaborators",
+	"teams"
+];
 
 /** The snapshot environments that have protection rules: access control, which only root may leave unapplied. */
-function protectedEnvironments(chain: Pick<ChainRecord, "snapshot">): string[] {
+export function protectedEnvironments(chain: Pick<ChainRecord, "snapshot">): string[] {
 	return snapshotRows("environments", chain.snapshot?.kinds.environments)
 		.filter((e) => {
 			const rules = asRecord(e.detail)?.protection_rules;
@@ -697,7 +724,7 @@ function protectedEnvironments(chain: Pick<ChainRecord, "snapshot">): string[] {
 
 /** The protected environments of a repo that was public: GitHub ignores or refuses their protection in a private
  * repo on most plans, so they wait until the recreated repo is public (#397). */
-function waitingEnvironments(chain: Pick<ChainRecord, "snapshot">): string[] {
+export function waitingEnvironments(chain: Pick<ChainRecord, "snapshot">): string[] {
 	return asRecord(chain.snapshot?.kinds.meta)?.private === false ? protectedEnvironments(chain) : [];
 }
 
@@ -780,7 +807,7 @@ function finishedLine(chain: ChainRecord): string {
 /** The reads a restore compares with. */
 type RestoreReads = Pick<ScrubGithub, "labels" | "milestones" | "defaultBranch" | "listVariables" | "listWebhooks">;
 
-const actionsSettings = (fullName: string): string => `https://github.com/${fullName}/settings/actions`;
+export const actionsSettings = (fullName: string): string => `https://github.com/${fullName}/settings/actions`;
 
 /** The org secrets and variables `secret_access` has nothing left to do for: granted, gone or waived. */
 function settledSecrets(chain: ChainRecord): Set<string> {
@@ -802,67 +829,10 @@ export function unsettledAccess(chain: ChainRecord): string[] {
 	];
 }
 
-/** The one failure of an item that counts: the last from trying it, else its read failure. */
-function lastFailure(chain: ChainRecord, kind: string, item: string): RestoreFailure | undefined {
-	const all = (chain.restoreFailures[kind] ?? []).filter((f) => f.item === item);
-	return all.filter((f) => f.kind !== "read").at(-1) ?? all.at(-1);
-}
-
-/** What a restore kind's failed read says. */
-const unreadWhy = (kind: string): string => `its ${kind === "default_branch" ? "branch" : "list"} could not be read`;
-
-/** Root's waive of one item as it is typed, with its reason's flag. A dash is looked for before the quoting; the flag
- * goes before a `--`. */
-const waiveWords = (chain: ChainRecord, kind: string, item: string, reason: string): string => {
-	const words = scrubWords([chain.oldName, kind, item]).map(shellQuote);
-	const args = words[0] === "--" ? [reason, ...words] : [...words, reason];
-	return `sudo gh-broker scrub waive ${args.join(" ")}`;
-};
-
 /** Whether a snapshot webhook had a secret: only such a hook leaves anything to do by hand. */
 function hasSecret(hook: Record<string, unknown>): boolean {
 	const secret = asRecord(hook.config)?.secret;
 	return typeof secret === "string" && secret.length > 0;
-}
-
-/** Who may waive what, for restore_waive and for root's waive: why this caller may not waive the item, or undefined. */
-export function waiveRefusal(
-	chain: ChainRecord,
-	kind: string,
-	item: string,
-	by: "agent" | "root",
-	/** What GitHub says of the repo now. A caller that words the way for a repo that stays private leaves it out. */
-	repo: RepoPrivacy = "private"
-): string | undefined {
-	const what = `"${item}" under ${kind}`;
-	const run = `"${waiveWords(chain, kind, item, "--reason <text>")}"`;
-	if (item === "actions:off") return `${what} can't be waived: it records that Actions could not be switched back off`;
-	if (by === "agent" && kind === "environments" && protectedEnvironments(chain).includes(item))
-		return `"${item}" is a protected environment (the snapshot's protection rules are access control) — waiving it needs ROOT: ${run}`;
-	// A restored environment of a repo that was public has no protection while the repo is private: root may give it up.
-	if (by === "root" && waiveNeedsPrivacy(chain, kind, item)) {
-		// Giving up is for a repo that stays private: a public one can simply have it restored.
-		if (repo === "public")
-			return `${what} is not root-waivable: ${chain.oldName} is public again, ${
-				restoredAndWaiting(chain, item)
-					? "and it is already restored, so nothing is left to do"
-					: "so it can be restored: have the agent run settings_restore for environments"
-			}`;
-		if (repo !== "private")
-			return `${what} is not root-waivable yet: whether ${chain.oldName} is private could not be read (${repo.unread}). Read again: once that is put right, run the command once more`;
-		if (restoredAndWaiting(chain, item)) return undefined;
-	}
-	const seen = lastFailure(chain, kind, item);
-	if (!seen)
-		return by === "root"
-			? `${what} is not root-waivable: the broker has recorded no failure for it`
-			: `the "item" given has no recorded 404/422 restore failure of this broker's under ${kind} — only what the broker saw fail can be waived`;
-	if (by === "root") return undefined;
-	if (kind === "actions" && (chain.restoreFailures.actions ?? []).some((f) => f.item === "actions:off"))
-		return `${what} needs ROOT to waive: switching Actions back off failed. Switch it off at ${actionsSettings(chain.oldName)}, then ${run}`;
-	if (kind !== "secret_access" && seen.kind === undefined && (seen.status === 404 || seen.status === 422)) return undefined;
-	const why = seen.kind === "read" ? unreadWhy(kind) : seen.kind === "mapping" ? "a mapping failure" : "recorded failure";
-	return `${what} needs ROOT to waive (${why}: status ${seen.status}) — ${run}`;
 }
 
 /** Whether some recorded failure is one restore_waive would take from the agent, and isn't waived yet. */
@@ -873,42 +843,6 @@ function skippable(chain: ChainRecord): boolean {
 		)
 	);
 }
-
-/** Why `actions` may not be waived now, or undefined. Both waives ask GitHub first: a call that timed out may have
- * switched Actions on. */
-export async function actionsOnRefusal(fullName: string, enabled: () => Promise<boolean>): Promise<string | undefined> {
-	const link = actionsSettings(fullName);
-	try {
-		if (!(await enabled())) return undefined;
-	} catch (err) {
-		return `the Actions setting of ${fullName} could not be read (${errMessage(err)}), so Actions may be on. Check it: ${link}`;
-	}
-	return `Actions is still on in ${fullName}. Switch it off first: ${link}`;
-}
-
-/** The chain with one waive recorded and its phase moved: both waives write this. */
-export function waived(chain: ChainRecord, kind: string, item: string, reason: string, by: "agent" | "root"): ChainRecord {
-	const items = [...(chain.waivedItems[kind] ?? []).filter((w) => w.item !== item), { item, reason, by }];
-	// A waive of `actions` has just read Actions as off, so a recorded failure to switch it off is over.
-	const restoreFailures =
-		kind === "actions"
-			? { ...chain.restoreFailures, actions: (chain.restoreFailures.actions ?? []).filter((f) => f.item !== "actions:off") }
-			: chain.restoreFailures;
-	return advance({ ...chain, waivedItems: { ...chain.waivedItems, [kind]: items }, restoreFailures });
-}
-
-const UNDONE: Record<string, string> = {
-	collaborators: "The collaborator has no access until someone adds them.",
-	teams: "The team has no access until someone adds it.",
-	environments: "It stays unprotected or missing until someone sets it up.",
-	webhooks: "Nothing is sent to the hook until someone creates it.",
-	variables: "Workflows don't have the variable until someone sets it.",
-	actions: "Actions stays off until someone switches it on.",
-	secret_access: "The repo can't use it until someone adds the repo to it."
-};
-
-/** What a repo is now; `unread` says why that isn't known. */
-export type RepoPrivacy = "private" | "public" | { unread: string };
 
 /** Whether the live repo at the chain's name is the one the chain recreated. */
 const isRecreated = (chain: Pick<ChainRecord, "newId">, live: { id: number }): boolean => live.id === chain.newId;
@@ -932,54 +866,6 @@ export async function repoPrivacy(
 	} catch (err) {
 		return { unread: errMessage(err) };
 	}
-}
-
-/** Whether {@link waiveRefusal} has to be told what the repo is now. */
-export function waiveNeedsPrivacy(chain: ChainRecord, kind: string, item: string): boolean {
-	return kind === "environments" && givenUpForPrivate(chain, item);
-}
-
-/** What happens to a given up item if the repo becomes public after all. */
-function ifPublicLater(chain: ChainRecord, item: string): string {
-	if (restoredAndWaiting(chain, item))
-		return "GitHub ignores its protection there; if the repo becomes public later, its protection counts again.";
-	const byHand = `If the repo becomes public later, set it up by hand: https://github.com/${chain.oldName}/settings/environments.`;
-	// A part's name has a "/" behind the environment's; until `finish` the restore still sends those.
-	if (!waitingEnvironments(chain).includes(item))
-		return `If the repo becomes public later, set it up by hand once the scrub is finished: https://github.com/${chain.oldName}/settings/environments.`;
-	return `GitHub ignores or refuses the protection there, and a workflow that names a missing environment creates it without protection. ${byHand} settings_restore leaves it alone.`;
-}
-
-/** Whether `item` is a restored environment whose protection waits for the repo to be public. */
-function restoredAndWaiting(chain: ChainRecord, item: string): boolean {
-	return (chain.restoreKinds.environments ?? []).includes(item) && waitingEnvironments(chain).includes(item);
-}
-
-/** Whether a waive of this environment item gives it up because the repo stays private: it was waiting, or it is a
- * restored environment whose protection GitHub ignores there. */
-function givenUpForPrivate(chain: ChainRecord, item: string): boolean {
-	if (!waitingEnvironments(chain).some((n) => item === n || item.startsWith(`${n}/`))) return false;
-	return restoredAndWaiting(chain, item) || lastFailure(chain, "environments", item)?.kind === "protected-env";
-}
-
-/** The environment items root gave up because the repo stays private, for `session_status`. */
-function givenUpItems(chain: ChainRecord): string[] {
-	const waived = (chain.waivedItems.environments ?? []).filter((w) => w.by === "root").map((w) => w.item);
-	try {
-		return waived.filter((item) => givenUpForPrivate(chain, item));
-	} catch {
-		// A snapshot that can't be read is shown by restoreComplete.
-		return [];
-	}
-}
-
-/** What root's waive of an access item or `actions` leaves undone, or undefined for any other kind. */
-export function staysUndone(chain: ChainRecord, kind: string, item: string): string | undefined {
-	if (!ACCESS_KINDS.includes(kind) && kind !== "actions" && kind !== "secret_access") return undefined;
-	if (kind === "environments" && givenUpForPrivate(chain, item))
-		return `waived ${kind} "${item}" on ${chain.oldName}: given up because the repo stays private. ${ifPublicLater(chain, item)}`;
-	const left = UNDONE[kind] ?? "It stays unset until someone sets it.";
-	return `waived ${kind} "${item}" on ${chain.oldName} (last failure: ${lastFailure(chain, kind, item)?.status}). ${left}`;
 }
 
 /** The way on from a repo that doesn't read as private; `ways` is what to do about a public one. */
@@ -1029,49 +915,6 @@ function dropActionsWaiver(chain: ChainRecord): ChainRecord {
 	return { ...dropActionsApplied(chain), waivedItems: { ...chain.waivedItems, actions: [] } };
 }
 
-/** Why a recreated repo that is gone can't be started over, or undefined. An issue moved back or rebuilt in it went
- * with it, and a halt about its numbers is cleared first. */
-export function restartRefusal(chain: ChainRecord): string | undefined {
-	const halts = haltsOf(chain);
-	const back =
-		Object.values(chain.movedOut).some((m) => ["transferred-back", "rebuilt-pending", "rebuilt"].includes(m.resolution)) ||
-		Object.keys(chain.rebuilt).length > 0 ||
-		halts.some((h) => h.kind === "shift" && !standIn(h.intent));
-	if (back)
-		return `the recreated repo at ${chain.oldName} had issues moved back or rebuilt in it, and they went with it — restore the repo on GitHub, or retire the chain: sudo gh-broker scrub retire ${shellQuote(chain.oldName)}`;
-	const numbers = halts.find((h) => HALT_WAYS[h.kind] === "--accept-shift");
-	if (numbers)
-		return `the chain at ${chain.oldName} still holds a ${numbers.kind} halt — clear it first: ${resumeCommand(chain.oldName, numbers.kind)}`;
-	return undefined;
-}
-
-/** The chain back in `deleted` for another `repo_create`: everything recorded about the recreated repo is dropped. The
- * create attempts stay. */
-export function restartedRecreate(chain: ChainRecord): ChainRecord {
-	// The notices went with the repo that is gone.
-	const { pulls: ___notices, ...kept } = chain;
-	return {
-		...kept,
-		phase: "deleted",
-		newId: null,
-		create: { attempted: null, confirmed: null, attempts: chain.create.attempts },
-		claim: null,
-		nextNumber: 1,
-		offset: 0,
-		foreign: [],
-		placeholders: [],
-		restoreKinds: {},
-		waivedItems: {},
-		restoreFailures: {},
-		secretAccess: null,
-		onboarding: null,
-		// A note of a switch on is about the recreated repo that is gone.
-		switching: null,
-		settingsDiffAt: null,
-		settingsDiff: null
-	};
-}
-
 /** When a switch on whose result isn't saved began, or undefined: every reader of the note asks here (#482). */
 export const actionsSwitch = (chain: ChainRecord): string | undefined => chain.switching?.actions;
 
@@ -1108,13 +951,6 @@ const placeIn = (text: string, offset: number): string => {
 	const before = text.slice(0, offset).split("\n");
 	return `line ${before.length}, character ${(before.at(-1)?.length ?? 0) + 1}`;
 };
-/** A grant's item as `pending` and `session_status` show it. */
-const itemView = (i: BatchGrantItem) => ({
-	name: i.name,
-	id: i.id,
-	status: i.status,
-	reason: i.reason === undefined ? null : cleanHaltText(i.reason)
-});
 /** Whether a reserve takes a loss on in `accept`; the check holds it to the names there are. */
 const acceptsTags = (accept: unknown): boolean => Array.isArray(accept) && accept.length > 0;
 
@@ -1347,8 +1183,12 @@ export class ScrubService implements ScrubVerbs {
 		switch (action) {
 			case "help":
 				return { result: { actions: SCRUB_ACTIONS }, audit: { action } };
-			case "session_status":
-				return { result: this.sessionStatus(caller), audit: { action } };
+			case "session_status": {
+				const marker = this.markers.status();
+				const state = this.mustRead();
+				const view = sessionView(state, caller.user, this.effectiveNow(state));
+				return { result: { ...view, ...(marker ? { marker } : {}) }, audit: { action } };
+			}
 			case "pending":
 				return this.pending(rawArgs, caller);
 			case "reserve":
@@ -4751,114 +4591,6 @@ export class ScrubService implements ScrubVerbs {
 			result: { reservation: { ...view, id: r.id }, grants },
 			audit: { action: "pending", ...(r.kind === "open" ? { scrubId: r.scrubId } : {}), session: r.session, target: `${r.owner}/${r.repo}` }
 		};
-	}
-
-	/** `session_status` (design #291 §3): the caller's chains — no connection id anywhere. */
-	private sessionStatus(caller: Caller): unknown {
-		const state = this.mustRead();
-		const now = this.effectiveNow(state);
-		const chains = [];
-		for (const scrub of Object.values(state.scrubs)) {
-			for (const chain of scrub.chains) {
-				if (chain.agent !== caller.user) continue;
-				const current = chain.sessions.at(-1);
-				const live = current && sessionIsLive(chain, current, state, now) ? current : undefined;
-				chains.push({
-					scrubId: scrub.scrubId,
-					repo: chain.oldName,
-					repoId: chain.oldId,
-					phase: chain.phase,
-					nextNumber: chain.nextNumber,
-					maxNumber: chain.maxNumber,
-					expiry: live ? iso(sessionLiveUntil(chain, live, state)) : null,
-					globalShare: live?.globalShare ?? null,
-					budgets: live
-						? Object.entries(live.declared).map(([name, declared]) => ({
-								name,
-								declared,
-								used: declared - (live.remaining[name] ?? 0),
-								remaining: live.remaining[name] ?? 0
-							}))
-						: [],
-					snapshotKinds: chain.snapshot ? Object.keys(chain.snapshot.kinds) : [],
-					restoreComplete: this.restoreCompleteShown(chain),
-					...(givenUpItems(chain).length > 0 ? { waived: { private: givenUpItems(chain) } } : {}),
-					secretAccessRun: chain.secretAccess !== null,
-					onboarding: chain.onboarding
-						? { workflow: chain.onboarding.workflow, runId: chain.onboarding.runId, bound: chain.onboarding.bound }
-						: null,
-					pendingReservation: this.pendingForChain(state, scrub.scrubId, chain),
-					...this.chainOutcomes(chain)
-				});
-			}
-		}
-		// The caller's grants (§3c), each with its items' statuses and reasons: only the
-		// grants whose recorded approving agent matches this Linux user (the agent is
-		// recorded at batch_approve).
-		const grants = state.grants
-			.filter((g) => g.agent === caller.user)
-			.map((g) => ({
-				grantId: g.grantId,
-				step: g.step,
-				scrubId: g.scrubId,
-				session: g.session,
-				expiresAt: g.expiresAt,
-				revoked: g.revoked ?? null,
-				items: g.items.map(itemView)
-			}));
-		const marker = this.markers.status();
-		return { chains, grants, ...(marker ? { marker } : {}) };
-	}
-
-	/**
-	 * The parts of a chain's report that say what has happened to it, shared by `session_status`
-	 * and the locked-out `otp_status` view so the two never drift (issue #361):
-	 * - `halts`: every halt the chain holds (the primary and the accumulated ones), the
-	 *   same set `isHalted` and `haltReason` read; empty when the chain is not halted.
-	 * - `npm`: whether the npm acknowledgement is recorded, and the packages it covers.
-	 * - `unresolved`: the `pending:` transfer records, transfer records whose outcome isn't settled yet; the next `issue_transfer_out` or `abort` settles them, and refuses, naming root's `resolve`, only if it can't; the delete refuses while any remain. They are not halts.
-	 * - `recreated`: the new repo's id once the create is PROVEN (the id and the proof
-	 *   stamp are written together); null while it is not started, attempted or ambiguous.
-	 * Halt reasons are broker-built text (names, numbers, node ids) and the quieting halt's
-	 * upstream error message; token-shaped strings are masked on the way out regardless.
-	 */
-	private chainOutcomes(chain: ChainRecord): {
-		halts: Array<{ kind: HaltRecord["kind"]; reason: string }>;
-		npm: { recorded: boolean; packages: string[] };
-		recreated: { id: number } | null;
-		unresolved: { count: number; items: Array<{ issue: number; node: string }> };
-		root?: { records: string[] };
-	} {
-		const halts = haltsOf(chain).map((h) => ({ kind: h.kind, reason: cleanHaltText(h.reason) }));
-		// A `pending:` record is normal during a transfer and is settled by the next
-		// issue_transfer_out or abort; it is not a halt, so it is reported apart from `halts`.
-		const pending = Object.entries(chain.movedOut)
-			.filter(([key]) => key.startsWith("pending:"))
-			.map(([key, record]) => ({ issue: record.originalNumber, node: key.slice("pending:".length) }));
-		return {
-			halts,
-			npm: { recorded: chain.npmAck !== null, packages: chain.npmAck ? [...chain.npmAck.packages] : [] },
-			recreated: chain.newId !== null && chain.create.confirmed !== null ? { id: chain.newId } : null,
-			unresolved: { count: pending.length, items: pending },
-			...this.rootShown(chain)
-		};
-	}
-
-	/** The chain's root records as a result carries them; absent where there are none. */
-	private rootShown(chain: ChainRecord): { root?: { records: string[] } } {
-		const records = rootRecords(chain).map((r) => r.line);
-		return records.length > 0 ? { root: { records } } : {};
-	}
-
-	/** The pending reservation's user-facing part for one chain, or null. Never the connection id. */
-	private pendingForChain(state: ScrubState, scrubId: string, chain: ChainRecord): Record<string, unknown> | null {
-		const r = state.reservation;
-		if (!r) return null;
-		const byName = `${r.owner}/${r.repo}`.toLowerCase() === chain.oldName.toLowerCase();
-		if (r.kind === "open") {
-			if (r.scrubId !== scrubId || !r.continuation || !byName) return null;
-		} else if (!byName) return null;
-		return { kind: r.kind, session: r.session, expiresAt: r.expiresAt };
 	}
 
 	/**
@@ -9638,23 +9370,6 @@ export class ScrubService implements ScrubVerbs {
 		}
 	}
 
-	/** `session_status` shows one chain's completeness; a snapshot that cannot be read shows
-	 * "unreadable" for that chain only, so one bad snapshot does not hide the others. */
-	private restoreCompleteShown(chain: ChainRecord): boolean | "unreadable" {
-		try {
-			requireReadableKinds(chain);
-			return this.restoreComplete(chain);
-		} catch {
-			return "unreadable";
-		}
-	}
-
-	/** The completeness rule (design §4c, settings_restore): every item of every snapshot
-	 * kind except `actions` is applied or waived. */
-	private restoreComplete(chain: ChainRecord): boolean {
-		return restoreCompleteOf(chain);
-	}
-
 	/** The item names one snapshot kind holds — what "applied or waived" is counted over.
 	 * Values never leave here; only names. */
 	/** Apply one kind's snapshot items, one call per item: a 404 or 422 (a team gone, a
@@ -10300,7 +10015,7 @@ export class ScrubService implements ScrubVerbs {
 					phase: chain.phase,
 					live: live !== undefined,
 					expiry: live ? iso(sessionLiveUntil(chain, live, state)) : null,
-					...this.chainOutcomes(chain)
+					...chainOutcomes(chain)
 				});
 			}
 		}
@@ -10702,8 +10417,17 @@ export class ScrubService implements ScrubVerbs {
 			);
 		if (chain.placeholders.length > 0)
 			throw new ScrubRefusal(`${chain.placeholders.length} placeholder(s) remain — delete them first`, { scrub: context });
+		// With a word list, every issue that is back has been searched where it is now (#536). A hit doesn't block.
+		const search = standing(chain);
+		// The findings may be from an earlier call, and the repo may have gone out of sight since.
+		if (search) await this.requireNewIdentity(scope, action, context);
+		if (search && search.notSearched.length > 0)
+			throw new ScrubRefusal(
+				`Not searched since they came back: ${search.notSearched.map((n) => issueName(chain, n)).join(", ")}. Call issue_search until all are searched, then finish`,
+				{ scrub: context }
+			);
 		this.requireReadableSnapshot(chain, context);
-		if (!this.restoreComplete(chain))
+		if (!restoreCompleteOf(chain))
 			throw new ScrubRefusal("not every restore item is applied or waived — settings_restore and restore_waive first", { scrub: context });
 		if (!chain.secretAccess) throw new ScrubRefusal("secret_access has not run", { scrub: context });
 		// A PARTIAL run (a mid-loop failure recorded some re-grants) is not done: every
@@ -10745,15 +10469,17 @@ export class ScrubService implements ScrubVerbs {
 					chain.oldName,
 					`${notices} pull request number(s) hold a notice issue: the texts were not brought back, and the broker keeps no copy of them`
 				);
+			for (const back of search ? backLines(chain, search) : []) this.manualLine(scope.scrub.scrubId, chain.oldName, back);
 			this.writeChain(state, scope2.scrub.scrubId, done);
 		});
 		return {
 			result: {
+				...(search ? { search: { hits: search.hits, unreadable: search.unreadable } } : {}),
 				finished: chain.oldName,
 				phase: "finished",
 				settings: line,
 				...(archive ? { archive: { until: archive.until } } : {}),
-				...this.rootShown(chain),
+				...rootShown(chain),
 				...(locks.relocked === undefined ? {} : { relocked: locks.relocked })
 			},
 			audit: { ...context, target: chain.oldName }
@@ -10778,7 +10504,7 @@ export class ScrubService implements ScrubVerbs {
 		if (typeof sent === "string") throw refused(sent);
 		const current = (): ChainRecord =>
 			this.resolveStartedScope(this.mustRead(), caller, action, scope, "Nothing was changed on GitHub by this call.").chain;
-		const chain = await this.store.run(() => {
+		let chain = await this.store.run(() => {
 			const before = current();
 			if (!sent) return before;
 			const state = this.mustRead();
@@ -10800,6 +10526,13 @@ export class ScrubService implements ScrubVerbs {
 		if (!file) throw refused("the saved word list of this repo is gone or damaged: send it again");
 		if (file.words.length === 0) return { result: { text: "the word list is empty: there is nothing to search for" }, audit: context };
 
+		// GitHub answers "not found" for everything in a repo the token can't see, which would be saved as findings.
+		if (chain.newId !== null) await this.requireNewIdentity({ ...scope, chain }, action, context);
+
+		const started = this.now();
+		const unfound = await this.findLanded(scope, chain, ref.id, started + SEARCH_CALL_MS);
+		chain = current();
+
 		// The repo's own issues count while it is there, so that one that is new shows up as not searched.
 		const list = async (): Promise<Listed[]> => {
 			if (chain.phase !== "snapshotted" && chain.phase !== "moved-out") return [];
@@ -10815,9 +10548,8 @@ export class ScrubService implements ScrubVerbs {
 		const words = { id: ref.id, words: file.words };
 		const repoOf = (where: SearchIn): number | null =>
 			where === "holding" ? this.holdingIdFor(action) : where === "new" ? chain.newId : chain.oldId;
-		const started = this.now();
 		let paused: Paused | undefined;
-		for (let at = 0; at < queue.length && !paused && this.now() - started < SEARCH_CALL_MS; at += SEARCH_BATCH) {
+		for (let at = 0; at < queue.length && !paused && (at === 0 || this.now() - started < SEARCH_CALL_MS); at += SEARCH_BATCH) {
 			const batch = queue.slice(at, at + SEARCH_BATCH);
 			const { issues, rate } = await this.gh.issueHistories(batch.map((target) => target.node));
 			const now = this.effectiveNow(this.mustRead());
@@ -10833,15 +10565,93 @@ export class ScrubService implements ScrubVerbs {
 			// The chain ended or was started over: the refusal below says so.
 			if (!saved) break;
 			const stopped = [...issues.values()].find((read) => read.is === "try again" && !read.smallest);
-			if (stopped?.is === "try again") paused = { stopped: stopped.why };
-			else if (rate && rate.remaining < rate.limit / 10) paused = { points: rate.resetAt ?? "the next hour" };
+			if (stopped?.is === "try again") paused = { why: `The read stopped: ${stopped.why}.` };
+			else if (rate && rate.remaining < rate.limit / 10)
+				paused = { why: `GitHub's GraphQL points are nearly used up; they are back at ${rate.resetAt ?? "the next hour"}.`, later: true };
 		}
 		// What was read is saved, so a session that ran out meanwhile doesn't lose the answer.
 		const last = this.startedChain(this.mustRead(), scope)?.chain;
 		if (!last) throw refused(`the chain this call started on at ${chain.oldName} is no longer open`);
 		// "All searched" is said only over a list read after the reads; otherwise the next call lists anyway.
 		if (queue.length > 0 && !moreToRead(last, searchTargets(last, listed))) listed = await list();
-		return { result: searchReport(last, searchTargets(last, listed), paused), audit: context };
+		const why = [unfound, paused?.why].filter(Boolean).join(" ");
+		const stop: Paused | undefined = why ? { ...paused, why } : undefined;
+		return { result: searchReport(last, searchTargets(last, listed), stop), audit: context };
+	}
+
+	/**
+	 * The issue a move back or a rebuild left at `number`, as GitHub shows it now. The number and the repo are the proof:
+	 * `landedNumber` is written only once the issue has landed there, and GitHub gives a number out once. A moved issue's
+	 * creation second is a further check; a rebuilt one is new and has a time of its own. `gone` is GitHub's clear answer
+	 * that the issue isn't there, `failed` a read that says nothing about it (#536).
+	 */
+	private async lookUpLanded(
+		chain: ChainRecord,
+		record: ChainRecord["movedOut"][string],
+		number: number
+	): Promise<{ node: string } | { gone: string } | { failed: string }> {
+		const second = isRebuilt(record) ? undefined : recordSecond(record);
+		const read = await readNow(async () => {
+			const at = await this.gh.issueNode(chain.oldName, number);
+			if (at.repoId !== chain.newId) return { gone: "the issue isn't in the repo it should be in" };
+			return second === undefined || secondOf(at.createdAt, "the creation time") === second
+				? { node: at.nodeId }
+				: { gone: "the issue at that number was created at another time" };
+		});
+		if (!("unread" in read)) return read.read;
+		return read.unread.why === "missing" ? { gone: "GitHub shows no issue there" } : { failed: read.unread.why };
+	}
+
+	/**
+	 * Every moved issue whose new node isn't on record is looked up by its number (#536). A node found is saved; where
+	 * GitHub clearly has no such issue, that is saved as unreadable, and the next call looks again. Returns why any are
+	 * left.
+	 */
+	private async findLanded(scope: StartScope, chain: ChainRecord, list: string, until: number): Promise<string | undefined> {
+		const lost = Object.entries(chain.movedOut).flatMap(([key, record]) => {
+			const number = record.landedNumber;
+			if (number === undefined || key.startsWith("pending:") || record.resolution === "in-holding" || landedNodeOf(chain, record))
+				return [];
+			const known = resultFor(chain, { number: record.originalNumber, in: "new" }).unreadable;
+			return [{ key, record, number, known }];
+		});
+		// Those nothing is known of yet go first, so that the others can't use up the time.
+		lost.sort((a, b) => Number(Boolean(a.known)) - Number(Boolean(b.known)));
+		let stopped = false;
+		const failed: Array<{ original: number; why: string }> = [];
+		for (const { key, record, number, known } of lost) {
+			if (this.now() >= until) {
+				stopped = !known;
+				break;
+			}
+			const look = await this.lookUpLanded(chain, record, number);
+			if ("failed" in look) {
+				if (!known) failed.push({ original: record.originalNumber, why: look.failed });
+				// Every further read would meet the same limit.
+				if (look.failed === "limit") break;
+				continue;
+			}
+			const original = String(record.originalNumber);
+			const at = new Date(this.effectiveNow(this.mustRead())).toISOString();
+			await this.patchStartedChain(scope, (held) => {
+				if ("gone" in look) {
+					const unreadable = { list, at, in: "new" as const, why: look.gone };
+					return { ...held, search: { ...held.search, [original]: { ...held.search?.[original], unreadable } } };
+				}
+				return isRebuilt(record)
+					? { ...held, rebuilt: { ...held.rebuilt, [original]: look.node } }
+					: { ...held, movedOut: { ...held.movedOut, [key]: { ...record, landedNode: look.node } } };
+			});
+		}
+		const why: string[] = [];
+		if (failed.length > 0) {
+			const names = failed.map((issue) => issueName(chain, issue.original)).join(", ");
+			const whys = [...new Set(failed.map((issue) => issue.why))];
+			const later = whys.includes("limit") ? " later" : "";
+			why.push(`Looking up ${names} failed (${whys.join(", ")}). Call issue_search again${later}.`);
+		}
+		if (stopped) why.push("The lookup stopped after a minute. Call issue_search again.");
+		return why.length > 0 ? why.join(" ") : undefined;
 	}
 
 	/** The snapshot's labels that the recreated repo lacks, created one paced call at a time. */
@@ -12117,14 +11927,16 @@ export class ScrubService implements ScrubVerbs {
 	 * The original → landed mapping for the post-walk actions: the landed number comes
 	 * from the moved-out record, the landed node from the map's key or the rebuilt map.
 	 */
-	private landedFor(chain: ChainRecord, original: number): { landedNumber: number; landedNode: string } | undefined {
+	private landedFor(
+		chain: ChainRecord,
+		original: number
+	): { landedNumber: number; landedNode: string | undefined; record: ChainRecord["movedOut"][string] } | undefined {
 		const entry = Object.entries(chain.movedOut).find(([, m]) => m.originalNumber === original);
 		if (!entry || entry[1].landedNumber === undefined) return undefined;
-		const landedNode =
-			entry[1].resolution === "rebuilt" || entry[1].resolution === "rebuilt-pending"
-				? (chain.rebuilt[String(original)] ?? entry[0])
-				: (entry[1].landedNode ?? entry[0]);
-		return { landedNumber: entry[1].landedNumber, landedNode };
+		// The key is the id the issue had before; it stands in where a moved one's new id isn't on record. A rebuilt
+		// issue's key names the original, which is another issue.
+		const landedNode = landedNodeOf(chain, entry[1]) ?? (isRebuilt(entry[1]) ? undefined : entry[0]);
+		return { landedNumber: entry[1].landedNumber, landedNode, record: entry[1] };
 	}
 
 	/**
@@ -12246,7 +12058,18 @@ export class ScrubService implements ScrubVerbs {
 			if (field === "pin" && !state?.pinned)
 				return { result: { relinked: original, field, landed: landed.landedNumber, applied: false }, audit: context };
 			if (lock) write = () => this.gh.lockIssue(scope.chain.oldName, landed.landedNumber, lock.reason);
-			else write = () => this.gh.pinIssue(landed.landedNode);
+			else {
+				const look =
+					landed.landedNode === undefined
+						? await this.lookUpLanded(scope.chain, landed.record, landed.landedNumber)
+						: { node: landed.landedNode };
+				if (!("node" in look))
+					throw new ScrubRefusal(
+						`GitHub's id of issue ${issueName(scope.chain, original)} isn't on record, and the look for it found none (${"gone" in look ? look.gone : `the read failed: ${look.failed}`}) — nothing was pinned`,
+						{ scrub: context }
+					);
+				write = () => this.gh.pinIssue(look.node);
+			}
 		} else {
 			throw new ScrubRefusal(`relink field "${field}" is not one of sub_issue, issue_type, labels, milestone, state, lock, pin`, {
 				scrub: context
