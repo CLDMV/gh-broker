@@ -50,7 +50,7 @@ import type { LockReason } from "../core/verbs/scrub/lock-reason.ts";
 import { maxDiscussionNumber, maxIssueNumber } from "../core/verbs/scrub/max-number.ts";
 import { npmRegistryPath } from "../core/verbs/scrub/npm-path.ts";
 import type { IssueMarks } from "./marks.ts";
-import type { DestructionSet, IssueLock } from "./types.ts";
+import type { DestructionSet, IssueLock, ReadLock } from "./types.ts";
 import { errMessage, errStatus, isRecord, isRecordArray, secondOf } from "./narrow.ts";
 import { limited, limitedClient, OPERATION_LIMIT_MS } from "./request-limit.ts";
 
@@ -126,7 +126,7 @@ export interface ScrubGithub {
 	/** An issue's node id, its repository's numeric database id and its creation time (the
 	 * adoption key). design #291 §4b: the broker reads the node and requires its repository
 	 * id = the old id. */
-	issueNode(fullName: string, issueNumber: number): Promise<{ nodeId: string; repoId: number; createdAt: string; lock?: IssueLock }>;
+	issueNode(fullName: string, issueNumber: number): Promise<{ nodeId: string; repoId: number; createdAt: string; lock?: ReadLock }>;
 	/** Transfer an issue to the holding repo (transfer-out always goes to holding) by the
 	 * issue's node id — the one the service already checked against the chain's old id —
 	 * via the GraphQL `transferIssue` mutation (there is no REST issue transfer); the
@@ -136,7 +136,7 @@ export interface ScrubGithub {
 	/** Where an issue node lives now: node(id) resolved, with the issue's number and its
 	 * repository's numeric database id. Undefined when the node does not resolve (GraphQL
 	 * errors or no data — the fallback search decides then). Network failures throw. */
-	issueNodeById(nodeId: string): Promise<{ nodeId: string; number: number; repoDatabaseId: number; lock?: IssueLock } | undefined>;
+	issueNodeById(nodeId: string): Promise<{ nodeId: string; number: number; repoDatabaseId: number; lock?: ReadLock } | undefined>;
 	/** The labels and milestone an issue carries, undefined when there is no such issue. Throws when they can't all be read. */
 	issueMarks(nodeId: string): Promise<IssueMarks | undefined>;
 	/** An issue node with its place, its creation time and the source repository id of each transfer on its timeline
@@ -1284,14 +1284,13 @@ const LOCK_WORDS = new Map<unknown, LockReason>([
 	["SPAM", "spam"]
 ]);
 
-/** The lock on an issue node, absent when it has none. A reason this broker couldn't put back throws. */
-function lockIn(node: Record<string, unknown>): { lock?: IssueLock } {
+/** The lock on an issue node, absent when it has none. A reason this broker couldn't put back is marked. */
+function lockIn(node: Record<string, unknown>): { lock?: ReadLock } {
 	if (node.locked !== true) return {};
 	const word = node.activeLockReason;
 	if (word === null || word === undefined) return { lock: { reason: null } };
 	const reason = LOCK_WORDS.get(word);
-	if (!reason) throw new GraphqlReadError("an issue is locked for a reason this broker doesn't know");
-	return { lock: { reason } };
+	return { lock: reason ? { reason } : { reason: null, unknown: true } };
 }
 
 /** The issue transfer: the GraphQL `transferIssue` mutation (there is no REST issue
