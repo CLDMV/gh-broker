@@ -49,6 +49,8 @@ interface Base {
 	kind?: string;
 	/** Has to be done, or noted down, before the code: an approval shows it under DO FIRST. */
 	before?: true;
+	/** Nothing says it is there: "if any" stands behind its name. */
+	maybe?: true;
 }
 
 /** `back`: this version puts it back. `later`: GitHub could, this version doesn't yet. `look`: this version doesn't
@@ -61,7 +63,7 @@ export interface Line {
 	found: Found;
 }
 
-type More = Pick<Base, "page" | "repo" | "find" | "kind" | "before">;
+type More = Pick<Base, "page" | "repo" | "find" | "kind" | "before" | "maybe">;
 const reasoned =
 	(result: "first" | "lost" | "hand" | "unknown" | "later") =>
 	(id: string, row: number, label: string, reason: string, more?: More): Entry => ({ id, row, label, result, reason, ...more });
@@ -81,6 +83,11 @@ const count =
 	(key: Counted) =>
 	({ set }: Sources): Found =>
 		set?.[key] ?? undefined;
+/** For an entry whose name isn't what `find` counts: none at 0, and no number otherwise. */
+const uncounted =
+	(find: (s: Sources) => Found) =>
+	(s: Sources): Found =>
+		find(s) === 0 ? 0 : undefined;
 /** A fork the token can't see is a fork. */
 const forks = ({ set }: Sources): Found => (typeof set?.forks === "number" ? set.forks + (set.hidden?.forks ?? 0) : undefined);
 /** By name, as far as the token sees them. */
@@ -110,6 +117,8 @@ const immutable = ({ set }: Sources): Found => set?.stops?.immutable;
 const saved = (kind: string): More => ({ kind, find: ({ saved: names }) => names?.[kind] });
 const noEnvironments = ({ saved: names }: Sources): Found => (names?.environments?.length === 0 ? 0 : undefined);
 const environmentSecrets = (s: Sources): Found => noEnvironments(s) ?? secrets("environment")(s);
+/** What may be there once `find` counts something: its holder is counted, it isn't. */
+const perhaps = (find: (s: Sources) => Found): More => ({ find: uncounted(find), maybe: true });
 /** A repo with it is refused. */
 const refused = (): Found => 0;
 
@@ -221,28 +230,28 @@ export const INVENTORY: readonly Entry[] = [
 	back("pulls.numbers", 42, "Numbers of pull requests", { find: count("pullRequests") }),
 	first("pulls.texts", 42, "Texts, comments and reviews of pull requests",
 		"The delete takes them. This version puts only a short notice on each number, in a closed issue. Copy those that matter.",
-		{ find: count("pullRequests") }),
+		{ find: uncounted(count("pullRequests")) }),
 	lost("pulls.history", 42, "Edit history of pull requests", HISTORY,
-		{ find: count("pullRequests") }),
-	lost("pulls.reactions", 42, "Reactions on pull requests", THEMSELVES, { find: count("pullRequests") }),
+		perhaps(count("pullRequests"))),
+	lost("pulls.reactions", 42, "Reactions on pull requests", THEMSELVES, perhaps(count("pullRequests"))),
 	lost("pulls.timeline", 42, "Timeline of pull requests", GITHUBS_OWN, { find: count("pullRequests") }),
 	first("discussions.all", 43, "Discussions", `${NOT_COPIED} Copy those that matter.`, { find: discussions }),
 	lost("discussions.history", 43, "Edit history of discussions", HISTORY,
-		{ find: discussions }),
-	lost("discussions.reactions", 43, "Reactions in discussions", THEMSELVES, { find: discussions }),
-	hand("discussions.categories", 44, "Own discussion categories", NO_CALL, { find: discussions }),
-	hand("discussions.pins", 44, "Pinned discussions", NO_CALL, { find: discussions }),
-	lost("discussions.polls", 45, "Polls", NO_CALL, { find: discussions }),
-	lost("discussions.votes", 45, "Votes", THEMSELVES, { find: discussions }),
+		perhaps(discussions)),
+	lost("discussions.reactions", 43, "Reactions in discussions", THEMSELVES, perhaps(discussions)),
+	hand("discussions.categories", 44, "Own discussion categories", NO_CALL, perhaps(discussions)),
+	hand("discussions.pins", 44, "Pinned discussions", NO_CALL, perhaps(discussions)),
+	lost("discussions.polls", 45, "Polls", NO_CALL, perhaps(discussions)),
+	lost("discussions.votes", 45, "Votes", THEMSELVES, perhaps(discussions)),
 	first("wiki.pages", 46, "Wiki",
 		"The delete takes it, and this version doesn't copy it. A wiki that is switched off keeps its pages: switch it on to look, and clone it if it has any."),
 	first("releases.notes", 47, "Notes of releases", `${NOT_COPIED} Copy those that matter.`, { find: count("releases") }),
 	first("releases.files", 48, "Files attached to releases", `${NOT_COPIED} Download those that matter.`, { find: count("releaseAssets") }),
 	lost("releases.dates", 49, "Release dates", GITHUBS_OWN, { find: count("releases") }),
-	lost("releases.authors", 49, "Release authors", GITHUBS_OWN, { find: count("releases") }),
+	lost("releases.authors", 49, "Release authors", GITHUBS_OWN, { find: uncounted(count("releases")) }),
 	lost("releases.downloads", 49, "Download counts", GITHUBS_OWN, { find: count("releaseAssets") }),
-	lost("releases.reactions", 49, "Reactions on releases", THEMSELVES, { find: count("releases") }),
-	hand("releases.marketplace", 50, "Listing on the Marketplace", WEBSITE, { find: count("releases") }),
+	lost("releases.reactions", 49, "Reactions on releases", THEMSELVES, perhaps(count("releases"))),
+	hand("releases.marketplace", 50, "Listing on the Marketplace", WEBSITE, perhaps(count("releases"))),
 	hand("packages.linked", 51, "Packages", "GitHub may delete them with the repo or leave them without a link to it. The approval names each one after 'Packages found'.", { find: packages }),
 	back("people.collaborators", 52, "Collaborator", { ...saved("collaborators") }),
 	back("people.teams", 53, "Team", { ...saved("teams") }),
@@ -389,12 +398,16 @@ export function sorted(sources: Sources): Record<Section, Line[]> {
 	return sections;
 }
 
+/** An entry's name as a list says it. */
+const called = ({ entry, found }: Line): string => (entry.maybe && found !== 0 ? `${entry.label}, if any` : entry.label);
+
 /** An entry's text: a line per name, one for a count, one without either. Without `repo` the page stands in brackets. */
-export function lineText({ entry, found }: Line, repo?: string): string[] {
+export function lineText(line: Line, repo?: string): string[] {
+	const { entry, found } = line;
 	const reason = "reason" in entry ? ` — ${entry.reason}` : "";
 	let page = "";
 	if (entry.page !== undefined) page = repo === undefined ? ` (${entry.page})` : ` https://github.com/${repo}/${entry.page}`;
-	const one = found === undefined ? entry.label : `${entry.label}: ${String(found)}`;
+	const one = found === undefined ? called(line) : `${entry.label}: ${String(found)}`;
 	const things = Array.isArray(found) ? found.map((name) => `${entry.label} ${name}`) : [one];
 	return things.map((thing) => `${thing}${reason}${page}`);
 }
@@ -438,8 +451,10 @@ function shown(sources: Sources): Shown {
 }
 
 /** An entry, with its count or names inside `around`. */
-const item = ({ entry, found }: Line, [open, close]: readonly [string, string], separator = "; "): string =>
-	found === undefined ? entry.label : `${entry.label}${open}${Array.isArray(found) ? found.join(separator) : found}${close}`;
+const item = (line: Line, [open, close]: readonly [string, string], separator = "; "): string => {
+	const { entry, found } = line;
+	return found === undefined ? called(line) : `${entry.label}${open}${Array.isArray(found) ? found.join(separator) : found}${close}`;
+};
 const BRACKETS = [" (", ")"] as const;
 const COLON = [": ", ""] as const;
 
