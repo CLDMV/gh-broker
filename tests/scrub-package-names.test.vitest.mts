@@ -286,7 +286,7 @@ describe("a file that is made to be slow (#390)", () => {
 	const flows = ".github/workflows/a.yml";
 
 	it.each([
-		["spaces inside an unclosed ${{ under env:", flows, `env:\n${many(`  A: \${{${" ".repeat(9_900)}x`)}`],
+		["spaces inside an unclosed ${{ under env:", flows, `env:\n${many(`  A: \${{${" ".repeat(9_900)}x`)}run: docker login ghcr.io`],
 		["one long tag name", "pom.xml", `<${"a".repeat(1_000_000)}`],
 		["comment openings", "pom.xml", "<!--".repeat(250_000)],
 		["thousands of groupIds", "pom.xml", `<project>\n${many("<groupId>a</groupId>")}</project>`],
@@ -304,7 +304,7 @@ describe("a file that is made to be slow (#390)", () => {
 		const found = inTime(() =>
 			path === "build.gradle" ? reader?.gradleNames([{ path, text: `publishing\n${text}` }]) : reader?.namesIn(path, text, REPO)
 		);
-		expect(found?.gaps.length).toBeGreaterThan(0);
+		expect(found?.gaps ?? []).not.toEqual([]);
 	});
 
 	it.each([
