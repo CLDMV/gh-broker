@@ -36,6 +36,7 @@ import type {
 	DestructionSet,
 	PullsWord,
 	Said,
+	Stands,
 	ScrubState,
 	ScrubReservation,
 	SessionRecord
@@ -965,7 +966,7 @@ function abortCost(identity: { private?: boolean; fork?: boolean } | undefined):
 /** What an approval's sentences are made of, as far as it was read: a part that wasn't is left out of the facts. */
 export type SaidInput = {
 	/** An open: the live repo, `undefined` when there is none at the name. */
-	open?: { identity: { private?: boolean; fork?: boolean } | undefined };
+	open?: { identity: { private?: boolean; fork?: boolean } | undefined; stands?: Stands | undefined };
 	delete?: {
 		npm: { attested: boolean; note?: string | undefined };
 		pulls: number[];
@@ -977,7 +978,7 @@ export type SaidInput = {
 /** The facts behind an approval's sentences, saved with it and worked out again when its code is about to count. */
 export function saidOf({ open, delete: del }: SaidInput): Partial<Said> {
 	return {
-		...(open ? { abort: abortCost(open.identity) } : {}),
+		...(open ? { abort: abortCost(open.identity), ...(open.stands ? { stands: open.stands } : {}) } : {}),
 		...(del
 			? {
 					npm: [...(del.npm.attested ? ["attested"] : []), ...(del.npm.note ? [del.npm.note] : [])],

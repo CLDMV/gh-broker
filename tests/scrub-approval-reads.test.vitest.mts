@@ -53,8 +53,8 @@ async function reserved(kind: Kind) {
 describe("an approval's reads", () => {
 	it.each<[Kind, Partial<Record<(typeof READS)[number], number>>]>([
 		["open", { identity: 1, destructionSet: 1, holdingIssues: 1, maxIssueNumber: 1 }],
-		["npm_ack", { destructionSet: 1, npmProvenance: 1 }],
-		["batch", { identity: 1, destructionSet: 1 }],
+		["npm_ack", { identity: 1, destructionSet: 1, npmProvenance: 1 }],
+		["batch", { identity: 1, destructionSet: 1, npmProvenance: 1 }],
 		["delete", { identity: 3, destructionSet: 1, npmProvenance: 1, allIssues: 2, holdingIssues: 1, maxIssueNumber: 1, ownerRepoList: 2 }]
 	])("%s makes as many as before", async (kind, expected) => {
 		const { consume, counted } = await reserved(kind);

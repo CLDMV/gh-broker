@@ -70,6 +70,7 @@ import {
 	type ChainSnapshot,
 	type DestructionSet,
 	type ScrubRecord,
+	type Said,
 	type ScrubReservation,
 	type ScrubState,
 	type SessionRecord,
@@ -148,14 +149,16 @@ import {
 	recordedNodes,
 	retireWay,
 	recordSecond,
-	publicNote
+	publicNote,
+	openPulls,
+	saidOf
 } from "./reservations.ts";
 import { archiveHolds } from "./store.ts";
 import { furtherSessionText } from "./session-text.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
 import { errMessage, errStatus, isRecord, isRecordArray, iso } from "./narrow.ts";
-import { changedNames, approvedChange, approvedItem, approvedOf, repoFact, stillApproved } from "./approval.ts";
+import { changedNames, approvedChange, approvedItem, approvedOf, repoFact, stillApproved, unsaid, unsaidRefusal } from "./approval.ts";
 import { shownByList, ownerList, readNow, whenUnread, whereIs, type Stage } from "./reads.ts";
 import { differences, hookForm, labelForm, otherRules, sameKind } from "./compare.ts";
 import { isLimit403, whyUnread } from "../core/verbs/scrub/rest.ts";
@@ -1907,6 +1910,7 @@ export class ScrubService implements ScrubVerbs {
 			const connection = caller.connection;
 			if (!connection)
 				throw new ScrubRefusal("reserve runs on the caller's own connection — it is not connected", { scrub: { action: "reserve" } });
+			const further = continuation && chain ? this.furtherFor(state, chain, { scrubId, budgets, identity, now }) : undefined;
 			const reservation: ScrubReservation = {
 				id: randomBytes(6).toString("hex"),
 				kind: "open",
@@ -1925,7 +1929,8 @@ export class ScrubService implements ScrubVerbs {
 				sessionLengthSeconds: length,
 				continuation,
 				globalShare: share,
-				destructionSet: destruction
+				destructionSet: destruction,
+				said: saidOf({ open: { identity, stands: further?.stands } })
 			};
 			this.store.write({ ...state, reservation });
 			const audit: ScrubAudit = {
@@ -1935,29 +1940,6 @@ export class ScrubService implements ScrubVerbs {
 				session,
 				target: `${fullName}${identity ? ` (id ${identity.id})` : ""}`
 			};
-			const covering = (step: BatchStep): string | undefined =>
-				state.grants.find(
-					(g) =>
-						g.step === step &&
-						g.scrubId === scrubId &&
-						grantLive(g, now) &&
-						g.items.some((i) => i.status === "ready" && i.id === chain?.oldId)
-				)?.expiresAt;
-			const further =
-				continuation && chain
-					? furtherSessionText({
-							// As the open leaves it: the open moves the phase on where the records already allow it.
-							chain: advance(chain),
-							budgets,
-							liveId: identity?.id,
-							unproven: this.createUnprovenWindow(chain),
-							covered: { delete: covering("delete"), npmAck: covering("npm_ack") },
-							dispatch: this.dispatchEntries,
-							skippable: skippable(advance(chain)),
-							waived: actionsWaived(chain),
-							note: publicNote(identity)
-						})
-					: undefined;
 			return { reservation, createdAt, identity, chain, audit, further };
 		});
 
@@ -2415,7 +2397,8 @@ export class ScrubService implements ScrubVerbs {
 							issueCount,
 							npmProvenance: provenance,
 							...(npmNote !== undefined ? { npm: { note: npmNote } } : {}),
-							...(pulls ? { pulls } : {})
+							...(pulls ? { pulls } : {}),
+							said: this.deleteSaid({ provenance, note: npmNote }, pulls?.open ?? [], chain2)
 						}
 					: { ...base, kind: "npm_ack", packages };
 			// The Trusted Publisher check is human work (design §4c, Manual): the delete reserve is
@@ -2455,7 +2438,7 @@ export class ScrubService implements ScrubVerbs {
 			result: reserveResult({
 				reservation: claimed.reservation,
 				identity: claimed.identity,
-				waits: (id) => this.waitsFor(id),
+				waits: () => claimed.reservation.said?.waits ?? [],
 				recorded: claimed.recorded
 			}),
 			audit: claimed.audit
@@ -2831,6 +2814,7 @@ export class ScrubService implements ScrubVerbs {
 				lengthEstimate = sessionLengthSeconds(entry.budgets, remainingReservations(undefined), share, this.limits, notices);
 			}
 			payloads.push({
+				...(step === "open" ? { said: saidOf({ open: { identity } }) } : {}),
 				id: identity.id,
 				name: identity.fullName,
 				destructionSet: destruction ?? {
@@ -2916,6 +2900,14 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal("the batch's item list vanished while the section ran — refusing fail closed", {
 					scrub: { action: "reserve" }
 				});
+			const chainOf = (p: BatchItemPayload) => this.findChains(state, p.name, p.id).find((f) => f.scrubId === scrubId)?.chain;
+			const items =
+				step !== "delete"
+					? payloads
+					: payloads.map((p) => ({
+							...p,
+							said: this.deleteSaid({ provenance: p.npmProvenance === true, note: p.npm?.note }, p.pulls?.open ?? [], chainOf(p))
+						}));
 			const reservation: ScrubReservation = {
 				id: randomBytes(6).toString("hex"),
 				kind: "batch",
@@ -2930,7 +2922,7 @@ export class ScrubService implements ScrubVerbs {
 				expiresAt: iso(createdAt + this.limits.reservationSeconds * 1000),
 				step,
 				scrubId,
-				items: payloads
+				items
 			};
 			this.store.write({ ...state, reservation });
 			const audit: ScrubAudit = {
@@ -2939,7 +2931,6 @@ export class ScrubService implements ScrubVerbs {
 				session,
 				target: `batch ${step}, ${payloads.length} repos`
 			};
-			const chainOf = (p: BatchItemPayload) => this.findChains(state, p.name, p.id).find((f) => f.scrubId === scrubId)?.chain;
 			// From the state the reservation is saved against: a record written while the batch read is shown.
 			const recorded = payloads.map((p) => recordedForDelete(step, chainOf(p)));
 			// The draw's own test: without a live session it drops the item.
@@ -2955,7 +2946,7 @@ export class ScrubService implements ScrubVerbs {
 			reservation: claimed.reservation,
 			identity: { id: claimed.reservation.repoId, fullName: claimed.reservation.owner + "/" + claimed.reservation.repo },
 			grantSeconds: this.limits.batchGrantSeconds,
-			waits: (id) => this.waitsFor(id),
+			waits: (id) => (claimed.reservation.kind === "batch" && claimed.reservation.items.find((i) => i.id === id)?.said?.waits) || [],
 			notes,
 			recorded: claimed.recorded
 		});
@@ -3053,24 +3044,25 @@ export class ScrubService implements ScrubVerbs {
 				);
 			if (identity.id === ids.holdingId || ids.protectedIds.has(identity.id))
 				return refuse(`item ${i + 1} (${item.name}, id ${identity.id}) is the holding repo or a protected repo — it is never scrubbed`);
-			// An ack deletes nothing, so it needs no stops.
-			const after: DestructionSet = await this.approvalRead(
-				r.id,
-				context,
-				() => (r.step === "npm_ack" ? github.destructionSet(item.name, item.id) : readForUse(github, item.name, item.id)),
-				(err) => `item ${i + 1} (${item.name}): the destruction set could not be read (${err}) — the broker must read it to approve`
-			);
-			// Should-fix 2: a capped read cannot prove "not grown" — the code must not be
-			// spent on a set the broker could not fully read.
-			// An ack deletes nothing and its reserve never read the set: only open and delete are checked.
-			const unknownText = r.step === "npm_ack" ? null : unknownDestructionText(after);
-			if (unknownText) return refuse(`item ${i + 1} (${item.name}): the destruction read ${unknownText}, so the set cannot be compared`);
-			// An npm_ack item has no recorded set to compare (the reserve reads one only for
-			// open and delete), so the check applies to those steps alone.
-			if (stillApproved(approved, { set: after }).is !== "same")
-				return refuse(
-					`item ${i + 1} (${item.name}): the destruction set has grown since the reserve — the code was for the list as it stood`
+			// An ack deletes nothing: its reserve read no set, and none is compared.
+			let pullCount = 0;
+			if (r.step !== "npm_ack") {
+				const after: DestructionSet = await this.approvalRead(
+					r.id,
+					context,
+					() => readForUse(github, item.name, item.id),
+					(err) => `item ${i + 1} (${item.name}): the destruction set could not be read (${err}) — the broker must read it to approve`
 				);
+				// Should-fix 2: a capped read cannot prove "not grown" — the code must not be
+				// spent on a set the broker could not fully read.
+				const unknownText = unknownDestructionText(after);
+				if (unknownText) return refuse(`item ${i + 1} (${item.name}): the destruction read ${unknownText}, so the set cannot be compared`);
+				if (stillApproved(approved, { set: after }).is !== "same")
+					return refuse(
+						`item ${i + 1} (${item.name}): the destruction set has grown since the reserve — the code was for the list as it stood`
+					);
+				pullCount = after.pullRequests ?? 0;
+			}
 			// §3c: a first open (per-step or batch) for another scrub is refused while the
 			// repo is a ready item in any live grant of a different scrub — the ground can
 			// move between the reserve and the approve.
@@ -3091,6 +3083,27 @@ export class ScrubService implements ScrubVerbs {
 			if (chain && this.isHalted(chain)) return refuse(`item ${i + 1} (${item.name}): the chain is halted: ${this.haltReason(chain)}`);
 			if (chain && this.createUnprovenWindow(chain))
 				return refuse(`item ${i + 1} (${item.name}): the chain's create is attempted and not proven yet (PC)`);
+			// Asked last: the name, and what the approval said about this item.
+			if (changedNames(stillApproved(approved, { repo: repoFact(identity) })).includes("name"))
+				return refuse(
+					`item ${i + 1}: ${item.name} redirects to ${identity.fullName} — a rename moved the ground under the approval. Nothing is approved.`
+				);
+			const itemRead = <T>(what: string, read: () => Promise<T>): Promise<T> =>
+				this.approvalRead(r.id, context, read, (err) => `item ${i + 1} (${item.name}): ${what} could not be read (${err})`);
+			let said: Partial<Said> | undefined;
+			if (r.step === "open") said = saidOf({ open: { identity } });
+			if (r.step === "delete") {
+				const npm = await itemRead("the npm provenance", () => github.npmProvenance(item.name));
+				const pulls = await itemRead("the list of pull requests", () => this.readPulls(github, item.name, pullCount));
+				said = this.deleteSaid(npm, openPulls(pulls), chain);
+			}
+			if (r.step === "npm_ack") {
+				const provenance = await itemRead("the npm provenance", () => github.npmProvenance(item.name));
+				const leftOut = changedNames(stillApproved(approved, { provenance }));
+				if (leftOut.length > 0) return refuse(`item ${i + 1}: ${this.ackShortText(item.name, leftOut)}`);
+			}
+			const found = said && unsaid(approved, said);
+			if (found) return refuse(`item ${i + 1} (${item.name}): ${unsaidRefusal(found)}`);
 		}
 		// N1: a PRE-EXISTING PC halt anywhere in the scrub costs no code — the create
 		// continuation is the only thing that may run, and a batch approve is not it. The
@@ -3518,7 +3531,8 @@ export class ScrubService implements ScrubVerbs {
 		// in its own order. Failure: the item drops with the reason, the repo's chain (of
 		// this scrub) halts batch-refused with its ready items dropped everywhere, and
 		// nothing is written upstream — the rest of the batch carries on.
-		const bucket4 = async (why: string): Promise<never> => {
+		// `halts` false: only the item is dropped, for a repo the scrub has done nothing with yet.
+		const bucket4 = async (why: string, halts = true): Promise<never> => {
 			await this.store.run(() => {
 				this.checkInFlight(heldId, context);
 				const state = this.mustRead();
@@ -3540,7 +3554,7 @@ export class ScrubService implements ScrubVerbs {
 					...g,
 					items: g.items.map((i) =>
 						i.status === "ready" && (i.id === item.id || i.name.toLowerCase() === item.name.toLowerCase())
-							? { ...i, status: "dropped" as const, reason: "halted" }
+							? { ...i, status: "dropped" as const, reason: halts ? "halted" : why }
 							: i
 					)
 				}));
@@ -3550,7 +3564,7 @@ export class ScrubService implements ScrubVerbs {
 				this.store.write({ ...state, grants, scrubs });
 			});
 			throw new ScrubRefusal(
-				`${sentence(cleanHaltText(why, Infinity))} The item is dropped and its chain is halted batch-refused; the rest of the batch carries on.`,
+				`${sentence(cleanHaltText(why, Infinity))} ${halts ? "The item is dropped and its chain is halted batch-refused" : "The item is dropped"}; the rest of the batch carries on.`,
 				{
 					scrub: context
 				}
@@ -3685,6 +3699,9 @@ export class ScrubService implements ScrubVerbs {
 			}
 			const maxNumber = await drawRead("the repo's highest number", () => github.maxIssueNumber(item.name));
 			openReads = { issues, marker, maxNumber };
+			// Asked last. There is no chain of this repo yet, so nothing is halted.
+			const found = unsaid(approved, saidOf({ open: { identity } }));
+			if (found) return await bucket4(found.saw, false);
 		}
 		// The write slot is taken before the item is marked drawn, so the wait can't use the item up.
 		if (grant.step === "delete") await this.pacer.acquire();
@@ -4950,6 +4967,13 @@ export class ScrubService implements ScrubVerbs {
 					}
 					if (acquired)
 						record.holdingLock = { scrubId: r2.scrubId, acquiredAt: iso(acquiredAtOf(now, marker?.content)), user: caller.user };
+					// Asked last: what the approval's sentences said, worked out again from what holds now.
+					const further =
+						r2.continuation && chain
+							? this.furtherFor(state, chain, { scrubId: r2.scrubId, budgets: r2.budgets, identity, now: this.effectiveNow(state) })
+							: undefined;
+					const notSaid = unsaid(approvedOf(r2), saidOf({ open: { identity, stands: further?.stands } }));
+					if (notSaid) refuseHere(unsaidRefusal(notSaid));
 				}
 			});
 			// The checks all ran, so both exist; a missing one would be a hole in them, refused fail closed.
@@ -5156,19 +5180,46 @@ export class ScrubService implements ScrubVerbs {
 
 	/** The environments of the repo's live chain that will wait for the recreated repo to be public, for the delete's
 	 * reserve. A snapshot that can't be read names none: the restore refuses it. */
-	private waitsFor(repoId: number): string[] {
-		const read = this.store.read();
-		if (!read.ok) return [];
-		for (const scrub of Object.values(read.state.scrubs)) {
-			const chain = this.findUnfinishedChain(scrub.chains, (c) => c.oldId === repoId);
-			if (!chain) continue;
-			try {
-				return waitingEnvironments(chain);
-			} catch {
-				return [];
-			}
+	private waitsFor(chain: ChainRecord | undefined): string[] | undefined {
+		if (!chain) return [];
+		try {
+			return waitingEnvironments(chain);
+		} catch {
+			return undefined;
 		}
-		return [];
+	}
+
+	/** The facts behind a delete approval's sentences, for its reserve and for the call that uses it. */
+	private deleteSaid(npm: { provenance: boolean; note?: string | undefined }, pulls: number[], chain: ChainRecord | undefined) {
+		return saidOf({ delete: { npm: { attested: npm.provenance, note: npm.note }, pulls, waits: this.waitsFor(chain), chain } });
+	}
+
+	/** A further session's text and facts, for its reserve and for the open that uses it. */
+	private furtherFor(
+		state: ScrubState,
+		chain: ChainRecord,
+		at: { scrubId: string; budgets: Record<string, number>; identity: RepoIdentity | undefined; now: number }
+	): ReturnType<typeof furtherSessionText> {
+		const covering = (step: BatchStep): string | undefined =>
+			state.grants.find(
+				(g) =>
+					g.step === step &&
+					g.scrubId === at.scrubId &&
+					grantLive(g, at.now) &&
+					g.items.some((i) => i.status === "ready" && i.id === chain.oldId)
+			)?.expiresAt;
+		return furtherSessionText({
+			// As the open leaves it: the open moves the phase on where the records already allow it.
+			chain: advance(chain),
+			budgets: at.budgets,
+			liveId: at.identity?.id,
+			unproven: this.createUnprovenWindow(chain),
+			covered: { delete: covering("delete"), npmAck: covering("npm_ack") },
+			dispatch: this.dispatchEntries,
+			skippable: skippable(advance(chain)),
+			waived: actionsWaived(chain),
+			note: publicNote(at.identity)
+		});
 	}
 
 	/** The refusal for an approved ack list that no longer names every package with provenance. */
@@ -7922,13 +7973,24 @@ export class ScrubService implements ScrubVerbs {
 		const pullsWhy = pullListRefusal(chain, pullCount, livePulls);
 		if (pullsWhy) return refuse(pullsWhy);
 		// (5) npm: a provenance repo needs its ack recorded first — re-read live (M3).
-		if (chain.delete.attempted === null) {
-			const provWhy = this.provenanceRefusal(
-				await this.readOrRefuse("the npm provenance", { scrub: context }, () => github.npmProvenance(fullName), "repo_delete: ", "code"),
-				fullName,
-				chain
+		// After the provenance check comes what the approval's sentences said: asked last, so a delete that has landed
+		// is still confirmed below.
+		const provenanceWhy = async (): Promise<string | undefined> => {
+			const npm = await this.readOrRefuse(
+				"the npm provenance",
+				{ scrub: context },
+				() => github.npmProvenance(fullName),
+				"repo_delete: ",
+				"code"
 			);
-			if (provWhy) return refuse(`${provWhy}.`);
+			const provWhy = this.provenanceRefusal(npm, fullName, chain);
+			if (provWhy) return `${provWhy}.`;
+			const found = unsaid(approved, this.deleteSaid(npm, openPulls(livePulls), chain));
+			return found && unsaidRefusal(found);
+		};
+		if (chain.delete.attempted === null) {
+			const why = await provenanceWhy();
+			if (why) return refuse(why);
 		}
 		// The crash path: a delete recorded as attempted whose GET now 404s was confirmed by
 		// the crash; a 200 allows this retry (the checks above ran on the fresh reservation).
@@ -7956,12 +8018,8 @@ export class ScrubService implements ScrubVerbs {
 				// The one retry still DELETES: the live provenance re-read applies to it too
 				// (round-2 item 1) — a package attested after the ack must not be deleted
 				// unacked. The confirm branch (the repo gone) skips it: nothing is left to ack.
-				const provWhy = this.provenanceRefusal(
-					await this.readOrRefuse("the npm provenance", { scrub: context }, () => github.npmProvenance(fullName), "repo_delete: ", "code"),
-					fullName,
-					chain
-				);
-				if (provWhy) return refuse(`${provWhy}.`);
+				const why = await provenanceWhy();
+				if (why) return refuse(why);
 			}
 			if (!stillThere) {
 				// Round-DC: the name 404s, but the NAME is not proof — the confirm needs the
@@ -8160,6 +8218,20 @@ export class ScrubService implements ScrubVerbs {
 		if (unknownText) return refuse(`the destruction read ${unknownText}, so the set cannot be compared`);
 		if (stillApproved(approved, { set: destruction }).is !== "same")
 			return refuse("the destruction set grew since the reserve — reserve again so the user sees the new set");
+		const fullName = `${r.owner}/${r.repo}`;
+		const identity = await this.approvalRead(
+			r.id,
+			context,
+			() => this.gh.identity(fullName),
+			(err) => `the repo could not be re-read (${err})`
+		);
+		const moved = changedNames(stillApproved(approved, { repo: repoFact(identity) }));
+		if (!identity) return refuse(`the repo at ${fullName} is gone (404) since the reserve`);
+		if (moved.includes("id"))
+			return refuse(
+				`the live repo at ${fullName} is id ${identity.id}, not the reserved id ${r.repoId} — the name changed hands since the reserve`
+			);
+		if (moved.includes("name")) return refuse(`${fullName} redirects to ${identity.fullName} — a rename since the reserve`);
 		// Every check on the saved state, the approval used and the ack recorded, in one section: a
 		// repeated call can't end it in between. PC (design #291 §4c): a halt recorded since the
 		// reserve costs no code.

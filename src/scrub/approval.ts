@@ -69,43 +69,64 @@ function hiddenSince(approved: DestructionSet, live: DestructionSet): { grew: st
 	return { grew, unknown };
 }
 
+/** What was found that the approval's sentences didn't say, and the way on. */
+export type Unsaid = { saw: string; wayOn: string };
+
+const READ_AGAIN = "The reservation is voided; reserve again and read the new text.";
+
+const added = <T>(before: T[] | undefined, after: T[] | undefined): T[] => (after ?? []).filter((x) => !before?.includes(x));
+
+/** "1 issue is", "3 issues are": the words around a count or a list. */
+const several = (n: number): { s: string; are: string } => (n === 1 ? { s: "", are: "is" } : { s: "s", are: "are" });
+
+const UNSAID: Partial<Record<keyof Said, (approved: Partial<Said>, now: Partial<Said>) => string>> = {
+	abort: (approved) =>
+		approved.abort?.length === 0 ? "that the repo is public" : "what abort can still do for this public repo as it is now",
+	npm: (approved, now) =>
+		added(approved.npm, now.npm).includes("attested")
+			? "that the root package has npm provenance"
+			: "what npm now answers for the root package",
+	pulls: (approved, now) => {
+		const numbers = added(approved.pulls, now.pulls);
+		const { s, are } = several(numbers.length);
+		return `that pull request${s} ${numbers.join(", ")} ${are} open`;
+	},
+	waits: (approved, now) => {
+		const names = added(approved.waits, now.waits);
+		return `that environment${several(names.length).s} ${names.join(", ")} wait${names.length === 1 ? "s" : ""}`;
+	},
+	locks: (approved, now) => {
+		const numbers = added(approved.locks, now.locks);
+		const { s, are } = several(numbers.length);
+		return `that issue${s} ${issueList(numbers)} ${are} locked again`;
+	}
+};
+
 /** What holds now that the approval's sentences didn't say, for its refusal; `undefined` when they still cover it. */
-export function unsaidText(still: Still, approved: Partial<Said>, now: Partial<Said>): string | undefined {
+export function unsaid(approved: Approved, now: Partial<Said>): Unsaid | undefined {
+	const { said } = approved.facts;
+	if (!said) return undefined;
+	const still = stillApproved(approved, { said: now });
 	if (still.is === "same") return undefined;
-	const [changed] = still.is === "changed" ? still.changes.filter((c) => c.fact === "said").flatMap((c) => c.names) : [];
+	const [changed] = changedNames(still);
 	if (changed === undefined) {
-		const [unread] = still.unread.filter((u) => u.fact === "said").flatMap((u) => u.names);
-		return unread === undefined
-			? undefined
-			: `what the approval said about "${unread}" can't be read now, so it can't be compared — reserve again`;
+		const [unread] = still.unread.flatMap((u) => u.names);
+		return { saw: `What the approval said about "${unread}" can't be read now, so it can't be compared`, wayOn: READ_AGAIN };
 	}
 	if (changed === "stands") {
-		const more = (now.stands?.holding ?? []).filter((id) => !approved.stands?.holding.includes(id)).length;
-		const how = more === 0 ? "" : `: ${more} more issue${more === 1 ? " is" : "s are"} in the holding repo`;
-		return `the scrub has moved on since the approval was asked for${how}. Let the running session stop first, then reserve again`;
+		const more = added(said.stands?.holding, now.stands?.holding).length;
+		const { s, are } = several(more);
+		return {
+			saw: `The scrub has moved on since the approval was asked for${more === 0 ? "" : `: ${more} more issue${s} ${are} in the holding repo`}`,
+			wayOn: "Let the running session stop first, then reserve again."
+		};
 	}
-	const added = <T>(before: T[] | undefined, after: T[] | undefined): T[] => (after ?? []).filter((x) => !before?.includes(x));
-	const words: Record<string, () => string> = {
-		abort: () => (approved.abort?.length === 0 ? "that the repo is public" : "what abort can still do for this public repo as it is now"),
-		npm: () =>
-			added(approved.npm, now.npm).includes("attested")
-				? "that the root package has npm provenance"
-				: "what npm now answers for the root package",
-		pulls: () => {
-			const numbers = added(approved.pulls, now.pulls);
-			return `that pull request${numbers.length === 1 ? "" : "s"} ${numbers.join(", ")} ${numbers.length === 1 ? "is" : "are"} open`;
-		},
-		waits: () => {
-			const names = added(approved.waits, now.waits);
-			return `that environment${names.length === 1 ? "" : "s"} ${names.join(", ")} wait${names.length === 1 ? "s" : ""}`;
-		},
-		locks: () => {
-			const numbers = added(approved.locks, now.locks);
-			return `that issue${numbers.length === 1 ? "" : "s"} ${issueList(numbers)} ${numbers.length === 1 ? "is" : "are"} locked again`;
-		}
-	};
-	return `the approval didn't say ${words[changed]?.() ?? `what holds now for "${changed}"`} — reserve again and read the new text`;
+	const [, what] = Object.entries(UNSAID).find(([line]) => line === changed) ?? [];
+	return { saw: `The approval didn't say ${what ? what(said, now) : `what holds now for "${changed}"`}`, wayOn: READ_AGAIN };
 }
+
+/** {@link unsaid} as one refusal. */
+export const unsaidRefusal = (found: Unsaid): string => `${found.saw}. ${found.wayOn}`;
 
 /** The names of what changed, empty when nothing was seen to. */
 export const changedNames = (still: Still): string[] => (still.is === "changed" ? still.changes.flatMap((c) => c.names) : []);
