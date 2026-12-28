@@ -427,6 +427,8 @@ export type Unread = {
 	why: "limit" | "token" | "forbidden" | "missing" | "refused" | "noanswer" | "unsure";
 	until?: number;
 	text?: string;
+	/** `unsure`: GitHub showed that there is one. */
+	found?: true;
 };
 
 /** Whether a value stands for a failed read. A value's own `unread` field, as a destruction set's reasons, is not that. */

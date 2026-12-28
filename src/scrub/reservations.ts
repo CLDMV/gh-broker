@@ -1109,7 +1109,6 @@ export type SaidInput = {
 		pulls: number[];
 		waits: string[] | undefined;
 		list: string[] | undefined;
-		unread: readonly string[];
 		chain: ChainRecord | undefined;
 	};
 };
@@ -1126,7 +1125,6 @@ export function saidOf({ open, delete: del }: SaidInput): Partial<Said> {
 					pulls: del.pulls,
 					...(del.waits ? { waits: del.waits } : {}),
 					...(del.list ? { list: del.list } : {}),
-					...(del.unread.length > 0 ? { unread: [...del.unread] } : {}),
 					locks: lockedAgain(del.chain)
 				}
 			: {})

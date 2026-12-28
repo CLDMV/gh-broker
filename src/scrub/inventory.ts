@@ -34,8 +34,8 @@ export interface Sources {
 	refs?: number;
 	/** How many issues wait in the holding repo. */
 	issues?: number;
-	/** A line for each setting a delete's reserve names as unread. */
-	named?: string[];
+	/** By setting, the line for each one a delete's reserve names as unread. */
+	named?: Record<string, string>;
 }
 
 /** Names, or a count. `[]` and 0: there is none. `undefined`: not looked, or not known. */
@@ -210,7 +210,7 @@ export const INVENTORY: readonly Entry[] = [
 	lost("repo.traffic", 21, "Traffic statistics", GITHUBS_OWN),
 	hand("code.refs", 22, "Branches, tags and commits",
 		"The agent pushes the branches and tags again from its copy, and nothing checks that it did. Look afterwards.",
-		{ find: ({ refs }) => refs }),
+		{ page: "branches", find: ({ refs }) => refs }),
 	lost("code.commit-ids", 22, "Commit ids and signatures", "The cleaned commits are new ones, and an old signature doesn't fit them."),
 	first("code.old-clones", 22, "Old clones",
 		"One push from one brings the removed thing back. Ask everybody to push open work now and to delete the clone afterwards."),
@@ -417,6 +417,8 @@ export function sorted(sources: Sources): Record<Section, Line[]> {
 		}
 		const found = entry.find?.(sources);
 		const unsaid = sources.unsaid?.[entry.id];
+		// A named setting has its own line, which says more.
+		if (unsaid !== undefined && sources.named?.[entry.id] !== undefined) continue;
 		// What isn't known is never none.
 		const nothing = unsaid === undefined && (found === 0 || (Array.isArray(found) && found.length === 0));
 		sections[nothing ? "none" : SECTION[entry.result]].push({ entry, found, ...(unsaid === undefined ? {} : { unsaid }) });
@@ -573,7 +575,7 @@ const UNSAVED_YET = " The settings are saved when the session opens, so their na
 /** The list in one repo's approval. */
 export function listBlocks(repo: string, sources: Sources, how: How): Blocks {
 	const head = `The list. ${UNLOOKED}${sources.saved ? "" : UNSAVED_YET}`;
-	return { head: [head], ...headed(shown(sources), repo, how, sources.named) };
+	return { head: [head], ...headed(shown(sources), repo, how, Object.values(sources.named ?? {})) };
 }
 
 /** The list in a batch's approval: below each repo's line what has names in that repo, and once for all of them every
@@ -582,7 +584,7 @@ export function batchList(all: Sources[], how: How): { under: Blocks[]; common: 
 	const repos = all.map(shown);
 	const under = repos.map((repo, i) => ({
 		head: [
-			...(all[i]?.named ?? []).map((line) => `- ${line}`),
+			...Object.values(all[i]?.named ?? {}).map((line) => `- ${line}`),
 			...SHOWN.flatMap((name) =>
 				repo[name]
 					.filter(
