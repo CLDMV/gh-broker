@@ -16,6 +16,7 @@
 
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { SCRUB_ACTIONS, SCRUB_LIST, SCRUB_SCHEMA } from "../src/core/verbs/scrub/actions.ts";
+import { packageList } from "../src/scrub/reservations.ts";
 import { ScrubService } from "../src/scrub/service.ts";
 import { chainFixture, cleanHarnessDirs, grantFixture, harness, iso, T0 } from "./scrub-batch-harness.mjs";
 
@@ -178,6 +179,12 @@ describe("words the list gives a refusal", () => {
 		["a placeholder kind", { action: "placeholder_create", kind: MARK, ...T }, `"kind" is "pull" or left out`]
 	] as Array<[string, Record<string, unknown>, string]>)("%s", (_what, args, said) => {
 		expect(refused(args)).toContain(said);
+	});
+});
+
+describe("a stored package name with a line break", () => {
+	it("is shown quoted and escaped", () => {
+		expect(packageList(["ok", "Bad\nName"])).toBe('ok, "Bad\\nName"');
 	});
 });
 
