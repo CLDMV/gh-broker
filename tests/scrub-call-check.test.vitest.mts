@@ -259,6 +259,43 @@ describe("session_close names the live session, also the only one", () => {
 	});
 });
 
+describe("an empty list of losses", () => {
+	it.each([
+		["a reserve", { ...RESERVE, ...REPO, kind: "delete", accept: [] }],
+		["an item of a batch", { ...BATCH, items: [{ ...ITEM, accept: [] }] }]
+	] as Array<[string, Record<string, unknown>]>)("means none on %s", (_what, args) => {
+		expect(checked(args)).toMatchObject({ ok: true });
+	});
+});
+
+describe("a scrubId that matched nothing isn't repeated", () => {
+	const open = { action: "reserve", kind: "open", session: "sess-1", scrubToken: "tok-1", scrubId: MARK, budgets: {}, continuation: true };
+	const batch = {
+		action: "reserve",
+		kind: "batch",
+		step: "delete",
+		session: "sess-1",
+		scrubToken: "tok-9",
+		scrubId: MARK,
+		items: [{ owner: "example-org", repo: "repo" }]
+	};
+	it.each([
+		["a continuation without a chain", { ...open, owner: "example-org", repo: "missing" }, "no unfinished chain of this scrub", undefined],
+		["a continuation of another scrub's chain", { ...open, ...REPO }, `not to the one in "scrubId"`, "example-org/repo"],
+		["a batch item of another scrub's chain", batch, `not the one in "scrubId"`, undefined]
+	] as Array<[string, Record<string, unknown>, string, string | undefined]>)("%s", async (_what, args, said, target) => {
+		const h = harness();
+		const error = await h.call(args).then(
+			() => new Error("the call ran"),
+			(err) => err
+		);
+		expect(error.message).toContain(said);
+		expect(error.message).not.toContain(MARK);
+		expect(error.scrub?.target).toBe(target);
+		expect(JSON.stringify(error.scrub ?? {})).not.toContain(MARK);
+	});
+});
+
 describe("what matched nothing isn't repeated by the handlers", () => {
 	const ARGS = { session: "sess-1", scrubToken: "tok-1" };
 	const open = { action: "reserve", kind: "open", ...ARGS, scrubId: "scrub-9", budgets: {} };
