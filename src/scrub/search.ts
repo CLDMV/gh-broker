@@ -14,10 +14,11 @@ export type Listed = { number: number; nodeId: string };
 /** One issue by its original number: where it is, and its node where that is known. */
 export type Target = { number: number; in: SearchIn; node?: string; rebuilt?: true };
 
-/** Fewer comments or versions are believed when the same counts come this long after they were first seen; fewer renames
- * alone, which a move may drop, after the second time span. */
+/** Fewer comments or versions are believed when the same counts come this long after they were first seen. Fewer renames
+ * alone, which a move may drop, and the first read of an issue in holding, which GitHub may still be copying, after the
+ * second time span. */
 const FEWER_AFTER_MS = 10 * 60_000;
-const RENAMES_AFTER_MS = 60_000;
+const AGAIN_AFTER_MS = 60_000;
 /** Calls in a row that fail on one issue alone before it counts as unreadable. */
 const FAILED_MOST = 2;
 
@@ -79,8 +80,8 @@ export function entryAfter(
 	if (read.is === "try again") {
 		// Where GitHub answered nothing at all, no issue is to blame.
 		if (!read.smallest) return was;
-		const failed = (was.failed ?? 0) + 1;
-		return failed < FAILED_MOST ? { ...was, failed } : { ...unreadable(read.why), failed };
+		const failed = { node: target.node, calls: (was.failed?.node === target.node ? was.failed.calls : 0) + 1 };
+		return failed.calls < FAILED_MOST ? { ...was, failed } : { ...unreadable(read.why), failed };
 	}
 	if (read.is === "missing") return unreadable("GitHub shows no issue there");
 	if (read.is === "unreadable") return unreadable(read.why);
@@ -89,10 +90,11 @@ export function entryAfter(
 	// A rebuilt issue is a new one, so only its own earlier counts say anything.
 	const before = was.result && (!target.rebuilt || was.result.node === target.node) ? was.result.counts : undefined;
 	const { counts } = read;
-	if (before && (counts.comments < before.comments || counts.versions < before.versions || counts.renames < before.renames)) {
-		const wait = counts.comments < before.comments || counts.versions < before.versions ? FEWER_AFTER_MS : RENAMES_AFTER_MS;
-		const seen = lower && sameCounts(lower.counts, counts) ? lower : { counts, at: mark.at };
-		// A clock that was put back gives a time below zero, which is never long enough.
+	const fewer = before && (counts.comments < before.comments || counts.versions < before.versions);
+	const again = before ? counts.renames < before.renames : target.in === "holding";
+	const wait = fewer ? FEWER_AFTER_MS : again ? AGAIN_AFTER_MS : 0;
+	if (wait > 0) {
+		const seen = lower?.node === target.node && sameCounts(lower.counts, counts) ? lower : { counts, at: mark.at, node: target.node };
 		if (now - Date.parse(seen.at) < wait) return { ...was, failed: undefined, lower: seen };
 	}
 	const hits = wordsIn(list, read.places);
@@ -100,21 +102,44 @@ export function entryAfter(
 	return { ...kept, result: { ...mark, words, kinds: hits.map((hit) => hit.kind), counts } };
 }
 
-const found = (chain: ChainRecord, target: Target) => {
+type Known = Target & { node: string };
+const isKnown = (target: Target): target is Known => target.node !== undefined;
+
+const found = <T extends Target>(chain: ChainRecord, target: T) => {
 	const { result, unreadable } = resultFor(chain, target);
 	return { target, searched: Boolean(result ?? unreadable), hit: result && result.words.length > 0 ? result : undefined, unreadable };
 };
 
-/** The issues to read now: those with no result, and once there are none, those with a hit or that couldn't be read. */
-export function toRead(chain: ChainRecord, targets: readonly Target[]): Array<Target & { node: string }> {
-	const known = targets.flatMap((target) => (target.node === undefined ? [] : [found(chain, { ...target, node: target.node })]));
+/** Whether an issue with a known node has no result yet. */
+export const moreToRead = (chain: ChainRecord, targets: readonly Target[]): boolean =>
+	targets.filter(isKnown).some((target) => !found(chain, target).searched);
+
+/** The issues to read now: those with no result, and once there are none, those with a hit or that couldn't be read, the
+ * one read longest ago first. */
+export function toRead(chain: ChainRecord, targets: readonly Target[]): Known[] {
+	const known = targets.filter(isKnown).map((target) => found(chain, target));
 	const open = known.filter((issue) => !issue.searched);
-	const again = open.length > 0 ? open : known.filter((issue) => issue.hit ?? issue.unreadable);
-	return again.flatMap(({ target }) => (target.node === undefined ? [] : [{ ...target, node: target.node }]));
+	if (open.length > 0) return open.map((issue) => issue.target);
+	const readAt = ({ target }: { target: Target }): string => {
+		const { result, unreadable } = resultFor(chain, target);
+		return (unreadable ?? result)?.at ?? "";
+	};
+	const again = known.filter((issue) => issue.hit ?? issue.unreadable);
+	return again.sort((a, b) => readAt(a).localeCompare(readAt(b))).map((issue) => issue.target);
 }
 
-/** The answer: every issue by number, every word by its position counted from 1. `paused` says why the call stopped early. */
-export function searchReport(chain: ChainRecord, targets: readonly Target[], paused?: string) {
+/** The chain without what was found in an issue: for the save before text is written into it. */
+export function withoutSearch(chain: ChainRecord, original: number | undefined): ChainRecord {
+	if (original === undefined || !chain.search?.[String(original)]) return chain;
+	const { [String(original)]: _dropped, ...search } = chain.search;
+	return { ...chain, search };
+}
+
+/** Why a call stopped early: GitHub's points, with when they are back, or what GitHub answered. */
+export type Paused = { points: string } | { stopped: string };
+
+/** The answer: every issue by number, every word by its position counted from 1. */
+export function searchReport(chain: ChainRecord, targets: readonly Target[], paused?: Paused) {
 	const issues = targets.map((target) => found(chain, target));
 	const hits = issues.flatMap(({ target, hit }) =>
 		hit ? [{ issue: target.number, words: hit.words.map((word) => word + 1), in: hit.kinds }] : []
@@ -126,11 +151,18 @@ export function searchReport(chain: ChainRecord, targets: readonly Target[], pau
 		word: i + 1,
 		issues: hits.filter((hit) => hit.words.includes(i + 1)).length
 	}));
+	const more = moreToRead(chain, targets);
+	const why = !paused
+		? []
+		: "stopped" in paused
+			? [`The read stopped: ${paused.stopped}.`]
+			: [`GitHub's query points are nearly used up; they are back at ${paused.points}.`];
+	const call = !more ? [] : paused && "points" in paused ? ["Call it again after that."] : ["Call it again."];
 	const text = [
 		`searched ${targets.length - open.length} of ${targets.length}: ${hits.length} hold a listed word, ${unreadable.length} can't be read.`,
 		...(lost > 0 ? [`${lost} can't be looked up: their move isn't settled, or GitHub's id for them isn't on record.`] : []),
-		...(paused ? [paused] : []),
-		...(open.length > lost ? ["Call it again."] : [])
+		...why,
+		...call
 	].join(" ");
 	const proposal = chain.words?.proposed
 		? { proposal: "another list was sent after the delete; it isn't approved yet, so it isn't searched" }

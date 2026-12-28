@@ -150,11 +150,18 @@ export const oneOf = <T extends string>(values: readonly T[], description?: stri
 });
 
 /** A list with at least one entry. */
-export const listOf = <T>(item: Arg<T>, description?: string, opts: { minItems?: number; unique?: boolean } = {}): Arg<T[]> => ({
+export const listOf = <T>(
+	item: Arg<T>,
+	description?: string,
+	opts: { minItems?: number; unique?: boolean; empty?: boolean } = {}
+): Arg<T[]> => ({
 	schema: shown({ type: "array", ...(opts.minItems === undefined ? {} : { minItems: opts.minItems }), items: item.schema }, description),
-	expected: `a non-empty list, each entry ${item.expected}${opts.unique ? ", each once" : ""}`,
+	expected: `${opts.empty ? "a list" : "a non-empty list"}, each entry ${item.expected}${opts.unique ? ", each once" : ""}`,
 	is: (v): v is T[] =>
-		Array.isArray(v) && v.length > 0 && v.every((entry) => item.is(entry)) && (!opts.unique || new Set(v).size === v.length),
+		Array.isArray(v) &&
+		(opts.empty || v.length > 0) &&
+		v.every((entry) => item.is(entry)) &&
+		(!opts.unique || new Set(v).size === v.length),
 	entry: item,
 	fault(value, name, at) {
 		const bad = Array.isArray(value) ? value.findIndex((entry) => !item.is(entry)) : -1;

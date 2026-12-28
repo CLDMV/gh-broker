@@ -312,10 +312,10 @@ export interface SearchEntry {
 	result?: SearchMark & { words: number[]; kinds: string[]; counts: SearchCounts };
 	/** A later read that couldn't read it all. */
 	unreadable?: SearchMark & { why: string };
-	/** Calls in a row that failed on this issue alone. */
-	failed?: number;
-	/** Fewer entries than at the last whole read, and when these counts were first seen. */
-	lower?: { counts: SearchCounts; at: string };
+	/** Calls in a row that failed on this issue alone, at this node. */
+	failed?: { node: string; calls: number };
+	/** Counts that have to be seen again before they are believed, where and when they were first seen. */
+	lower?: { counts: SearchCounts; at: string; node: string };
 }
 
 export interface ChainRecord {
@@ -945,8 +945,8 @@ const isSearchEntry = (v: unknown): v is SearchEntry =>
 			v.result.kinds.every((kind) => typeof kind === "string") &&
 			isSearchCounts(v.result.counts))) &&
 	(v.unreadable === undefined || (isSearchMark(v.unreadable) && typeof v.unreadable.why === "string")) &&
-	(v.failed === undefined || isCount(v.failed)) &&
-	(v.lower === undefined || (isObject(v.lower) && isIso(v.lower.at) && isSearchCounts(v.lower.counts)));
+	(v.failed === undefined || (isObject(v.failed) && typeof v.failed.node === "string" && isCount(v.failed.calls))) &&
+	(v.lower === undefined || (isObject(v.lower) && typeof v.lower.node === "string" && isIso(v.lower.at) && isSearchCounts(v.lower.counts)));
 const isSearch = (v: unknown): v is Record<string, SearchEntry> => isObject(v) && Object.values(v).every(isSearchEntry);
 
 const isChainWords = (v: unknown): v is ChainWords =>

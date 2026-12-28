@@ -220,7 +220,7 @@ import {
 	type Settled,
 	sentBack
 } from "./moves.ts";
-import { entryAfter, searchReport, searchTargets, toRead, type Listed } from "./search.ts";
+import { entryAfter, moreToRead, searchReport, searchTargets, toRead, withoutSearch, type Listed, type Paused } from "./search.ts";
 import { wordFaults } from "./words.ts";
 import { savedList, takeWords, wordsInForce, type WordsFile } from "./words-store.ts";
 
@@ -253,7 +253,8 @@ const SEARCH_BATCH = 10;
 /** The list a call of `issue_search` brings, undefined for none, or why it isn't taken: all word faults at once. */
 function sentWords(words: unknown, reason: unknown): WordsFile | string | undefined {
 	const why = typeof reason === "string" ? reason : undefined;
-	const list = Array.isArray(words) ? words.filter((word): word is string => typeof word === "string") : undefined;
+	// The call's check has already refused a list with anything but texts.
+	const list = Array.isArray(words) ? words.map(String) : undefined;
 	if (why !== undefined && list?.length !== 0) return '"reason" is taken only with an empty "words" list';
 	if (!list) return undefined;
 	if (list.length === 0) return why === undefined ? 'an empty "words" list is taken only with a "reason"' : { words: list, reason: why };
@@ -10648,12 +10649,12 @@ export class ScrubService implements ScrubVerbs {
 		const repoOf = (where: SearchIn): number | null =>
 			where === "holding" ? this.holdingIdFor(action) : where === "new" ? chain.newId : chain.oldId;
 		const started = this.now();
-		let paused: string | undefined;
+		let paused: Paused | undefined;
 		for (let at = 0; at < queue.length && !paused && this.now() - started < SEARCH_CALL_MS; at += SEARCH_BATCH) {
 			const batch = queue.slice(at, at + SEARCH_BATCH);
 			const { issues, rate } = await this.gh.issueHistories(batch.map((target) => target.node));
 			const now = this.effectiveNow(this.mustRead());
-			await this.patchStartedChain(scope, (held) => {
+			const saved = await this.patchStartedChain(scope, (held) => {
 				const search = { ...held.search };
 				for (const target of batch) {
 					const read = issues.get(target.node);
@@ -10662,15 +10663,17 @@ export class ScrubService implements ScrubVerbs {
 				}
 				return { ...held, search };
 			});
+			// The chain ended or was started over: the refusal below says so.
+			if (!saved) break;
 			const stopped = [...issues.values()].find((read) => read.is === "try again" && !read.smallest);
-			if (stopped?.is === "try again") paused = `The read stopped: ${stopped.why}.`;
-			else if (rate && rate.remaining < rate.limit / 10)
-				paused = `GitHub's query points are nearly used up; they are back at ${rate.resetAt ?? "the next hour"}.`;
+			if (stopped?.is === "try again") paused = { stopped: stopped.why };
+			else if (rate && rate.remaining < rate.limit / 10) paused = { points: rate.resetAt ?? "the next hour" };
 		}
-		if (queue.length > 0) listed = await list();
 		// What was read is saved, so a session that ran out meanwhile doesn't lose the answer.
 		const last = this.startedChain(this.mustRead(), scope)?.chain;
 		if (!last) throw refused(`the chain this call started on at ${chain.oldName} is no longer open`);
+		// "All searched" is said only over a list read after the reads; otherwise the next call lists anyway.
+		if (queue.length > 0 && !moreToRead(last, searchTargets(last, listed))) listed = await list();
 		return { result: searchReport(last, searchTargets(last, listed), paused), audit: context };
 	}
 
@@ -10820,7 +10823,9 @@ export class ScrubService implements ScrubVerbs {
 		tokenHash: string,
 		budget: string,
 		// root's waive can move the phase while the call reads. dispatch brings its own check: its phase is its config entry's.
-		phaseCheck = (chain: ChainRecord, at: ScrubAudit, suffix: string): void => this.requirePhase(action, chain, at, suffix)
+		phaseCheck = (chain: ChainRecord, at: ScrubAudit, suffix: string): void => this.requirePhase(action, chain, at, suffix),
+		// The issue the action writes text into: what a search found in it no longer holds (#536).
+		rewrites?: number
 	): Promise<SessionRecord> {
 		return this.store.run(() => {
 			const state = this.mustRead();
@@ -10832,7 +10837,7 @@ export class ScrubService implements ScrubVerbs {
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
 			// A comparison from before a restore says nothing once one begins, also if the broker stops in it.
 			const stale = action === "settings_restore" && scope2.chain.settingsDiff ? { settingsDiff: null } : {};
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, ...stale, sessions });
+			this.writeChain(state, scope2.scrub.scrubId, { ...withoutSearch(scope2.chain, rewrites), ...stale, sessions });
 			return spentSession;
 		});
 	}
@@ -11450,13 +11455,14 @@ export class ScrubService implements ScrubVerbs {
 		const own = comments.filter((c) => this.hasMarker(c.body, "comment", scope.chain, original, sourceComment));
 		const ownComment = own[0];
 		if (own.length > 0 && ownComment) {
-			// An earlier attempt with an uncertain outcome already posted THIS comment.
+			// An earlier attempt with an uncertain outcome already posted THIS comment, perhaps after a search read the issue.
+			if (scope.chain.search?.[String(original)]) await this.patchStartedChain(scope, (held) => withoutSearch(held, original));
 			return {
 				result: { comment: original, sourceComment, commentId: ownComment.id, adopted: true, phase: scope.chain.phase },
 				audit: context
 			};
 		}
-		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "rebuildComments");
+		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "rebuildComments", undefined, original);
 		const marked = `${body}\n\n${this.commentMarker(scope.chain, original, sourceComment)}`;
 		await this.pacer.acquire();
 		try {
@@ -12237,7 +12243,7 @@ export class ScrubService implements ScrubVerbs {
 					}
 				);
 		}
-		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "edits");
+		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "edits", undefined, original);
 		await this.pacer.acquire();
 		try {
 			if (commentId !== undefined) await this.gh.setCommentBody(scope.chain.oldName, commentId, body);

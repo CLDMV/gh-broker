@@ -1272,9 +1272,7 @@ async function allIssuesOf(
 		signal
 	);
 	if ("why" in walk) throw new Error(`${route} ${walk.why}`);
-	// `pull_request` marks a PR only when it is an object.
-	const numbers = walk.rows.filter((item) => !isRecordRest(item.pull_request)).map((item) => Number(item.number));
-	if (numbers.length === 0) await expectNoIssues(octokit, owner, repo, signal);
+	const numbers = (await issuesIn(octokit, owner, repo, walk.rows, signal)).map((item) => Number(item.number));
 	return { count: numbers.length, lowest: numbers.length === 0 ? undefined : numbers.reduce((a, b) => (b < a ? b : a)) };
 }
 
@@ -1285,15 +1283,26 @@ async function issueNodesOf(
 	signal: { signal: AbortSignal } | undefined
 ): Promise<Array<{ number: number; nodeId: string }>> {
 	const { rows } = await issueRows(octokit, owner, repo, signal);
-	const nodes = rows
-		.filter((row) => !isRecordRest(row.pull_request))
-		.map((row) => {
-			if (typeof row.number !== "number" || typeof row.node_id !== "string")
-				throw new Error("a row of the issues list carried no number or node id");
-			return { number: row.number, nodeId: row.node_id };
-		});
-	if (nodes.length === 0) await expectNoIssues(octokit, owner, repo, signal);
-	return nodes;
+	return (await issuesIn(octokit, owner, repo, rows, signal)).map((row) => {
+		if (typeof row.number !== "number" || typeof row.node_id !== "string")
+			throw new Error("a row of the issues list carried no number or node id");
+		return { number: row.number, nodeId: row.node_id };
+	});
+}
+
+/** The issues among the rows of the issues list, pull requests left out. None is believed only when GitHub's second count
+ * says so too. */
+async function issuesIn<Row extends { pull_request?: unknown }>(
+	octokit: Octokit,
+	owner: string,
+	repo: string,
+	rows: readonly Row[],
+	signal: { signal: AbortSignal } | undefined
+): Promise<Row[]> {
+	// `pull_request` marks a PR only when it is an object.
+	const issues = rows.filter((row) => !isRecordRest(row.pull_request));
+	if (issues.length === 0) await expectNoIssues(octokit, owner, repo, signal);
+	return issues;
 }
 
 /** Whether the repo has ANY pull request (open or closed — PC's adoption needs zero PRs
