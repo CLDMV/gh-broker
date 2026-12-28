@@ -30,6 +30,7 @@ const ARGS = { session: "sess-1", scrubToken: "tok-1" };
 const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
 const REPO = "example-org/repo";
 const PKG = "@example/pkg";
+const DELETED = { delete: { attempted: iso(T0), confirmed: iso(T0) }, create: { attempted: iso(T0), confirmed: iso(T0) }, newId: 42 };
 type H = ReturnType<typeof harness>;
 type Kind = "open" | "further" | "delete" | "npm_ack";
 
@@ -257,10 +258,35 @@ describe("a further session", () => {
 		for (const a of made) for (const b of made) if (a.text !== b.text) expect(a.stands, a.text + b.text).not.toBe(b.stands);
 	});
 
+	it.each<[string, Record<string, unknown>, Record<string, unknown>, string, string]>([
+		["the covered delete once", {}, { covered: { delete: iso(T0 + 86_400_000) } }, "delete the original", "repo_delete"],
+		[
+			"comments that are named with their issues",
+			{ phase: "created", ...DELETED },
+			{ liveId: 42 },
+			"comment_rebuild",
+			"delete the original"
+		]
+	])("counts %s", (_name, over, input, there, absent) => {
+		const { stands } = furtherSessionText({
+			chain: chainFixture(over),
+			budgets: { transfersOut: 9, rebuilds: 9, rebuildComments: 9 },
+			liveId: 11,
+			unproven: false,
+			covered: {},
+			dispatch: [],
+			skippable: [],
+			waived: false,
+			note: "",
+			...input
+		} as never);
+		expect(stands.can).toContain(there);
+		expect(stands.can).not.toContain(absent);
+	});
+
 	// The same within each later phase. Named exception: a setting that failed is skipped in "failed" words, else in "fails" words.
 	it.each(["created", "walked", "restored", "actions-on"])("has other facts wherever its text differs, in %s", (phase) => {
-		const deleted = { delete: { attempted: iso(T0), confirmed: iso(T0) }, create: { attempted: iso(T0), confirmed: iso(T0) }, newId: 42 };
-		const chain = (over: Record<string, unknown>) => chainFixture({ phase, ...deleted, ...over }) as unknown as ChainRecord;
+		const chain = (over: Record<string, unknown>) => chainFixture({ phase, ...DELETED, ...over }) as unknown as ChainRecord;
 		const budgets = { transfersBack: 9, settings: 9, holdingDeletes: 9, placeholderDeletes: 9, dispatches: 9 };
 		const variants: Array<[Record<string, unknown>, Record<string, unknown>]> = [
 			[{}, {}],
@@ -467,7 +493,7 @@ describe("a delete", () => {
 			.mockResolvedValue(undefined);
 		vi.mocked(h.github.ownerRepoList).mockResolvedValue([]);
 		npm(h, true);
-		await consume();
+		await expect(consume()).rejects.toThrow("the crash recovery confirmed it");
 		expect(chainOf(h.readState()).delete.confirmed).not.toBeNull();
 	});
 });
