@@ -48,12 +48,9 @@ describe("a waived Actions item while Actions may still be on", () => {
 			{ item: "actions:off", status: 500 }
 		];
 		const h = restoreHarness(restoreScrub([restoreChain({ phase: "restored", restoreFailures: { actions: failures } })]));
-		const out = (await h.call(
-			actionArgs({ action: "restore_waive", kind: "actions", item: "actions", reason: "the org policy refuses it" })
-		)) as {
-			phase: string;
-		};
-		expect(out.phase).toBe("restored");
+		await expect(
+			h.call(actionArgs({ action: "restore_waive", kind: "actions", item: "actions", reason: "the org policy refuses it" }))
+		).rejects.toThrow(/Actions/);
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("restored");
 	});
 });

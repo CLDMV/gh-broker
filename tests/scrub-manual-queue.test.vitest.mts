@@ -602,12 +602,12 @@ describe("settings_restore failures reach manual.md (#384)", () => {
 		throw Object.assign(new Error("failed"), { status });
 	};
 
-	it("22: halfway through, an item that failed with a 422 is in manual.md before the 500 comes back", async () => {
+	it("22: halfway through, an item that failed with a 422 is in manual.md before the 429 comes back", async () => {
 		const h = restoreHarness(scrubFixture([onboarded(withLabel())]), {
 			createLabel: vi.fn(failing(422)),
-			listVariables: vi.fn(failing(500))
+			defaultBranch: vi.fn(failing(429))
 		});
-		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels", "variables"] }))).rejects.toThrow(/failed/);
+		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels", "default_branch"] }))).rejects.toThrow(/failed/);
 		expect(h.manual()).toMatch(/the restore of labels "bug" failed with 422 — waivable with restore_waive/);
 		expect(h.readState().manual).toBeUndefined();
 	});
