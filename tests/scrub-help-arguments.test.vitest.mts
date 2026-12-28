@@ -84,7 +84,7 @@ const CASES: Record<string, Variant[]> = {
 			name: 'kind "delete"',
 			chain: "moved-out",
 			args: { kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: TOKEN },
-			optional: { accept: ["release.tags"], pulls: { saved: 0 } }
+			optional: { accept: ["release.tags"], pulls: { saved: 0 }, switches: {} }
 		},
 		{
 			name: 'kind "npm_ack"',
@@ -199,6 +199,7 @@ const CASES: Record<string, Variant[]> = {
 	abort: [ONLY_TOKEN],
 	finish: [ONLY_TOKEN],
 	issue_search: [{ ...ONLY_TOKEN, optional: { words: ["made-up-word"], reason: "r" } }],
+	switch_done: [{ name: "repo, name, token", chain: "none", args: { repo: "example-org/repo", name: "lfs", scrubToken: TOKEN } }],
 	lock_release: [ONLY_TOKEN]
 };
 

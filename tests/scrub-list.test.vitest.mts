@@ -179,7 +179,7 @@ describe("the list in a delete's approval", () => {
 			"- This version sets it while the new repo is still private, where GitHub offers it only with a paid product. Check it once the repo is public: Secret scanning, push protection, Advanced Security and Code Security — https://github.com/example-org/repo/settings/security_analysis",
 			"- This version doesn't switch Pages on yet. Do it once the repo is public: Pages — https://github.com/example-org/repo/settings/pages",
 			"GITHUB DOESN'T SAY. Look yourself: https://github.com/example-org/repo/settings",
-			"- Only on the website, no call reads or sets these: Closing issues when a pull request merges; Wiki editing for collaborators only; LFS files in downloads; Limit on refs per push; Codespaces prebuilds; Who may approve pull requests; Reported content; Archive Program; The repo's own Dependabot rules; Automatic dependency submission",
+			"- Only on the website, no call reads or sets these: Closing issues when a pull request merges; Wiki editing for collaborators only; LFS files in downloads; Limit on refs per push; Codespaces prebuilds; Who may approve pull requests; The repo's own Dependabot rules; Automatic dependency submission",
 			"- GitHub doesn't document whether a move keeps it: Timeline of moved issues",
 			"- GitHub doesn't document whether a move keeps it. It can contain the removed thing: An artifact attached to an issue",
 			"- This version doesn't know it, so it can't say what it is or bring it back: Field (example_setting)",
@@ -193,7 +193,7 @@ describe("the list in a delete's approval", () => {
 			"- Environment: prod",
 			"- Name and owner; Description, homepage, template switch and sign-off switch; Which features are on; Merge settings and default merge messages; Default branch; Issues: 1; Issue numbers; Labels and milestone of a moved issue; Locked issues; Reactions on moved issues; Variables of environments; Organization secrets and variables for Actions and Dependabot shared with the repo; Actions on or off, and allowed actions",
 			"CHECKED, AND THERE IS NONE: Custom property; Tags of immutable releases; Numbers of pull requests; Texts, comments and reviews of pull requests; Edit history of pull requests; Reactions on pull requests; Timeline of pull requests; Webhook without a usable address; Part of an environment's protection; App's rule on an environment; \"Administrators may bypass\" off; Archived mark; SHA-256 format",
-			"ONLY IN PUBLIC REPOS, so not here: Interaction limit; Limit on open pull requests; Public forks; Approval for forks; Private vulnerability reports",
+			"ONLY IN PUBLIC REPOS, so not here: Interaction limit; Limit on open pull requests; Reported content; Archive Program; Public forks; Approval for forks; Private vulnerability reports",
 			"END OF LIST"
 		]);
 	});

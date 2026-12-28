@@ -1,0 +1,319 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/scrub-switches-done.test.vitest.mts
+ *	@Date: 2026-12-28T00:00:00-08:00 (1798444800)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-28T00:00:00-08:00 (1798444800)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/** The settings GitHub shows to no program, after the opening: at the delete, put back by hand and ticked off. */
+
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { scrubCommand, writeScrubFile, type ScrubDeps } from "../src/cli/scrub.ts";
+import { readScrubFile } from "../src/scrub/store.ts";
+import type { ScrubState } from "../src/scrub/types.ts";
+import { takeWords } from "../src/scrub/words-store.ts";
+import { chain as restoreChain, cleanRestoreDirs, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
+import { T0, chainFixture, cleanHarnessDirs, harness, iso } from "./scrub-batch-harness.mts";
+
+afterAll(() => {
+	cleanHarnessDirs();
+	cleanRestoreDirs();
+});
+
+const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
+const REPO = "example-org/repo";
+const PAGE = "https://github.com/example-org/repo/settings";
+const HIDDEN = "the value holds a listed name, so it isn't shown here; it stands in the approval of the opening";
+const ARGS = { session: "sess-1", scrubToken: "tok-1" };
+
+const SWITCHED = {
+	used: { lfs: { value: "release archives need them" }, pushes: { value: "5 at most" } },
+	here: [],
+	unsure: ["reviews"],
+	unused: { closing: iso(T0) }
+};
+/** The chain once its new repo is there. */
+const remade = (over: Record<string, unknown> = {}): Record<string, unknown> =>
+	chainFixture({
+		phase: "created",
+		newId: 42,
+		delete: { attempted: iso(T0), confirmed: iso(T0) },
+		create: { attempted: iso(T0), confirmed: iso(T0) },
+		movedOut: {},
+		switches: SWITCHED,
+		...over
+	});
+
+const LFS = '  [ ] LFS files in downloads (lfs): "release archives need them"';
+const PUSHES = '  [ ] Limit on refs per push (pushes): "5 at most"';
+const LIST = [
+	"PUT BACK BY HAND in example-org/repo: 2 of 2 still open. The broker can't check this; a tick only records that somebody said so.",
+	"Different from a new repo here, to be put back by hand at the end:",
+	LFS,
+	`      ${PAGE} (Archives)`,
+	PUSHES,
+	`      ${PAGE} (General, Pushes)`,
+	"Not sure, so look at these:",
+	`  Who may approve pull requests: ${PAGE} (menu: Moderation options, Code review limits)`,
+	`You weren't asked about these. If one was changed, the change is lost: Wiki editing for collaborators only, Archive Program, Codespaces prebuilds, Reported content, The repo's own Dependabot rules, Automatic dependency submission — ${PAGE}`
+];
+
+type World = ReturnType<typeof harness>;
+const chainOf = (h: { readState: () => ScrubState }, at = 0) => h.readState().scrubs["scrub-1"]!.chains[at]!;
+const listOf = async (h: World): Promise<string[] | undefined> =>
+	((await h.call({ action: "session_status" })) as { chains: Array<{ putBack?: string[] }> }).chains[0]!.putBack;
+const tick = (h: World, name: string, more: Record<string, unknown> = {}) =>
+	h.call({ action: "switch_done", repo: REPO, name, scrubToken: "tok-1", ...more });
+const manual = async (h: World): Promise<string> => {
+	await h.store.flush();
+	return readFileSync(join(dirname(h.statePath), "manual.md"), "utf8");
+};
+
+/** Root's `scrub switch-done` on a harness's store. */
+function root(h: World, args: string[]): { done: Promise<number>; lines: string[] } {
+	const lines: string[] = [];
+	const deps = {
+		log: (line: string) => void lines.push(line),
+		error: (line: string) => void lines.push(line),
+		now: () => h.clock.t,
+		readStore: (path: string) => readScrubFile(path),
+		writeStore: (path: string, state: ScrubState, expected: string) => writeScrubFile(path, state, OWNER, { expected }),
+		audit: () => {}
+	};
+	const config = { otp: { statePath: join(dirname(h.statePath), "otp-state.json") } };
+	return { done: scrubCommand("switch-done", args, config, deps as unknown as ScrubDeps), lines };
+}
+
+/** The chain given a saved word list. */
+function listed(h: World, word: string): void {
+	takeWords(h.store, h.readState(), "scrub-1", chainOf(h), { words: [word] }, { now: T0, cooldownUntilMs: 0 });
+}
+
+describe("the put-back list", () => {
+	it("stands in session_status once the new repo is there", async () => {
+		const h = harness({ chains: [remade()] });
+		expect(await listOf(h)).toEqual(LIST);
+	});
+
+	it("is not there before the new repo is, while finished chains keep it", async () => {
+		const before = harness({ chains: [chainFixture({ switches: SWITCHED })] });
+		expect(await listOf(before)).toBeUndefined();
+		const over = harness({ chains: [remade({ phase: "finished", finishedAt: iso(T0) })] });
+		expect(await listOf(over)).toEqual(LIST);
+	});
+
+	it("says for a chain from before the question that nothing was asked", async () => {
+		const h = harness({ chains: [remade({ switches: undefined })] });
+		const lines = await listOf(h);
+		expect(lines?.[0]).toBe("SETTINGS GITHUB SHOWS TO NO PROGRAM, in example-org/repo:");
+		expect(lines?.[1]).toContain("You weren't asked about these.");
+		expect(lines).toHaveLength(2);
+	});
+
+	it("leaves out a value that holds a listed name", async () => {
+		const h = harness({ chains: [remade()] });
+		listed(h, "archives");
+		const lines = await listOf(h);
+		expect(lines).toContain(`  [ ] LFS files in downloads (lfs): ${HIDDEN}`);
+		expect(lines).toContain(PUSHES);
+		expect(JSON.stringify(lines)).not.toContain("release archives");
+	});
+
+	it("goes into manual.md when the repo is created", async () => {
+		const sessions = [
+			{ openedAt: iso(T0), expiresAt: iso(T0 + 4_965_000), declared: { create: 1, settings: 5 }, remaining: { create: 1, settings: 5 } }
+		];
+		const h = harness({
+			chains: [
+				chainFixture({
+					phase: "deleted",
+					delete: { attempted: iso(T0), confirmed: iso(T0) },
+					movedOut: {},
+					sessions,
+					switches: SWITCHED
+				})
+			]
+		});
+		vi.mocked(h.github.identity).mockResolvedValue(undefined);
+		Object.assign(h.github, {
+			repoCreate: vi.fn(async () => ({ id: 42, fullName: REPO })),
+			repoFacts: vi.fn(async () => ({
+				id: 42,
+				fullName: REPO,
+				private: true,
+				createdAt: iso(T0 + 5_000),
+				hasDiscussions: false,
+				description: `repo-scrub create ${REPO} ${chainOf(h).create.attempts?.at(-1)?.nonce}`
+			})),
+			setRepoMeta: vi.fn(async () => {}),
+			setActionsPermissions: vi.fn(async () => undefined),
+			setRepoFeatures: vi.fn(async () => undefined)
+		});
+		await h.call({ action: "repo_create", scrubToken: "tok-1" });
+		const text = await manual(h);
+		expect(text).toContain(`scrub-1 ${REPO}: ${LFS}\n`);
+		expect(text).toContain(`${PAGE} (General, Pushes)`);
+	});
+
+	it("stands in finish's result, and can be ticked afterwards", async () => {
+		const at = iso(T0);
+		const h = restoreHarness(
+			scrubFixture([
+				restoreChain({
+					phase: "actions-on",
+					snapshot: { ...restoreChain().snapshot!, kinds: {}, orgSecretAccess: { actions: [], dependabot: [], variables: [] } },
+					secretAccess: { at, done: [] },
+					onboarding: { workflow: "org-onboarding.yml", repo: "example-org/tools", runId: 5, bound: true, dispatchedAt: at },
+					switches: SWITCHED
+				})
+			])
+		);
+		const out = (await h.call({ action: "finish" })) as { putBack?: string[] };
+		expect(out.putBack).toContain(LFS);
+		await expect(h.call({ action: "switch_done", repo: REPO, name: "lfs" })).resolves.toEqual({
+			text: "Ticked lfs in example-org/repo. Still open: pushes."
+		});
+	});
+});
+
+describe("ticking one off", () => {
+	it("by the agent is saved, listed in manual.md and shown", async () => {
+		const h = harness({ chains: [remade()] });
+		await expect(tick(h, "lfs")).resolves.toEqual({ text: "Ticked lfs in example-org/repo. Still open: pushes." });
+		expect(chainOf(h).switches!.used.lfs).toEqual({
+			value: "release archives need them",
+			done: { at: iso(T0), by: "agent" }
+		});
+		expect(await listOf(h)).toContain(
+			'  [x] LFS files in downloads (lfs): "release archives need them", ticked on Dec 1, 2026 by the agent'
+		);
+		expect(await manual(h)).toContain('the setting "lfs" was ticked off by the agent');
+		await expect(tick(h, "pushes")).resolves.toEqual({ text: "Ticked pushes in example-org/repo. Nothing is left open." });
+	});
+
+	it("by root differs only in who", async () => {
+		const h = harness({ chains: [remade()] });
+		const { done, lines } = root(h, [REPO, "lfs"]);
+		await expect(done).resolves.toBe(0);
+		expect(lines).toEqual(["Ticked lfs in example-org/repo. Still open: pushes."]);
+		expect(chainOf(h).switches!.used.lfs!).toEqual({ value: "release archives need them", done: { at: iso(T0), by: "root" } });
+		expect(await listOf(h)).toContain('  [x] LFS files in downloads (lfs): "release archives need them", ticked on Dec 1, 2026 by root');
+	});
+
+	it.each([
+		["a name that isn't open", "wiki", {}, '"wiki" isn\'t open in example-org/repo. Open there: lfs, pushes.'],
+		["a name there is none of", "nothing", {}, "That name isn't open in example-org/repo. Open there: lfs, pushes."],
+		["another key", "lfs", { scrubToken: "tok-2" }, "No scrub of yours has a chain for example-org/repo."]
+	])("is refused for %s", async (_what, name, more, message) => {
+		const h = harness({ chains: [remade()] });
+		await expect(tick(h, name, more)).rejects.toMatchObject({ message });
+		expect(chainOf(h).switches).toEqual(SWITCHED);
+	});
+
+	it("is refused before the new repo is there", async () => {
+		const h = harness({ chains: [chainFixture({ switches: SWITCHED })] });
+		await expect(tick(h, "lfs")).rejects.toMatchObject({
+			message: "example-org/repo isn't created yet, so there is nothing to tick off."
+		});
+		await expect(root(h, ["example-org/other", "lfs"]).done).rejects.toThrow("No chain for example-org/other.");
+	});
+
+	it("takes the newest chain that has a new repo", async () => {
+		const over = (openedAt: number) => ({
+			phase: "finished",
+			finishedAt: iso(openedAt),
+			sessions: [{ openedAt: iso(openedAt), expiresAt: iso(openedAt), declared: {}, remaining: {} }]
+		});
+		const h = harness({ chains: [remade({ ...over(T0), nonce: "nonce-0" }), remade(over(T0 + 1000)), chainFixture()] });
+		await tick(h, "lfs");
+		expect(chainOf(h, 0).switches!.used.lfs!.done).toBeUndefined();
+		expect(chainOf(h, 1).switches!.used.lfs!.done).toBeDefined();
+	});
+});
+
+/** A chain ready for its delete, whose owner GitHub names. */
+function doomed(): World {
+	const h = harness({ chains: [chainFixture({ switches: SWITCHED })] });
+	vi.mocked(h.github.identity).mockImplementation(async (name: string) =>
+		name === REPO ? ({ id: 11, fullName: name, ownerId: 5 } as never) : undefined
+	);
+	return h;
+}
+const reserveDelete = async (h: World, switches?: unknown): Promise<{ summary: string[] }> =>
+	(await h.call({
+		action: "reserve",
+		kind: "delete",
+		owner: "example-org",
+		repo: "repo",
+		...ARGS,
+		...(switches ? { switches } : {})
+	})) as { summary: string[] };
+
+describe("the delete", () => {
+	it("says again what is different here and what nobody asked", async () => {
+		const { summary } = await reserveDelete(doomed());
+		expect(summary).toContain('  LFS files in downloads: "release archives need them"');
+		expect(summary.filter((line) => line.startsWith("You weren't asked about these."))).toHaveLength(1);
+	});
+
+	it("takes new answers, says what they change, and saves them with the send", async () => {
+		const h = doomed();
+		const { summary } = await reserveDelete(h, { unused: ["lfs"], here: ["pushes"], used: { wiki: "everybody edits" } });
+		expect(summary).toContain('LFS files in downloads: changed from "release archives need them" to no, in no repo of example-org');
+		expect(summary).toContain('Limit on refs per push: changed from "5 at most" to not here');
+		expect(summary).toContain('  Wiki editing for collaborators only: "everybody edits"');
+		expect(chainOf(h).switches).toEqual(SWITCHED);
+		await h.call({ action: "repo_delete", reservationId: h.readState().reservation!.id, otp: "123456", ...ARGS });
+		expect(chainOf(h).switches).toMatchObject({ used: { wiki: { value: "everybody edits" } }, here: ["pushes"], unsure: ["reviews"] });
+		expect(Object.keys(chainOf(h).switches!.unused).sort()).toEqual(["closing", "lfs"]);
+		expect(Object.keys(h.readState().switches!["5"]!)).toEqual(["lfs"]);
+	});
+
+	it("marks a value that holds a listed name, and shows it", async () => {
+		const h = doomed();
+		listed(h, "archives");
+		const { summary } = await reserveDelete(h);
+		expect(summary).toContain('  LFS files in downloads: "release archives need them" (holds a listed name)');
+	});
+
+	it("takes them per item in a batch, and the draw saves them", async () => {
+		const h = doomed();
+		const items = [{ owner: "example-org", repo: "repo", switches: { used: { wiki: "everybody edits" } } }];
+		const { summary } = (await h.call({ action: "reserve", kind: "batch", step: "delete", scrubId: "scrub-1", items, ...ARGS })) as {
+			summary: string[];
+		};
+		expect(summary).toContain('  Wiki editing for collaborators only: "everybody edits"');
+		await h.call({ action: "batch_approve", reservationId: h.readState().reservation!.id, otp: "123456", ...ARGS });
+		const { grantId } = h.readState().grants[0]!;
+		h.clock.t += 60_000;
+		await h.call({ action: "batch_draw", grantId, owner: "example-org", repo: "repo", ...ARGS });
+		expect(Object.keys(chainOf(h).switches!.used).sort()).toEqual(["lfs", "pushes", "wiki"]);
+	});
+});
+
+describe("a batch of a private and a public repo", () => {
+	it("doesn't list what only a public repo has as unsaid for the private one", async () => {
+		const h = harness({ chains: [] });
+		vi.mocked(h.github.identity).mockImplementation(
+			async (name: string) => ({ id: name === REPO ? 11 : 12, fullName: name, ownerId: 5, private: name === REPO }) as never
+		);
+		const items = [
+			{ owner: "example-org", repo: "repo" },
+			{ owner: "example-org", repo: "clean" }
+		];
+		const { summary } = (await h.call({ action: "reserve", kind: "batch", step: "open", scrubId: "scrub-1", items, ...ARGS })) as {
+			summary: string[];
+		};
+		expect(summary.filter((line) => line.startsWith("- Only on the website") && line.includes("Archive Program"))).toEqual([]);
+	});
+});
