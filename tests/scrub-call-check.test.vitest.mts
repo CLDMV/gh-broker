@@ -206,7 +206,7 @@ describe("the call's own token and code in a second place", () => {
 		["as the session", { ...RESERVE, ...REPO, kind: "delete", session: TOKEN }, `"session"`],
 		["inside a text", { action: "issue_edit", issue: 1, body: `x${TOKEN}y`, ...T }, `"body"`],
 		["in an item", { ...BATCH, items: [ITEM, { ...ITEM, repo: TOKEN }] }, `"repo"`],
-		["as a name", { action: "abort", [TOKEN]: 1, ...T }, "scrubToken"],
+		["as a name", { action: "abort", [TOKEN]: 1, ...T }, "the name of an argument"],
 		["deep down", { action: "abort", x: nested(100_000, TOKEN), ...T }, "scrubToken"],
 		["the code with separators", { action: "session_open", ...CONSUME, reservationId: "123 456" }, `"otp"`]
 	];
