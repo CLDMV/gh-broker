@@ -21,7 +21,7 @@
 import { describe, it, expect, vi, afterAll } from "vitest";
 import { readDestructionSet } from "../src/core/verbs/scrub/destruction.ts";
 import { harness, cleanHarnessDirs, chainFixture, READ_SET, iso, T0 } from "./scrub-batch-harness.mjs";
-import { NO_SETTINGS } from "./helpers/scrub-saved-settings.mts";
+import { NO_SETTINGS } from "./helpers/scrub-settings.mts";
 
 const sentence = (state: string) => `Discussions is ${state}, so old discussions may not show here and would be lost. Turn it on to check.`;
 const OFF = sentence("off");

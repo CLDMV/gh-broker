@@ -227,7 +227,7 @@ describe("not available here", () => {
 
 	it("hands on an entry's own answer, where an empty list of protection rules proves nothing", async () => {
 		const { got } = await read(repoIs({ private: true }));
-		expect(got["rules.branch-protection"]).toMatchObject({ unread: { why: "unsure" }, needs: "Administration" });
+		expect(got["rules.branch-protection"]).toMatchObject({ unread: { why: "unsure" } });
 	});
 
 	it("names Actions where the environments can't be listed", async () => {

@@ -32,7 +32,7 @@ import { type ScrubState } from "../src/scrub/types.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
 import { collectList } from "../src/core/verbs/scrub/rest.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
-import { NO_SETTINGS } from "./helpers/scrub-saved-settings.mts";
+import { NO_SETTINGS } from "./helpers/scrub-settings.mts";
 
 const ROOT = join(process.cwd(), "tmp", "scrub-delete-tests");
 mkdirSync(ROOT, { recursive: true });

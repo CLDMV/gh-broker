@@ -31,7 +31,7 @@ import { type ScrubState } from "../src/scrub/types.ts";
 import { makeDeps } from "./helpers/cli-deps.mjs";
 import { actionArgs, chain, cleanRestoreDirs, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
 import { harness, cleanHarnessDirs, chainFixture, grantFixture, READ_SET, iso, T0 } from "./scrub-batch-harness.mjs";
-import { NO_SETTINGS } from "./helpers/scrub-saved-settings.mts";
+import { NO_SETTINGS } from "./helpers/scrub-settings.mts";
 
 const ROOT = join(process.cwd(), "tmp", "scrub-texts-tests");
 const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };

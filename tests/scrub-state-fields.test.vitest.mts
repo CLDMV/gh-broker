@@ -279,6 +279,7 @@ const ITEM_ROWS: ApprovalRow[] = [
 	npm,
 	pulls,
 	["packages", ["one"], ["one"], [[1], "one", null]],
+	["takenAt", "2026-12-01T12:00:00.000Z", "2026-12-01T12:00:00.000Z", [1, null]],
 	said
 ];
 

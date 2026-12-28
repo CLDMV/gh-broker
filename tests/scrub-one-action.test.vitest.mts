@@ -32,7 +32,7 @@ import { dirname } from "node:path";
 import { SCRUB_ACTIONS } from "../src/core/verbs/scrub/actions.ts";
 import { type ChainRecord, type ScrubState } from "../src/scrub/types.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
-import { NO_SETTINGS } from "./helpers/scrub-saved-settings.mts";
+import { NO_SETTINGS } from "./helpers/scrub-settings.mts";
 
 const ROOT = join(process.cwd(), "tmp", `scrub-one-action-tests-${process.pid}`);
 let n = 0;

@@ -1,7 +1,7 @@
 /**
  *
  *	@Project: @cldmv/gh-broker
- *	@Filename: tests/helpers/scrub-saved-settings.mts
+ *	@Filename: tests/helpers/scrub-settings.mts
  *	@Date: 2026-12-28T00:00:00-08:00 (1798444800)
  *	@Author: Nate Corcoran <CLDMV>
  *	@Email: <Shinrai@users.noreply.github.com>
@@ -13,5 +13,9 @@
  *
  */
 
-/** The settings of a repo that has none, for tests that are about something else. */
-export const NO_SETTINGS: Record<string, never> = {};
+import { READ_SETTINGS, type Answer } from "../../src/core/verbs/scrub/settings.ts";
+
+/** Every row was read, and the repo has none of it. */
+export const NO_SETTINGS: Record<string, Answer> = Object.fromEntries(
+	[...Object.keys(READ_SETTINGS), "code.refs"].map((id) => [id, { value: [] }])
+);

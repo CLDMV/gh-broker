@@ -26,10 +26,11 @@ vi.mock("../src/core/verbs/scrub/snapshot.ts", async (original) => ({
 }));
 
 type Settings = Record<string, never>;
+const KEY = { title: "ci", key: "ssh-first-value", read_only: true };
 const settings = (over: Record<string, unknown> = {}): Settings =>
 	({
 		"repo.topics": { value: { topics: ["one", "two"] } },
-		"people.deploy-keys": { value: [{ title: "ci", key: "ssh-first-value", read_only: true }] },
+		"people.deploy-keys": { value: [KEY] },
 		"people.invitations": { value: [{ login: "carol", permissions: "read", expired: false }] },
 		"code.refs": { value: ["refs/heads/main"] },
 		...over
@@ -65,18 +66,22 @@ const approvedBatch = async (h: Setup) => {
 	await batch(h);
 	await spend(h, "batch_approve");
 };
-const saidLines = (h: Setup): string[] | undefined => {
-	const r = h.readState().reservation;
-	return r?.kind === "delete" ? r.said?.settings : undefined;
-};
 const deletes = (h: Setup) => h.github.repoDelete as ReturnType<typeof vi.fn>;
+const said = (call: Promise<unknown>): Promise<string> =>
+	call.then(
+		() => "no refusal",
+		(err: Error) => err.message
+	);
 
-/** The snapshot's settings taken out of the saved state, as an older version left it. */
-function forget(h: Setup): void {
+/** The saved state changed by hand, as an older version or a later action left it. */
+function edit(h: Setup, change: (state: ReturnType<Setup["readState"]>) => void): void {
 	const state = h.readState();
-	delete state.scrubs!["scrub-1"]!.chains[0]!.snapshot!.settings;
+	change(state);
 	writeScrubFile(h.statePath, state, { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 });
 }
+const saved = (state: ReturnType<Setup["readState"]>) => state.scrubs!["scrub-1"]!.chains[0]!.snapshot!;
+const forget = (h: Setup) => edit(h, (state) => delete saved(state).settings);
+const retake = (h: Setup) => edit(h, (state) => (saved(state).takenAt = iso(T0 + 1000)));
 
 beforeEach(() => {
 	vi.spyOn(console, "log").mockImplementation(() => {});
@@ -134,54 +139,50 @@ describe("the delete's reserve", () => {
 		const h = setup(settings(), { delete: { attempted: iso(T0), confirmed: null } });
 		forget(h);
 		await expect(reserve(h)).rejects.toThrow(
-			/A delete was already sent and the repo is still there, so no new snapshot can be taken\. To go on, retire the chain/
+			/has no saved settings\. A delete was already sent and the repo is still there, so no new snapshot can be taken\. To go on, retire the chain/
 		);
 	});
 
 	it("says the same of a changed setting after a sent delete", async () => {
 		const h = setup(settings(), { delete: { attempted: iso(T0), confirmed: null } });
 		h.live.now = settings({ "repo.topics": { value: { topics: ["one"] } } });
-		await expect(reserve(h)).rejects.toThrow(/repo\.topics.*A delete was already sent.*retire the chain/);
+		await expect(reserve(h)).rejects.toThrow(/Topics.*A delete was already sent.*retire the chain/);
 	});
 
-	it("keeps an unchanged repo, in any order of lists and keys, and saves a line per item without values", async () => {
-		const claims = (keys: string[]) => ({ value: { use_default: false, include_claim_keys: keys } });
-		const h = setup(settings({ "actions.oidc": claims(["repo", "context"]) }));
-		h.live.now = settings({
-			"repo.topics": { value: { topics: ["two", "one"] } },
-			"actions.oidc": { value: { include_claim_keys: ["context", "repo"], use_default: false } }
-		});
+	it("keeps an unchanged repo, in any order of lists and keys, and remembers which snapshot was shown", async () => {
+		const h = setup();
+		h.live.now = settings({ "repo.topics": { value: { topics: ["two", "one"] } } });
 		await reserve(h);
 		expect(h.read).toHaveBeenLastCalledWith("example-org/repo");
-		const lines = saidLines(h)!;
-		expect(lines).toHaveLength(6);
-		expect(lines.filter((line) => /^people\.deploy-keys\*[0-9a-f]{32}#1$/.test(line))).toHaveLength(1);
-		expect(lines.join()).not.toContain("ssh-first-value");
+		expect(h.readState().reservation).toMatchObject({ takenAt: iso(T0) });
+		expect(JSON.stringify(h.readState().reservation)).not.toContain("ssh-first-value");
+	});
+
+	it("counts the order of the claim keys of a cloud sign-in token", async () => {
+		const claims = (keys: string[]) => ({ value: { use_default: false, include_claim_keys: keys } });
+		const h = setup(settings({ "actions.oidc": claims(["repo", "context"]) }));
+		h.live.now = settings({ "actions.oidc": claims(["context", "repo"]) });
+		await expect(reserve(h)).rejects.toThrow(/changed since the snapshot: Name format in cloud sign-in tokens\./);
 	});
 
 	it("doesn't count an invitation that expired", async () => {
 		const h = setup();
 		h.live.now = settings({ "people.invitations": { value: [{ login: "carol", permissions: "read", expired: true }] } });
 		await reserve(h);
-		expect(saidLines(h)).toHaveLength(5);
+		expect(h.read).toHaveBeenCalledWith("example-org/repo");
+		expect(h.readState().reservation).not.toBeNull();
 	});
 
 	it.each([
-		["a changed value of the same item", "people.deploy-keys", { value: [{ title: "ci", key: "ssh-first-value", read_only: false }] }],
-		["a second equal item", "people.deploy-keys", { value: Array(2).fill({ title: "ci", key: "ssh-first-value", read_only: true }) }],
-		[
-			"a new branch",
-			"code.refs",
-			{
-				value: ["refs/heads/main", "refs/heads/next"]
-			}
-		]
-	])("refuses %s, naming the setting and how many items", async (_what, id, now) => {
+		["a changed value of the same item", "people.deploy-keys", "Deploy key", { value: [{ ...KEY, read_only: false }] }],
+		["a second equal item", "people.deploy-keys", "Deploy key", { value: [KEY, KEY] }],
+		["a new branch", "code.refs", "Branches, tags and commits", { value: ["refs/heads/main", "refs/heads/next"] }]
+	])("refuses %s, naming the setting and how many items", async (_what, id, label, now) => {
 		const h = setup();
 		h.live.now = settings({ [id]: now });
 		await expect(reserve(h)).rejects.toMatchObject({
 			message: expect.stringContaining(
-				`these settings changed since the snapshot: ${id} (1 item came or changed). Run settings_snapshot again yourself`
+				`these settings changed since the snapshot: ${label} (1 item came or changed). Run settings_snapshot again yourself`
 			)
 		});
 		expect(h.readState().reservation).toBeNull();
@@ -190,120 +191,156 @@ describe("the delete's reserve", () => {
 	it("never says a value", async () => {
 		const h = setup();
 		h.live.now = settings({ "people.deploy-keys": { value: [{ title: "ci", key: "ssh-second-value" }] } });
-		const said = await reserve(h).then(
-			() => "reserved",
-			(err: Error) => err.message
-		);
-		expect(said).toContain("people.deploy-keys");
-		expect(said).not.toMatch(/ssh-(first|second)-value/);
+		const message = await said(reserve(h));
+		expect(message).toContain("Deploy key");
+		expect(message).not.toMatch(/ssh-(first|second)-value/);
 	});
 
 	it("refuses an item that is gone", async () => {
 		const h = setup();
 		h.live.now = settings({ "people.deploy-keys": { value: [] } });
-		await expect(reserve(h)).rejects.toThrow(/people\.deploy-keys \(1 item gone\)/);
+		await expect(reserve(h)).rejects.toThrow(/Deploy key \(1 item gone\)/);
 	});
 
 	it.each([
-		["none and not said", { value: null }, { value: {} }],
-		["not said and a field without a value", { value: {} }, { value: { on: null } }],
-		["a value and a plan that hasn't it", { value: {} }, { unavailable: "plan" }]
-	])("tells %s apart", async (_what, before, after) => {
-		const h = setup(settings({ "repo.sponsor": before }));
-		h.live.now = settings({ "repo.sponsor": after });
-		await expect(reserve(h)).rejects.toThrow(/changed since the snapshot: repo\.sponsor\./);
+		["none and a value", "repo.sponsor", "Sponsor button", { value: { on: null } }, { value: { on: false } }],
+		["a value and a plan that hasn't it", "repo.sponsor", "Sponsor button", { value: { on: false } }, { unavailable: "plan" }],
+		[
+			"a policy GitHub doesn't say and one it does",
+			"repo.pulls-policy",
+			"Who may open pull requests and issues",
+			{ value: { issues: null } },
+			{ value: { issues: "ALL" } }
+		]
+	])("tells %s apart", async (_what, id, label, before, after) => {
+		const h = setup(settings({ [id]: before }));
+		h.live.now = settings({ [id]: after });
+		await expect(reserve(h)).rejects.toThrow(`changed since the snapshot: ${label}.`);
+	});
+
+	it("goes on over a field GitHub may leave without a value", async () => {
+		const h = setup(settings({ "repo.pulls-policy": { value: { issues: null } } }));
+		await reserve(h);
+		expect(h.read).toHaveBeenCalledWith("example-org/repo");
+		expect(h.readState().reservation).not.toBeNull();
 	});
 
 	it.each([
-		["forbidden", "needs Administration"],
-		["unsure", "GitHub's answer doesn't settle it"],
-		["refused", "GitHub refused the request"]
-	])("refuses a setting that can't be read (%s)", async (why, reason) => {
-		const h = setup();
-		h.live.now = settings({ "people.deploy-keys": { unread: { why, text: "x" }, needs: "Administration" } });
+		["an answer of nothing", "repo.sponsor", "Sponsor button", {}],
+		["no topics in the repo's answer", "repo.topics", "Topics", { more: 1 }],
+		["no word on forking in the repo's answer", "repo.forking", "Whether forking is allowed", { more: 1 }]
+	])("doesn't take %s for read", async (_what, id, label, value) => {
+		const h = setup(settings({ [id]: { value } }));
 		await expect(reserve(h)).rejects.toMatchObject({
-			message: expect.stringContaining(`people.deploy-keys could not be read (${reason}), so the delete is refused. Nothing was reserved.`)
+			message: expect.stringContaining(
+				`${label}: GitHub didn't say — call again; this version can't delete while that holds, so the delete is refused. Nothing was reserved.`
+			)
 		});
 	});
 
-	const many = (count: number) => ({
-		"people.deploy-keys": { value: Array.from({ length: count }, (_, i) => ({ title: `key-${i}` })) }
+	it.each([
+		["forbidden", "Administration", "could not be read — grant the scrub token Administration, then call again"],
+		["unsure", "Administration", "GitHub's answer doesn't settle it — grant the scrub token Administration, then call again"],
+		["unsure", undefined, "GitHub's answer doesn't settle it — no permission helps, and this version can't delete while that holds"],
+		["refused", "Administration", "GitHub refused the request — call again; this version can't delete while that holds"]
+	])("refuses a setting that can't be read (%s, %s)", async (why, needs, reason) => {
+		const h = setup();
+		h.live.now = settings({ "people.deploy-keys": { unread: { why, text: "x" }, needs } });
+		await expect(reserve(h)).rejects.toMatchObject({
+			message: expect.stringContaining(`Deploy key: ${reason}, so the delete is refused. Nothing was reserved.`)
+		});
 	});
 
-	it("keeps 10000 setting entries", async () => {
-		const h = setup(many(10_000));
-		await reserve(h);
-		expect(saidLines(h)).toHaveLength(10_000);
-	});
-
-	it("refuses 10001, with the count, the limit, and that the owner can't help", async () => {
-		const h = setup(many(10_001));
-		await expect(reserve(h)).rejects.toThrow(
-			/the repo has 10001 setting entries \(.*\), and 10000 is the most an approval keeps — the owner can't do anything about it in this version\. Nothing was reserved\./
-		);
-	});
-
-	it("of a batch refuses a changed setting with its item", async () => {
+	it("of a batch reads the item's repo and refuses a changed setting with its item", async () => {
 		const h = setup();
 		h.live.now = settings({ "repo.topics": { value: { topics: [] } } });
-		await expect(batch(h)).rejects.toThrow(/item 1: .*these settings changed since the snapshot: repo\.topics/);
+		await expect(batch(h)).rejects.toThrow(/item 1: .*these settings changed since the snapshot: Topics/);
+		expect(h.read.mock.calls).toEqual([["example-org/repo"]]);
+	});
+
+	it("of a batch remembers which snapshot was shown", async () => {
+		const h = setup();
+		await approvedBatch(h);
+		expect(h.readState().grants[0]!.items[0]).toMatchObject({ takenAt: iso(T0) });
+	});
+
+	it("of a batch refuses before the code over a snapshot taken again", async () => {
+		const h = setup();
+		await batch(h);
+		retake(h);
+		await expect(spend(h, "batch_approve")).rejects.toThrow(/the settings snapshot was taken again since the approval — reserve again/);
+		expect(h.readState().grants).toEqual([]);
 	});
 });
 
 describe("the delete's code", () => {
-	const added = settings({ "people.deploy-keys": { value: [{ title: "ci", key: "ssh-first-value", read_only: true }, { title: "new" }] } });
+	const added = settings({ "people.deploy-keys": { value: [KEY, { title: "new" }] } });
 	const less = settings({ "people.deploy-keys": { value: [] } });
 	const unread = settings({ "people.deploy-keys": { unread: { why: "forbidden", text: "x" }, needs: "Administration" } });
 
-	it("ends the approval over something new, before anything is deleted", async () => {
+	it("deletes an unchanged repo, after reading it again", async () => {
 		const h = setup();
 		await reserve(h);
-		h.live.now = added;
-		await expect(spend(h, "repo_delete")).rejects.toThrow(/these settings: people\.deploy-keys \(1 item came or changed\)/);
-		expect(h.readState().reservation).toBeNull();
-		expect(deletes(h)).not.toHaveBeenCalled();
-	});
-
-	it("keeps the approval when something is gone, after reading the repo again", async () => {
-		const h = setup();
-		await reserve(h);
-		h.live.now = less;
 		await spend(h, "repo_delete");
 		expect(h.read.mock.calls).toEqual([["example-org/repo"], ["example-org/repo"]]);
 		expect(deletes(h)).toHaveBeenCalled();
+	});
+
+	it.each([
+		["something new", added, "Deploy key (1 item came or changed)"],
+		["something gone", less, "Deploy key (1 item gone)"]
+	])("ends the approval over %s, before anything is deleted", async (_what, now, named) => {
+		const h = setup();
+		await reserve(h);
+		h.live.now = now;
+		await expect(spend(h, "repo_delete")).rejects.toThrow(`these settings changed since the snapshot: ${named}. Run settings_snapshot`);
+		expect(h.readState().reservation).toBeNull();
+		expect(deletes(h)).not.toHaveBeenCalled();
 	});
 
 	it("keeps the approval but refuses while a setting can't be read", async () => {
 		const h = setup();
 		await reserve(h);
 		h.live.now = unread;
-		await expect(spend(h, "repo_delete")).rejects.toThrow(/people\.deploy-keys could not be read \(needs Administration\)/);
+		await expect(spend(h, "repo_delete")).rejects.toThrow(/Deploy key: could not be read/);
 		expect(h.readState().reservation).not.toBeNull();
 		expect(deletes(h)).not.toHaveBeenCalled();
 	});
 
-	it("refuses a snapshot without saved settings", async () => {
+	it.each([
+		["a snapshot without saved settings", forget, /has no saved settings/],
+		["a snapshot taken again since the approval", retake, /the settings snapshot was taken again since the approval — reserve again/],
+		[
+			"an approval that doesn't say which snapshot it saw",
+			(h: Setup) => edit(h, (state) => delete state.reservation!.takenAt),
+			/the approval doesn't say which settings snapshot it was made with — reserve again/
+		]
+	])("refuses %s", async (_what, change, message) => {
 		const h = setup();
 		await reserve(h);
-		forget(h);
-		await expect(spend(h, "repo_delete")).rejects.toThrow(/has no saved settings/);
+		change(h);
+		await expect(spend(h, "repo_delete")).rejects.toThrow(message);
 		expect(deletes(h)).not.toHaveBeenCalled();
 	});
 });
 
 describe("the batch draw", () => {
-	it("finds a change made between the approval and the draw", async () => {
+	it.each([
+		["something new", { "code.refs": { value: ["refs/heads/main", "refs/heads/next"] } }, "came or changed"],
+		["something gone", { "code.refs": { value: [] } }, "gone"]
+	])("drops the item over %s, without a halt", async (_what, now, happened) => {
 		const h = setup();
 		await approvedBatch(h);
-		h.live.now = settings({ "code.refs": { value: ["refs/heads/next"] } });
-		await expect(draw(h)).rejects.toThrow(/these settings: code\.refs \(1 item came or changed\)/);
+		h.live.now = settings(now);
+		await expect(draw(h)).rejects.toThrow(`Branches, tags and commits (1 item ${happened})`);
+		expect(h.readState().grants[0]!.items[0]!.status).toBe("dropped");
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toBeNull();
 		expect(deletes(h)).not.toHaveBeenCalled();
 	});
 
-	it("deletes when something is gone, after reading the repo", async () => {
+	it("deletes an unchanged repo, after reading it", async () => {
 		const h = setup();
 		await approvedBatch(h);
-		h.live.now = settings({ "people.deploy-keys": { value: [] } });
 		await draw(h);
 		expect(h.read).toHaveBeenLastCalledWith("example-org/repo");
 		expect(h.read).toHaveBeenCalledTimes(2);
@@ -314,16 +351,25 @@ describe("the batch draw", () => {
 		const h = setup();
 		await approvedBatch(h);
 		h.live.now = settings({ "repo.topics": { unread: { why: "refused", text: "x" }, needs: "Metadata" } });
-		await expect(draw(h)).rejects.toThrow(/repo\.topics could not be read \(GitHub refused the request\)/);
+		await expect(draw(h)).rejects.toThrow(/Topics: GitHub refused the request/);
 		expect(h.readState().grants[0]!.items[0]!.status).toBe("ready");
 		expect(deletes(h)).not.toHaveBeenCalled();
 	});
 
-	it("drops the item of a snapshot without saved settings", async () => {
+	it.each([
+		["a snapshot without saved settings", forget, /has no saved settings/],
+		["a snapshot taken again since the approval", retake, /the settings snapshot was taken again since the approval — reserve again/],
+		[
+			"an item that doesn't say which snapshot it saw",
+			(h: Setup) => edit(h, (state) => delete state.grants[0]!.items[0]!.takenAt),
+			/the approval doesn't say which settings snapshot it was made with — reserve again/
+		]
+	])("drops the item of %s", async (_what, change, message) => {
 		const h = setup();
 		await approvedBatch(h);
-		forget(h);
-		await expect(draw(h)).rejects.toThrow(/has no saved settings/);
+		change(h);
+		await expect(draw(h)).rejects.toThrow(message);
+		expect(h.readState().grants[0]!.items[0]!.status).toBe("dropped");
 		expect(deletes(h)).not.toHaveBeenCalled();
 	});
 });

@@ -22,7 +22,7 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { scrubGithub } from "../src/scrub/github.ts";
 import { chainFixture, cleanHarnessDirs, harness, iso, T0 } from "./scrub-batch-harness.mjs";
-import { NO_SETTINGS } from "./helpers/scrub-saved-settings.mts";
+import { NO_SETTINGS } from "./helpers/scrub-settings.mts";
 
 afterAll(() => cleanHarnessDirs());
 afterEach(() => {

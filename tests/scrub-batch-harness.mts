@@ -28,7 +28,7 @@ import { hashToken } from "../src/scrub/reservations.ts";
 import { type ScrubState } from "../src/scrub/types.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
-import { NO_SETTINGS } from "./helpers/scrub-saved-settings.mts";
+import { NO_SETTINGS } from "./helpers/scrub-settings.mts";
 
 // One folder per test process: the runner starts each test file in its own process, and a file's cleanup must not remove another file's cases.
 const ROOT = join(process.cwd(), "tmp", `scrub-batch-harness-tests-${process.pid}`);

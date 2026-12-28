@@ -177,7 +177,9 @@ describe("branch protection", () => {
 			{ value: [] }
 		],
 		["a public repo without a default branch", { private: false }, failure(599, "asked"), { value: [] }],
-		["a private repo on a plan without it", PRIVATE, failure(403, UPGRADE), { unavailable: "plan" }]
+		["a private repo on a plan without it", PRIVATE, failure(403, UPGRADE), { unavailable: "plan" }],
+		["a private repo that says its branch isn't protected", PRIVATE, NOT_PROTECTED, { value: [] }],
+		["a private repo with a branch that isn't there", PRIVATE, failure(404, "Branch not found"), { value: [] }]
 	])("says of %s what an empty list means there", async (_what, repo, branch, answer) => {
 		expect(await protectionOf(AT, protection(repo, [], branch).reads)).toEqual(answer);
 	});
@@ -185,12 +187,11 @@ describe("branch protection", () => {
 	it.each([
 		["a public repo whose default branch answers as protected", PUBLIC, { data: {} }],
 		["a private repo that answers as protected", PRIVATE, { data: {} }],
-		["a private repo that says its branch isn't protected", PRIVATE, NOT_PROTECTED],
-		["an empty private repo", PRIVATE, failure(404, "Branch not found")],
 		["a private repo without a default branch", { private: true }, failure(599, "asked")]
 	])("never takes an empty list for none in %s", async (_what, repo, branch) => {
 		const answer = await protectionOf(AT, protection(repo, [], branch).reads);
-		expect(answer).toMatchObject({ unread: { why: "unsure" }, needs: "Administration" });
+		expect(answer).toMatchObject({ unread: { why: "unsure" } });
+		expect(answer).not.toHaveProperty("needs");
 		expect("unread" in answer && whyText(answer.unread)).toMatch(/^GitHub listed no branch protection rule, /);
 	});
 
