@@ -82,7 +82,6 @@ const CASES: Record<string, Variant[]> = {
 		{
 			name: 'kind "delete"',
 			chain: "moved-out",
-			optional: { accept: ["release.tags"] },
 			args: { kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: TOKEN }
 		},
 		{

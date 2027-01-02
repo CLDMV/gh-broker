@@ -166,14 +166,13 @@ export const scrubFixture = (chains: ChainRecord[]): ScrubState => ({
 /** The service's GitHub seam, stubbed for the slice-5 actions. */
 export function githubMock(over: Partial<ScrubGithub> = {}): ScrubGithub {
 	const base: ScrubGithub = {
-		identity: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })),
+		identity: vi.fn(async () => ({ id: 42, fullName: "example-org/repo", private: true })),
 		maxIssueNumber: vi.fn(async () => 7),
 		destructionSet: vi.fn(async () => ({}) as never),
 		readSnapshot: vi.fn(async () => snapshot()), // the live read, for the diff
 		allIssues: vi.fn(async () => ({ count: 0, lowest: undefined })),
 		issueNode: vi.fn(async () => ({ nodeId: "n", repoId: 11, createdAt: iso(T0) })),
 		issueNodeById: vi.fn(async () => ({ nodeId: "n", number: 1, repoDatabaseId: 2 })),
-		issueMarks: vi.fn(async () => ({ labels: [], milestone: null })),
 		transferIssueToHolding: vi.fn(async () => ({ nodeId: "n", number: 1 })),
 		transferNode: vi.fn(async () => ({ number: 1, fullName: "example-org/repo" })),
 		findTransferredIssue: vi.fn(async () => undefined),

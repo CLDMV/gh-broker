@@ -216,8 +216,6 @@ export async function driveChain(drive: Drive, opts: { stopBefore?: string; skip
 		if (!opened.ok) throw new Error(`session_open refused: ${opened.error} (the fake's last miss: ${drive.fake.lastMiss})`);
 	}
 
-	const labelled = await call(client, "holding_labels", { scrubToken: SCRUB_TOKEN });
-	if (!labelled.ok) throw new Error(`holding_labels refused: ${labelled.error}`);
 	// The walk out: the issue transfers to holding (the phase moves to moved-out).
 	const out = await call(client, "issue_transfer_out", { scrubToken: SCRUB_TOKEN });
 	if (!out.ok) throw new Error(`issue_transfer_out refused: ${out.error}`);

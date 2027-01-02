@@ -133,13 +133,13 @@ describe("an archive's 30 days, with the recorded time ahead of the clock", () =
 
 	it("abort that brings the last issue back", async () => {
 		const movedOut = { "node-1": { originalNumber: 1, resolution: "in-holding" as const } };
-		const h = world({ ...beforeDelete, movedOut }, { identity: vi.fn(async () => ({ id: 11, fullName: REPO })) });
+		const h = world({ ...beforeDelete, movedOut }, { identity: vi.fn(async () => ({ id: 11, fullName: REPO, private: true })) });
 		await h.call(actionArgs({ action: "abort" }));
 		await goesAfter(h, T0 + AHEAD);
 	});
 
 	it("root's retire, which names the day", async () => {
-		const h = world();
+		const h = world({ ...beforeDelete, movedOut: {} });
 		expect(await root(h, "retire", REPO)).toContain(notice(T0 + AHEAD));
 		await goesAfter(h, T0 + AHEAD);
 	});
@@ -159,13 +159,13 @@ describe("abort names the day its archive is deleted", () => {
 
 	it("when it brings the last issue back", async () => {
 		const movedOut = { "node-1": { originalNumber: 1, resolution: "in-holding" as const } };
-		await named(world({ ...beforeDelete, movedOut }, { identity: vi.fn(async () => ({ id: 11, fullName: REPO })) }));
+		await named(world({ ...beforeDelete, movedOut }, { identity: vi.fn(async () => ({ id: 11, fullName: REPO, private: true })) }));
 	});
 });
 
 describe("an archive's 30 days after import --clock", () => {
 	it("start again from the clock for an end stamped later than it, and the new day is named", async () => {
-		const h = world();
+		const h = world({ ...beforeDelete, movedOut: {} });
 		await root(h, "retire", REPO);
 		h.clock.t = T0 + DAY;
 		expect(await root(h, "import", h.statePath, "--clock")).toContain(notice(T0 + DAY));
@@ -186,7 +186,7 @@ describe("an archive's 30 days after import --clock", () => {
 	});
 
 	it("stay as they were for an end the clock has passed", async () => {
-		const h = world();
+		const h = world({ ...beforeDelete, movedOut: {} });
 		await root(h, "retire", REPO);
 		const stamped = h.readState().scrubs["scrub-1"]!.chains[0]!.abortedAt;
 		h.clock.t = T0 + AHEAD + DAY;

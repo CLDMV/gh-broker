@@ -58,7 +58,6 @@ const READ_SET = () => ({
 	secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
 	deployKeys: 0,
 	stars: 2,
-	stops: { archived: false, format: "sha1", immutable: [] },
 	watchers: 2
 });
 
@@ -239,7 +238,7 @@ function harness(seed: ScrubState) {
 	let deleted = false;
 	const repoIdentity = async (name: string) => {
 		const chain = readState().scrubs["scrub-1"]?.chains.find((c) => c.oldName === name);
-		return { id: chain?.newId ?? (name === REPO ? 11 : 12), fullName: name, ownerType: "Organization" };
+		return { id: chain?.newId ?? (name === REPO ? 11 : 12), fullName: name, ownerType: "Organization", private: true };
 	};
 	const mocks = {
 		identity: vi.fn(repoIdentity),
@@ -251,7 +250,6 @@ function harness(seed: ScrubState) {
 		pullCount: vi.fn(async () => 0),
 		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11, createdAt: iso(T0) })),
 		issueNodeById: vi.fn(async (node: string) => ({ nodeId: node, number: 1, repoDatabaseId: node.startsWith("ph-") ? 42 : 2 })),
-		issueMarks: vi.fn(async () => ({ labels: [], milestone: null })),
 		transferIssueToHolding: vi.fn(async () => ({ nodeId: "n", number: 1 })),
 		transferNode: vi.fn(async () => ({ number: 1, fullName: REPO })),
 		findTransferredIssue: vi.fn(async () => ({ nodeId: "node-3", number: 1 })),
@@ -858,7 +856,7 @@ const MOVED: Record<string, Moved> = {
 	settings_snapshot: "never",
 	holding_labels: "keeps",
 	issue_transfer_out: { from: "transferIssueToHolding#1" },
-	abort: { from: "identity#1" },
+	abort: { from: "identity#2" },
 	repo_create: "create",
 	settings_restore: { from: "labels#1" },
 	issue_transfer_back: { from: "identity#2" },
@@ -1344,14 +1342,14 @@ describe("the sections no holder above waits before (#440)", () => {
 			"a rebuild that had landed",
 			{
 				state: on(recreated({ movedOut: inHolding })),
-				at: "issueAt#2",
+				at: "issueAt#1",
 				args: { action: "issue_rebuild", original_number: 1, title: "t", body: "b" }
 			},
 			(h) => answers(h, "issueAt", landedIssue("new-node", "rebuild"))
 		],
 		[
 			"a placeholder that had landed",
-			{ state: on(recreated()), at: "issueAt#2", args: { action: "placeholder_create" } },
+			{ state: on(recreated()), at: "issueAt#1", args: { action: "placeholder_create" } },
 			(h) => answers(h, "issueAt", landedIssue("new-node", "placeholder"))
 		],
 		[

@@ -160,7 +160,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 	const gate = { authorizeOnce: vi.fn(() => ({ otp: "single-use" as const })), lastScrubStep: vi.fn(() => 4242) };
 	let deleted = false; // a DELETE ran in this process: the owner list no longer shows the repo
 	const github: ScrubGithub = {
-		identity: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })), // the live id is the new id
+		identity: vi.fn(async () => ({ id: 42, fullName: "example-org/repo", private: true })), // the live id is the new id
 		runState: vi.fn(async () => ({ status: "completed", conclusion: "success" })),
 		maxIssueNumber: vi.fn(async () => 7),
 		destructionSet: vi.fn(async () => READ_SET()),
@@ -173,7 +173,6 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		pullCount: vi.fn(async () => 0),
 		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11, createdAt: "2026-11-01T10:00:00Z" })),
 		issueNodeById: vi.fn(async () => ({ nodeId: "node-4", number: 4, repoDatabaseId: 2 })), // on holding (id 2)
-		issueMarks: vi.fn(async () => ({ labels: [], milestone: null })),
 		transferIssueToHolding: vi.fn(async () => ({ nodeId: "n", number: 1 })),
 		transferNode: vi.fn(async (_nodeId: string, toRepoName: string) => {
 			expect(toRepoName).toBe("example-org/repo"); // the destination is the live repo at the chain's name

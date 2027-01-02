@@ -82,7 +82,7 @@ function setup(over: Over = {}) {
 		async (_name: string, _id: number, createdAt: string) => over.listing?.(createdAt) ?? over.found ?? [listed("node-new", 31)]
 	);
 	const transferNode = vi.fn(async (_nodeId: string, fullName: string) => ({ number: 9, fullName, nodeId: "node-sent" }));
-	const identity = vi.fn(async () => ({ id: OLD_ID, fullName: REPO }));
+	const identity = vi.fn(async () => ({ id: OLD_ID, fullName: REPO, private: true }));
 	const h = restoreHarness(scrubFixture(chains), { issueNodeById, issuesAt, transferNode, identity });
 	// The harness names no repo ids, and a read of an issue needs the holding repo's.
 	Object.assign(h.service, { repoIds: () => ({ holdingId: HOLDING_ID }) });

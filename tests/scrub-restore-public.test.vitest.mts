@@ -384,6 +384,8 @@ const reserved = async (args: Record<string, unknown>, snap = snapshot()) => {
 			npmProvenance: vi.fn(async () => ({ provenance: false, packages: [] }))
 		}
 	);
+	// A reserve asks whether an open batch holds the repo.
+	h.store.write({ ...h.readState(), grants: [] });
 	const service = new ScrubService(
 		h.store,
 		() => ({ holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" }),

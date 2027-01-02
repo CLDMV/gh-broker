@@ -32,7 +32,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
-import { appendManualLine, manualEntry } from "../append-owned.ts";
+import { appendManualLine } from "../append-owned.ts";
 import { statSignature, warnOnce, writeFileAtomic } from "../write-all.ts";
 import { isThere, listIfThere } from "../cli/exists.ts";
 import {
@@ -60,7 +60,7 @@ export const SCRUB_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 /**
  * The last moment a chain's record and archive are kept. Infinity for a chain that isn't over, and for an aborted one
- * whose issues are still in holding: it is the only record of them (design #291 §4b: retire keeps them for a later cycle).
+ * whose issues are still in holding (it is the only record of them, design #291 §4b) or that a retire stranded.
  */
 function keptUntil(c: ChainRecord): number {
 	const stamp = c.phase === "finished" ? c.finishedAt : c.phase === "aborted" ? c.abortedAt : null;
@@ -462,18 +462,6 @@ export class ScrubStore {
 		else this.save([entry]);
 	}
 
-	/** {@link queue}, unless the line is already waiting or in manual.md: for a line a repeated call would write again. */
-	queueOnce(line: string): void {
-		const queued = [...this.entries, ...this.waiting, ...(this.section.getStore()?.lines ?? [])];
-		if (queued.some((e) => e.line === line)) return;
-		try {
-			if (readFileSync(join(dirname(this.path), "manual.md"), "utf8").includes(manualEntry(line))) return;
-		} catch {
-			/* no manual.md yet, or one that can't be read: the line is queued */
-		}
-		this.queue(line);
-	}
-
 	/**
 	 * Saves lines, and the lines still waiting, in a state write made right after a fresh read,
 	 * so nothing another writer saved is replaced by an older copy. When the save is refused the
@@ -586,9 +574,7 @@ export class ScrubStore {
 	 */
 	readArchive(chainName: string, identity: ArchiveIdentity): ChainArchive | undefined {
 		try {
-			const parsed: unknown = JSON.parse(readFileSync(this.archivePath(chainName, identity), "utf8"));
-			if (!isChainArchive(parsed) || !archiveMatches(parsed, identity)) throw new Error("not this scrub's archive file");
-			return parsed;
+			return parseArchive(readFileSync(this.archivePath(chainName, identity), "utf8"), identity);
 		} catch (err) {
 			if (errnoCode(err) === "ENOENT") return undefined;
 			throw new Error(`the chain's archive at ${this.archivePath(chainName, identity)} is unreadable: ${errMessage(err)}`, { cause: err });
@@ -674,6 +660,18 @@ export function archiveFileName(chainName: string, identity?: ArchiveIdentity): 
 	if (identity === undefined) return `${encodeURIComponent(chainName)}.json`;
 	const key = createHash("sha256").update(identity.scrubId).digest("hex").slice(0, 32);
 	return `scrub-${key}-${identity.oldId}.json`;
+}
+
+/** A scrub's archive from its file's text; anything else in the file is an error. */
+export function parseArchive(text: string, identity: ArchiveIdentity): ChainArchive {
+	const parsed: unknown = JSON.parse(text);
+	if (!isChainArchive(parsed) || !archiveMatches(parsed, identity)) throw new Error("not this scrub's archive file");
+	return parsed;
+}
+
+/** Whether an archive holds the original with this node id. */
+export function archiveHolds(archive: ChainArchive | undefined, node: string): boolean {
+	return archive?.issues.some((i) => i.nodeId === node) ?? false;
 }
 
 /** Whether an archive file is the scrub's own: version 2, same scrub id and old repo id. */

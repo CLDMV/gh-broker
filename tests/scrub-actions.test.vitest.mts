@@ -59,7 +59,6 @@ const READ_SET = (over: Record<string, unknown> = {}) => ({
 	secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
 	deployKeys: 0,
 	stars: 2,
-	stops: { archived: false, format: "sha1", immutable: [] },
 	watchers: 2,
 	...over
 });
@@ -200,9 +199,10 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 	const gate = { authorizeOnce: vi.fn(() => ({ otp: "single-use" as const })), lastScrubStep: vi.fn(() => 4242) };
 	let deleted = false; // a DELETE ran in this process: the owner list no longer shows the repo
 	const github: ScrubGithub = {
-		identity: vi.fn(async (fullName: string) => (fullName === "example-org/repo" ? { id: 11, fullName: "example-org/repo" } : undefined)),
+		identity: vi.fn(async (fullName: string) =>
+			fullName === "example-org/repo" ? { id: 11, fullName: "example-org/repo", private: true } : undefined
+		),
 		issueNodeById: vi.fn(async () => undefined),
-		issueMarks: vi.fn(async () => ({ labels: [], milestone: null })),
 		findTransferredIssue: vi.fn(async () => undefined),
 		maxIssueNumber: vi.fn(async () => 7),
 		destructionSet: vi.fn(async () => READ_SET()),

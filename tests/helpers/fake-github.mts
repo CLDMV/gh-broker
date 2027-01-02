@@ -200,6 +200,8 @@ export class FakeGitHub {
 	async listen(): Promise<void> {
 		await new Promise<void>((resolve) => {
 			this.server = createServer((req, res) => void this.serve(req, res));
+			// An idle connection is never closed from this side: a client that is slow to notice would send its next request into it.
+			this.server.keepAliveTimeout = 0;
 			this.server.listen(0, "127.0.0.1", () => {
 				const addr = this.server.address();
 				const port = typeof addr === "object" && addr ? addr.port : 0;
@@ -211,6 +213,7 @@ export class FakeGitHub {
 	}
 
 	close(): Promise<void> {
+		this.server.closeAllConnections();
 		return new Promise((resolve) => this.server.close(() => resolve()));
 	}
 
@@ -808,7 +811,6 @@ export class FakeGitHub {
 				return {
 					body: Array.from({ length: repo.releases }, (_, i) => ({
 						id: i + 1,
-						immutable: false,
 						assets: Array.from({ length: repo.releaseAssets }, (_, j) => ({ id: j + 1 }))
 					}))
 				};
@@ -937,7 +939,6 @@ export class FakeGitHub {
 			if (head === "commits" && method === "GET") return { body: { sha: "a".repeat(40) } };
 			if (head === "branches" && rest[2] === "protection") return { status: 403, body: { message: "Must have admin rights" } };
 			if (head === "git" && rest[1] === "ref") return { status: 404, body: { message: "No such ref" } };
-			if (head === "hash-algorithm" && method === "GET") return { body: { hash_algorithm: "sha1" } };
 			return notFound;
 		}
 
@@ -1186,8 +1187,6 @@ export class FakeGitHub {
 							__typename: "Issue",
 							id: issue.node_id,
 							number: issue.number,
-							labels: { totalCount: issue.labels.length, nodes: issue.labels.map((l) => ({ name: l.name })) },
-							milestone: null,
 							repository: { databaseId: this.repos.get(node.repo.toLowerCase())!.id }
 						}
 					}

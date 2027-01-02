@@ -58,7 +58,6 @@ const READ_SET = (over: Record<string, unknown> = {}) => ({
 	secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
 	deployKeys: 0,
 	stars: 2,
-	stops: { archived: false, format: "sha1", immutable: [] },
 	watchers: 2,
 	...over
 });
@@ -118,7 +117,6 @@ function harness(seedChain: Record<string, unknown> | Array<Record<string, unkno
 	const github: ScrubGithub = {
 		identity: vi.fn(async (fullName: string) => (fullName === "example-org/repo" ? { id: 11, fullName: "example-org/repo" } : undefined)),
 		issueNodeById: vi.fn(async () => undefined),
-		issueMarks: vi.fn(async () => ({ labels: [], milestone: null })),
 		findTransferredIssue: vi.fn(async () => undefined),
 		maxIssueNumber: vi.fn(async () => 7),
 		destructionSet: vi.fn(async () => READ_SET()),
@@ -700,7 +698,7 @@ describe("the consuming reserves", () => {
 		// The repo is STILL THERE with zero issues: the abort's crash path puts the record
 		// back to moved-out and clears the attempted record (round-3 item 4) — with the
 		// counter carried (SF7).
-		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 11, fullName: "example-org/repo" });
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 11, fullName: "example-org/repo", private: true });
 		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "example-org/repo" }]);
 		await h.call({ action: "abort", scrubToken: "tok-1" });
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;

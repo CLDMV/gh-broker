@@ -192,6 +192,23 @@ export interface ArchiveIdentity {
  * the API. `read`: the kind's list could not be read, so the item was not tried. */
 export type RestoreFailure = { item: string; status: number; kind?: "mapping" | "protected-env" | "read" };
 
+/** An issue root recorded as lost. */
+export interface LostIssue {
+	number: number;
+	node: string;
+	at: string;
+	reason: string;
+	/** What GitHub couldn't answer. */
+	unchecked: string[];
+}
+
+/** An issue transfer root settled on its own word. */
+export interface ConfirmedIssue extends LostIssue {
+	adopted: string;
+	/** Its number in the holding repo. */
+	holding: number;
+}
+
 /** One chain: the source repo's identity, its sessions, its walk state (design #291 §3a). */
 export interface ChainRecord {
 	oldId: number;
@@ -295,6 +312,9 @@ export interface ChainRecord {
 	abortedAt: string | null;
 	/** Set by root's `retire` when it left something behind for good: when, and how many issues are or may be in holding. */
 	stranded?: { at: string; count: number };
+	/** Issues root recorded as lost, and records root settled on its own word, each with its reason. */
+	lost?: LostIssue[];
+	confirmed?: ConfirmedIssue[];
 	/** The single-use steps accepted for this chain. */
 	stepsAccepted: number[];
 	/** The foreign issues the walk found at numbers it expected to fill, recorded by
@@ -559,6 +579,16 @@ const isStampable = (
 const isCreateAttempts = (v: unknown): v is Array<{ at: string; nonce: string }> =>
 	Array.isArray(v) && v.every((a) => isObject(a) && isIso(a.at) && typeof a.nonce === "string" && a.nonce !== "");
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const isLost = (v: unknown): v is LostIssue =>
+	isObject(v) &&
+	isCount(v.number) &&
+	typeof v.node === "string" &&
+	isIso(v.at) &&
+	typeof v.reason === "string" &&
+	isStringList(v.unchecked);
+const isConfirmed = (v: unknown): v is ConfirmedIssue => isObject(v) && isLost(v) && typeof v.adopted === "string" && isCount(v.holding);
+const isStringList = (v: unknown): v is string[] => Array.isArray(v) && v.every((s) => typeof s === "string");
+
 const isStranded = (v: unknown): v is NonNullable<ChainRecord["stranded"]> => isObject(v) && isIso(v.at) && isCount(v.count);
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -623,14 +653,6 @@ function parseDestructionSet(v: unknown): DestructionSet | undefined {
 			...(secrets !== undefined ? { secrets } : {})
 		};
 	}
-	let stops: DestructionSet["stops"];
-	if (v.stops !== undefined) {
-		if (!isObject(v.stops)) return undefined;
-		const { archived, format, immutable } = v.stops;
-		if (typeof archived !== "boolean" || (format !== "sha1" && format !== "sha256")) return undefined;
-		if (!Array.isArray(immutable) || !immutable.every((t): t is string => typeof t === "string")) return undefined;
-		stops = { archived, format, immutable };
-	}
 	// `hidden` is shown, never compared: kept when well-formed, dropped otherwise.
 	const shown = isObject(v.hidden) ? v.hidden : {};
 	const hidden: NonNullable<DestructionSet["hidden"]> = {
@@ -654,7 +676,6 @@ function parseDestructionSet(v: unknown): DestructionSet | undefined {
 		stars: v.stars,
 		watchers: v.watchers,
 		...(identities !== undefined ? { identities } : {}),
-		...(stops !== undefined ? { stops } : {}),
 		...(Object.keys(hidden).length > 0 ? { hidden } : {})
 	};
 }
@@ -761,6 +782,8 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 	// The create attempts (design #291 §4, PC): a malformed list rejects the file (fail closed).
 	if (v.create.attempts !== undefined && !isCreateAttempts(v.create.attempts)) return undefined;
 	if (v.stranded !== undefined && !isStranded(v.stranded)) return refuse(place, "stranded");
+	if (v.lost !== undefined && !(Array.isArray(v.lost) && v.lost.every(isLost))) return refuse(place, "lost");
+	if (v.confirmed !== undefined && !(Array.isArray(v.confirmed) && v.confirmed.every(isConfirmed))) return refuse(place, "confirmed");
 	// The foreign records: one per number a foreign issue or a 410 holds, the node id
 	// optional (a 410 has none). Malformed entries reject the file (fail closed).
 	const foreign: ChainRecord["foreign"] = [];
@@ -864,7 +887,9 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 		finishedAt: typeof times.finishedAt === "string" ? times.finishedAt : null,
 		abortedAt: typeof times.abortedAt === "string" ? times.abortedAt : null,
 		stepsAccepted: [...v.stepsAccepted],
-		...(isStranded(v.stranded) ? { stranded: { at: v.stranded.at, count: v.stranded.count } } : {})
+		...(isStranded(v.stranded) ? { stranded: { at: v.stranded.at, count: v.stranded.count } } : {}),
+		...(Array.isArray(v.lost) ? { lost: v.lost.filter(isLost) } : {}),
+		...(Array.isArray(v.confirmed) ? { confirmed: v.confirmed.filter(isConfirmed) } : {})
 	};
 }
 

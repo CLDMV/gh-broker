@@ -26,6 +26,7 @@ import { scrubCommand, waive, writeScrubFile } from "../src/cli/scrub.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
 import { createScrub } from "../src/scrub/setup.ts";
 import { givenUp, scrubGithub, type ScrubGithub } from "../src/scrub/github.ts";
+import { restartedRecreate } from "../src/scrub/service.ts";
 import type { ChainRecord, ScrubState } from "../src/scrub/types.ts";
 import {
 	T0,
@@ -369,5 +370,11 @@ describe("a note no call holds", () => {
 		await expect(scrubCommand("retire", [REPO, "--strand", "0"], rootConfig(h), rootDeps(h, out))).resolves.toBe(0);
 		expect(out.join("\n")).toContain(`switch it off by hand at ${SETTINGS}`);
 		expect(h.manual()).toContain(`switch it off by hand at ${SETTINGS}`);
+	});
+});
+
+describe("a recreated repo that is started over", () => {
+	it("carries no note of a switch on, which was about the repo that is gone", () => {
+		expect(restartedRecreate(chain({ switching: NOTE })).switching ?? null).toBeNull();
 	});
 });

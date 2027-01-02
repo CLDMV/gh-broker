@@ -184,7 +184,6 @@ function harness(seed: ScrubState) {
 		pullCount: vi.fn(async () => 0),
 		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11, createdAt: iso(T0) })),
 		issueNodeById: vi.fn(async (node: string) => ({ nodeId: node, number: 1, repoDatabaseId: node.startsWith("ph-") ? 42 : 2 })),
-		issueMarks: vi.fn(async () => ({ labels: [], milestone: null })),
 		transferIssueToHolding: vi.fn(async () => ({ nodeId: "n", number: 1 })),
 		transferNode: vi.fn(async () => ({ number: 1, fullName: REPO })),
 		findTransferredIssue: vi.fn(async () => ({ nodeId: "node-3", number: 1 })),
@@ -241,6 +240,8 @@ function harness(seed: ScrubState) {
 		listRulesets: vi.fn(async () => []),
 		branchProtection: vi.fn(async () => null)
 	};
+	// GitHub's answer says whether a repo is private, and a transfer back reads it.
+	mocks.identity.mockImplementation(async (name: string) => ({ ...(await repoIdentity(name)), private: true }));
 	const service = new ScrubService(
 		store,
 		() => ({ holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" }),
